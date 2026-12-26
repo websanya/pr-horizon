@@ -4,13 +4,13 @@
 
 Report every vulnerability through [GitHub Private Vulnerability Reporting](https://github.com/websanya/pr-horizon/security/advisories/new). Never open a public issue, discussion, or pull request that describes a vulnerability.
 
-GitHub offers private vulnerability reporting on public repositories, so it must be enabled when this repository becomes public. While the repository is private, do not disclose findings through any public channel.
+Private vulnerability reporting is enabled on this repository. Do not disclose findings through any public channel.
 
 A useful report includes the affected commit, steps to reproduce, the expected impact, and a minimal example built from synthetic data. Do not include real tokens, private repository content, or personal data.
 
 ## Supported versions
 
-There is no public release yet. Security fixes apply to the latest commit on the default branch.
+Security fixes apply to the latest `0.2.x` release and the default branch.
 
 ## Scope and design boundaries
 

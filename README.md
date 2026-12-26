@@ -8,7 +8,7 @@ It keeps two queues apart, pull requests in repositories you are responsible for
 
 ## Status
 
-P0, P1, and P2 are complete (`v0.2.0`). The repository stays private for now. The license is MIT.
+P0, P1, and P2 are complete (`v0.2.0`). The license is MIT.
 
 ## What works now
 

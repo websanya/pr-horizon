@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { ECharts } from 'echarts/core'
-import type { AnalyticsResponse } from '../types/api'
+import type { AnalyticsResponse, BlockerKind } from '../types/api'
 import { blockerMeta, formatAgeBucket } from '../composables/useFormat'
 import { usePrApi } from '../composables/usePrApi'
 
 const props = defineProps<{ expanded: boolean; theme: string; revision: number }>()
-const emit = defineEmits<{ 'update:expanded': [expanded: boolean] }>()
+const emit = defineEmits<{
+  'update:expanded': [expanded: boolean]
+  'select-cell': [repoFullName: string, blocker: BlockerKind]
+}>()
 
 type ChartOption = Parameters<ECharts['setOption']>[0]
 
@@ -14,6 +17,8 @@ const api = usePrApi()
 const data = ref<AnalyticsResponse | null>(null)
 const error = ref<string | null>(null)
 const table = ref(false)
+const DAY_OPTIONS = [30, 90, 365] as const
+const days = ref<30 | 90 | 365>(90)
 const root = ref<HTMLElement | null>(null)
 const agingEl = ref<HTMLElement | null>(null)
 const heatEl = ref<HTMLElement | null>(null)
@@ -74,11 +79,12 @@ async function render(): Promise<void> {
   const legend = { top: 0, textStyle: { color } }
   const grid = { left: 8, right: 8, top: 36, bottom: 8, containLabel: true }
 
-  const draw = (el: HTMLElement | null, option: ChartOption): void => {
-    if (!el) return
+  const draw = (el: HTMLElement | null, option: ChartOption): ECharts | null => {
+    if (!el) return null
     const chart = core.init(el)
     chart.setOption(option)
     charts.push(chart)
+    return chart
   }
 
   draw(agingEl.value, {
@@ -91,7 +97,7 @@ async function render(): Promise<void> {
       { name: 'Drafts', type: 'bar', stack: 'age', data: d.aging.map((a) => a.drafts) },
     ],
   })
-  draw(heatEl.value, {
+  const heat = draw(heatEl.value, {
     ...base,
     grid: { ...grid, top: 8, bottom: 48 },
     xAxis: { type: 'category', data: blockers.value.map((b) => blockerMeta(b).label), axisLabel: { color, rotate: 30 } },
@@ -105,6 +111,13 @@ async function render(): Promise<void> {
       label: { show: true },
       data: d.heatmap.map((c) => [blockers.value.indexOf(c.blocker), repos.value.indexOf(c.repo_full_name), c.count]),
     }],
+  })
+  heat?.on('click', (params) => {
+    const point = params.data
+    if (!Array.isArray(point)) return
+    const blocker = blockers.value[Number(point[0])]
+    const repo = repos.value[Number(point[1])]
+    if (repo && blocker) emit('select-cell', repo, blocker)
   })
   draw(flowEl.value, {
     ...base, legend, grid,
@@ -128,7 +141,7 @@ async function load(): Promise<void> {
   controller = current
   error.value = null
   try {
-    const response = await api.getAnalytics(90, current.signal)
+    const response = await api.getAnalytics(days.value, current.signal)
     if (current.signal.aborted) return
     data.value = response
     await render()
@@ -146,6 +159,11 @@ watch(() => [props.expanded, props.revision] as const, () => {
   }
 }, { immediate: true })
 watch(() => [table.value, props.theme] as const, () => { void render() }, { flush: 'post' })
+watch(days, () => {
+  disposeCharts()
+  data.value = null
+  void load()
+})
 
 onBeforeUnmount(() => {
   generation += 1
@@ -162,6 +180,9 @@ onBeforeUnmount(() => {
       </WlButton>
       <template v-if="expanded">
         <WlButton size="sm" :aria-pressed="table" @click="table = !table">{{ table ? 'Show chart view' : 'Show table view' }}</WlButton>
+        <div class="window" role="group" aria-label="Analytics window">
+          <WlButton v-for="option in DAY_OPTIONS" :key="option" size="sm" :aria-pressed="days === option" @click="days = option">{{ option }}d</WlButton>
+        </div>
         <template v-if="data">
           <span v-if="!data.coverage_complete">! Partial coverage</span>
           <span>Data since {{ data.coverage_start.slice(0, 10) }}</span>
@@ -194,11 +215,14 @@ onBeforeUnmount(() => {
             <thead><tr><th scope="col">Repository</th><th scope="col">Blocker</th><th scope="col">Count</th></tr></thead>
             <tbody>
               <tr v-for="cell in data.heatmap" :key="`${cell.repo_full_name}:${cell.blocker}`">
-                <th scope="row">{{ cell.repo_full_name }}</th><td>{{ blockerMeta(cell.blocker).label }}</td><td>{{ cell.count }}</td>
+                <th scope="row">{{ cell.repo_full_name }}</th>
+                <td><button type="button" class="link-cell" :aria-label="`Filter ${cell.repo_full_name} by ${blockerMeta(cell.blocker).label}`" @click="emit('select-cell', cell.repo_full_name, cell.blocker)">{{ blockerMeta(cell.blocker).label }}</button></td>
+                <td>{{ cell.count }}</td>
               </tr>
             </tbody>
           </table>
           <div v-else ref="heatEl" class="chart" role="img" aria-label="Heatmap of blockers per repository" />
+          <p v-if="!table" class="muted">Select a cell to filter the list. The table view offers the same action by keyboard.</p>
         </article>
         <article>
           <h3>Weekly throughput</h3>
@@ -225,6 +249,16 @@ onBeforeUnmount(() => {
             <dt>Window</dt><dd>{{ data.days }} days</dd>
           </dl>
         </article>
+        <article v-if="data.merge_latency">
+          <h3>Time to merge</h3>
+          <p class="muted">Unmerged pull requests are excluded.</p>
+          <dl>
+            <dt>p50</dt><dd>{{ data.merge_latency.p50_hours === null ? 'Not enough data' : `${data.merge_latency.p50_hours.toFixed(1)}h` }}</dd>
+            <dt>p90</dt><dd>{{ data.merge_latency.p90_hours === null ? 'Not enough data' : `${data.merge_latency.p90_hours.toFixed(1)}h` }}</dd>
+            <dt>Sample size</dt><dd>{{ data.merge_latency.sample_size }}</dd>
+            <dt>Window</dt><dd>{{ data.days }} days</dd>
+          </dl>
+        </article>
       </div>
     </template>
   </section>
@@ -241,6 +275,8 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent); }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; }
 dd { margin: 0; }
+.window { display: flex; gap: 4px; }
+.link-cell { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; text-decoration: underline; cursor: pointer; }
 .muted { opacity: 0.72; font-size: 12px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 </style>

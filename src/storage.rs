@@ -14,10 +14,10 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 use crate::domain::{
     AgingBucket, AnalyticsResponse, ArtifactFreshness, ArtifactVersionItem, AttentionSide,
     BlockerKind, BucketCounts, CheckRunItem, CheckSummaryState, ChecksResponse, CommentItem,
-    DependencyEdgeItem, DependencyKind, IssueLinkKind, IssueRefItem, MeResponse, Mergeability,
-    PrDetailResponse, PrListItem, PrListResponse, PrQueryParams, PrState, RepoBlockerCell,
-    RepoPermission, ReviewItem, ReviewLatencyStats, ReviewThreadItem, RoleKind, ScopeItem,
-    ScopeReason, TimelineEventItem, TimelinePage, UpdateScopeRequest, WeeklyFlowPoint,
+    DependencyEdgeItem, DependencyKind, IssueLinkKind, IssueRefItem, MeResponse, MergeLatencyStats,
+    Mergeability, PrDetailResponse, PrListItem, PrListResponse, PrQueryParams, PrState,
+    RepoBlockerCell, RepoPermission, ReviewItem, ReviewLatencyStats, ReviewThreadItem, RoleKind,
+    ScopeItem, ScopeReason, TimelineEventItem, TimelinePage, UpdateScopeRequest, WeeklyFlowPoint,
 };
 use crate::triage::{
     CheckInput, TriageInput, TriageSummary, compute_triage_summary, compute_triage_with_rollup,
@@ -2346,6 +2346,7 @@ fn percentile(sorted_minutes: &[i64], percent: usize) -> Option<f64> {
 }
 
 /// Each pull request is counted once, even when it has both roles.
+#[allow(clippy::too_many_lines)]
 pub async fn get_analytics(
     pool: &SqlitePool,
     account_id: &str,
@@ -2431,6 +2432,17 @@ pub async fn get_analytics(
     }
     minutes.sort_unstable();
 
+    let mut merge_minutes: Vec<i64> = records
+        .iter()
+        .filter(|r| r.item.state == PrState::Merged)
+        .filter_map(|r| {
+            r.merged_at
+                .filter(|merged| *merged >= start)
+                .map(|merged| (merged - r.item.created_at).num_minutes().max(0))
+        })
+        .collect();
+    merge_minutes.sort_unstable();
+
     let (_, coverage_complete) = account_sync(pool, account_id).await?;
     Ok(AnalyticsResponse {
         days,
@@ -2446,6 +2458,11 @@ pub async fn get_analytics(
             sample_size: len_u32(minutes.len()),
             open_without_review,
             from_created_fallback: fallback,
+        },
+        merge_latency: MergeLatencyStats {
+            p50_hours: percentile(&merge_minutes, 50),
+            p90_hours: percentile(&merge_minutes, 90),
+            sample_size: len_u32(merge_minutes.len()),
         },
     })
 }
@@ -2551,3 +2568,7 @@ pub async fn set_snooze(
 #[path = "storage_p1.rs"]
 mod p1;
 pub use p1::*;
+
+#[path = "storage_p2.rs"]
+mod p2;
+pub use p2::*;

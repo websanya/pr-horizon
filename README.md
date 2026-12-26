@@ -8,9 +8,7 @@ It keeps two queues apart, pull requests in repositories you are responsible for
 
 ## Status
 
-P0 and P1 are complete. The repository stays private for now. The license is MIT.
-
-P2, which covers PR Artifacts metadata only, is still planned.
+P0, P1, and P2 are complete (`v0.2.0`). The repository stays private for now. The license is MIT.
 
 ## What works now
 
@@ -23,6 +21,10 @@ P2, which covers PR Artifacts metadata only, is still planned.
 - Encrypted storage for GitHub credentials, keyed by `PR_HORIZON_MASTER_KEY`
 - GitHub onboarding through App OAuth with PKCE or a fine-grained PAT
 - Live read-only sync for the `Maintainer` and `My PRs` queues, with `ETag` caching and a GraphQL budget reserve
+- Metadata-only PR Artifacts sync on API version `2026-03-10`, with `body` discarded during parsing and a `PR_HORIZON_ARTIFACTS_ENABLED` switch
+- An extended pull request timeline with `head_ref_deleted` detection
+- A dependency graph for stacked pull requests
+- Merge-latency analytics with `30d/90d/365d` windows and click-to-filter drilldown
 - `hash-password` and `generate-master-key` subcommands
 - A preferences API at `/api/v1/preferences`
 - Fail-closed checks on non-loopback bind addresses and on `PR_HORIZON_PUBLIC_ORIGIN` for reverse-proxy deployments
@@ -34,7 +36,7 @@ PR Horizon is read-only. It does not approve, comment, merge, close or rerun any
 
 It does not terminate TLS. For non-loopback deployments, run an external reverse proxy and set `PR_HORIZON_PUBLIC_ORIGIN` to the `https://` origin.
 
-PR Artifacts support is planned for P2 and is not implemented yet. It will cover metadata only. Artifact bodies are never rendered or stored.
+PR Artifacts support reads metadata only, including whether each version is current relative to HEAD. Artifact bodies are never rendered or stored. If the preview API is unavailable (`404` or `403`), the artifact state is reported as `unknown` and the main pull request sync does not fail.
 
 ## Build and run
 

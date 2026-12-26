@@ -5,12 +5,14 @@ name: Deploy
 # pr-horizon.env and a data/ directory owned by 65532:65532. The deploy user
 # needs passwordless sudo if it cannot read and write data/ itself.
 # Environment "production" secrets: VPS_HOST, VPS_USER, VPS_SSH_KEY,
-# VPS_KNOWN_HOSTS. The environment must have required reviewers, otherwise the
+# VPS_KNOWN_HOSTS, and optionally VPS_PORT (defaults to 22).
+# The environment must have required reviewers, otherwise the
 # deployment is refused (private repositories may need a paid plan for this).
 # Also restrict its deployment branches to main.
-# Automatic rollback needs compose.last_good.yml and .last_good_image, both
-# written by a healthy deployment. Without the pair, a failed deployment stops
-# the service.
+# Automatic rollback uses .last_good_release, a pointer to an immutable
+# releases/<tag>-<digest>/ directory written by a healthy deployment (older
+# installs: compose.last_good.yml and .last_good_image). Without either, a
+# failed deployment stops the service.
 
 on:
   workflow_dispatch:
@@ -74,6 +76,8 @@ jobs:
           [[ $(<IMAGE_DIGEST.txt) == "$image@$digest" ]] || { echo "::error::registry tag does not match the released digest"; exit 1; }
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)
           [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$commit" --jq .status)
+          [[ $status == identical || $status == behind ]] || { echo "::error::release commit is not reachable from main ($status)"; exit 1; }
           gh release download "$TAG" --pattern SOURCE_COMMIT.txt
           [[ $(<SOURCE_COMMIT.txt) == "$commit" ]] || { echo "::error::git tag does not match the released commit"; exit 1; }
           {
@@ -140,10 +144,16 @@ jobs:
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
         run: |
           umask 077
           [[ -n $VPS_HOST && -n $VPS_USER && -n $VPS_SSH_KEY && -n $VPS_KNOWN_HOSTS ]]
           [[ $APP_DIR =~ ^/[A-Za-z0-9._/-]+$ ]]
+          # Separate statements: bash -e ignores a failure on the left side of &&.
+          [[ $VPS_PORT =~ ^[1-9][0-9]{0,4}$ ]]
+          (( 10#$VPS_PORT <= 65535 ))
+          [[ $VPS_HOST =~ ^[A-Za-z0-9.:-]+$ ]]
+          [[ $VPS_USER =~ ^[a-z_][a-z0-9_-]*$ ]]
           dir="$RUNNER_TEMP/ssh"
           mkdir -p "$dir"
           printf '%s\n' "$VPS_SSH_KEY" >"$dir/key"
@@ -152,6 +162,7 @@ jobs:
           Host vps
             HostName $VPS_HOST
             User $VPS_USER
+            Port $VPS_PORT
             IdentityFile $dir/key
             IdentitiesOnly yes
             BatchMode yes
@@ -179,6 +190,7 @@ jobs:
           ssh -F "$RUNNER_TEMP/ssh/config" vps "bash -s -- '$APP_DIR' '$TAG' '$DIGEST' '$OWNER'" <<'REMOTE'
           set -euo pipefail
           umask 077
+          main() {
           app_dir=$1 tag=$2 digest=$3 owner=$4
           cd "$app_dir"
           exec 9>.deploy.lock
@@ -193,7 +205,8 @@ jobs:
           }
           healthy() {
             for _ in {1..30}; do
-              if curl -fsS --max-time 5 http://127.0.0.1:8787/readyz >/dev/null; then
+              code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8787/readyz || true)
+              if [[ $code == 200 ]]; then
                 return 0
               fi
               sleep 2
@@ -211,7 +224,7 @@ jobs:
           fi
           if "${as_root[@]}" test -f data/pr-horizon.db; then
             "${as_root[@]}" bash deploy/backup-sqlite.sh data/pr-horizon.db backups
-          elif [[ -f .last_good_image ]]; then
+          elif [[ -f .last_good_release || -f .last_good_image ]]; then
             echo "database missing on an existing installation; aborting" >&2
             exit 1
           else
@@ -220,23 +233,45 @@ jobs:
 
           compose compose.prod.yml.new "$tag" "$digest" pull
 
+          release="releases/$tag-${digest#sha256:}"
+          if [[ -d $release ]] && ! cmp -s compose.prod.yml.new "$release/compose.prod.yml"; then
+            echo "$release exists with a different compose file; aborting" >&2
+            exit 1
+          fi
+
           mv compose.prod.yml.new compose.prod.yml
 
           if compose compose.prod.yml "$tag" "$digest" up -d --remove-orphans && healthy; then
-            # Record the verified pair only after the health check has passed.
-            cp compose.prod.yml compose.last_good.yml.tmp
-            printf '%s %s\n' "$tag" "$digest" >.last_good_image.tmp
-            mv compose.last_good.yml.tmp compose.last_good.yml
-            mv .last_good_image.tmp .last_good_image
+            # Record the release only after the health check has passed. One
+            # rename of the pointer publishes compose file and image together.
+            if [[ ! -d $release ]]; then
+              mkdir -p releases
+              staging=$(mktemp -d releases/.staging.XXXXXX)
+              cp compose.prod.yml "$staging/compose.prod.yml"
+              printf '%s %s\n' "$tag" "$digest" >"$staging/image.txt"
+              mv -T "$staging" "$release"
+            fi
+            printf '%s\n' "$release" >.last_good_release.tmp
+            mv -f .last_good_release.tmp .last_good_release
             echo "deployed $tag $digest"
             exit 0
           fi
 
           echo "deployment failed" >&2
           compose compose.prod.yml "$tag" "$digest" logs --tail 50 || true
-          if [[ -f .last_good_image && -f compose.last_good.yml ]]; then
+          good_file=
+          if [[ -f .last_good_release ]]; then
+            read -r good_release <.last_good_release
+            if [[ -f $good_release/compose.prod.yml && -f $good_release/image.txt ]]; then
+              read -r good_tag good_digest <"$good_release/image.txt"
+              good_file=$good_release/compose.prod.yml
+            fi
+          elif [[ -f .last_good_image && -f compose.last_good.yml ]]; then
             read -r good_tag good_digest <.last_good_image
-            cp compose.last_good.yml compose.prod.yml
+            good_file=compose.last_good.yml
+          fi
+          if [[ -n $good_file ]]; then
+            cp "$good_file" compose.prod.yml
             compose compose.prod.yml "$good_tag" "$good_digest" up -d --remove-orphans
             # The database is not restored automatically. If the new release ran
             # an incompatible migration, restore the backup by hand.
@@ -246,6 +281,8 @@ jobs:
             compose compose.prod.yml "$tag" "$digest" down || true
           fi
           exit 1
+          }
+          main "$@" </dev/null
           REMOTE
       - name: Clean up credentials
         if: always()

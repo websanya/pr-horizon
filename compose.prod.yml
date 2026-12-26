@@ -3,17 +3,18 @@ name: pr-horizon
 services:
   pr-horizon:
     image: ghcr.io/${PR_HORIZON_IMAGE_OWNER:-websanya}/pr-horizon:${PR_HORIZON_IMAGE_TAG:?set PR_HORIZON_IMAGE_TAG}@${PR_HORIZON_IMAGE_DIGEST:?set PR_HORIZON_IMAGE_DIGEST}
-    # The template command serves synthetic data only. Live mode needs `--demo`
-    # and `--allow-non-loopback` removed, an HTTPS reverse proxy in front, and
-    # PR_HORIZON_LOCAL_PASSWORD_HASH, PR_HORIZON_MASTER_KEY and
-    # PR_HORIZON_PUBLIC_ORIGIN (an https:// origin) set in pr-horizon.env
-    # (mode 0600, never committed). Wrap a hash that contains $ in single quotes.
-    # The 0.0.0.0 bind is inside the container only. Keep the published port at
-    # 127.0.0.1:8787:8787.
-    command: ["serve", "--demo", "--allow-non-loopback", "--bind", "0.0.0.0:8787"]
+    # Live mode requires PR_HORIZON_LOCAL_PASSWORD_HASH, PR_HORIZON_MASTER_KEY and
+    # PR_HORIZON_PUBLIC_ORIGIN (an https:// origin) in pr-horizon.env (mode 0600,
+    # never committed), with an HTTPS reverse proxy in front. Wrap a hash that
+    # contains $ in single quotes.
+    # The 0.0.0.0:8787 bind is inside the container only. Keep the host published
+    # port at 127.0.0.1:8787:8787.
+    # For synthetic data instead, run:
+    # serve --demo --allow-non-loopback --bind 0.0.0.0:8787
+    command: ["serve", "--bind", "0.0.0.0:8787"]
     env_file:
       - path: ./pr-horizon.env
-        required: false
+        required: true
     ports:
       - "127.0.0.1:8787:8787"
     volumes:

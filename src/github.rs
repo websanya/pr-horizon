@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -13,8 +13,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use secrecy::{ExposeSecret, SecretString};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeOwned, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -22,14 +22,21 @@ use crate::domain::{
     DependencyKind, IssueLinkKind, Mergeability, PrState, RateBudgetView, RepoPermission,
 };
 use crate::storage::{
-    DiscoveredRepoInput, SyncedCheckInput, SyncedCommentInput, SyncedDepEdgeInput,
-    SyncedEventInput, SyncedIssueRefInput, SyncedPrInput, SyncedReviewInput, SyncedThreadInput,
+    DiscoveredRepoInput, SyncedArtifactVersionInput, SyncedCheckInput, SyncedCommentInput,
+    SyncedDepEdgeInput, SyncedEventInput, SyncedIssueRefInput, SyncedPrInput, SyncedReviewInput,
+    SyncedThreadInput,
 };
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
-const USER_AGENT: &str = "pr-horizon/0.1.0";
+const USER_AGENT: &str = "pr-horizon/0.2.0";
 const API_VERSION: &str = "2022-11-28";
+const ARTIFACT_API_VERSION: &str = "2026-03-10";
+const MAX_ARTIFACT_PAGES: usize = 10;
+/// Artifact page sizes, tried in order while a page is oversized.
+const ARTIFACT_PAGE_SIZES: [usize; 4] = [100, 25, 5, 1];
+/// Longest accepted artifact identifier (bytes) and stored label (characters).
+const ARTIFACT_TEXT_LIMIT: usize = 256;
 const REPOS_PER_PAGE: usize = 100;
 const MAX_REPO_PAGES: usize = 50;
 const MAX_OPEN_PAGES: usize = 20;
@@ -37,6 +44,8 @@ const MAX_AUTHORED_OPEN_PAGES: usize = 40;
 const MAX_CLOSED_PAGES: usize = 5;
 const NODE_CHUNK: usize = 25;
 const EXCERPT_CHARS: usize = 280;
+/// Optional artifact pagination stops below this many remaining REST requests.
+const REST_BUDGET_RESERVE: i64 = 200;
 /// Pull request page sizes, tried in order while GitHub cannot serve a page.
 const PAGE_SIZES: [usize; 4] = [25, 10, 5, 1];
 
@@ -64,7 +73,29 @@ macro_rules! pr_fragment {
              nodes { id author { __typename ... on User { login } \
              ... on Bot { login } } bodyText createdAt } } } } \
          closingIssuesReferences(first: 10) { pageInfo { hasNextPage } \
-           nodes { id number title state url repository { nameWithOwner } } } }"
+           nodes { id number title state url repository { nameWithOwner } } } \
+         headRef { name } \
+         readyTimeline: timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) { \
+           nodes { __typename ... on ReadyForReviewEvent { id createdAt actor { __typename \
+             ... on User { login } ... on Bot { login } } } } } \
+         xrefTimeline: timelineItems(last: 20, itemTypes: [CROSS_REFERENCED_EVENT]) { \
+           nodes { __typename ... on CrossReferencedEvent { id createdAt actor { __typename \
+             ... on User { login } ... on Bot { login } } \
+             source { __typename ... on PullRequest { id number } \
+             ... on Issue { id number title state url repository { nameWithOwner } } } } } } \
+         timelineItems(last: 20, itemTypes: [CONVERT_TO_DRAFT_EVENT, REOPENED_EVENT, \
+           HEAD_REF_FORCE_PUSHED_EVENT, REVIEW_REQUESTED_EVENT, \
+           REVIEW_DISMISSED_EVENT]) { nodes { __typename \
+           ... on ConvertToDraftEvent { id createdAt actor { __typename \
+             ... on User { login } ... on Bot { login } } } \
+           ... on ReopenedEvent { id createdAt actor { __typename \
+             ... on User { login } ... on Bot { login } } } \
+           ... on HeadRefForcePushedEvent { id createdAt actor { __typename \
+             ... on User { login } ... on Bot { login } } } \
+           ... on ReviewRequestedEvent { id createdAt actor { __typename \
+             ... on User { login } ... on Bot { login } } } \
+           ... on ReviewDismissedEvent { id createdAt actor { __typename \
+             ... on User { login } ... on Bot { login } } } } } }"
     };
 }
 
@@ -228,6 +259,22 @@ pub struct ReconcileResult {
     pub rate_budget: RateBudgetView,
 }
 
+/// Outcome of reading the artifact metadata of one pull request head.
+#[derive(Debug, Clone)]
+pub enum PrArtifactsFetch {
+    Loaded {
+        versions: Vec<SyncedArtifactVersionInput>,
+        complete: bool,
+        rate_budget: RateBudgetView,
+    },
+    HeadChanged {
+        rate_budget: RateBudgetView,
+    },
+    Unavailable {
+        rate_budget: RateBudgetView,
+    },
+}
+
 /// Accepts only absolute HTTPS URLs with a host and without embedded credentials.
 #[must_use]
 pub fn sanitize_external_url(raw: Option<&str>) -> Option<String> {
@@ -352,10 +399,13 @@ fn check_status(status: StatusCode, headers: &HeaderMap) -> Result<(), GitHubErr
 
 async fn read_bounded(mut response: Response) -> Result<Zeroizing<Vec<u8>>, GitHubError> {
     let limit = u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX);
-    if response.content_length().is_some_and(|len| len > limit) {
+    let declared = response.content_length();
+    if declared.is_some_and(|len| len > limit) {
         return Err(GitHubError::Oversized);
     }
-    let mut body = Zeroizing::new(Vec::new());
+    // A declared length is preallocated, so no reallocation leaves copies of the body behind.
+    let capacity = declared.and_then(|len| usize::try_from(len).ok());
+    let mut body = Zeroizing::new(Vec::with_capacity(capacity.unwrap_or(0)));
     while let Some(chunk) = response.chunk().await? {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err(GitHubError::Oversized);
@@ -522,6 +572,43 @@ fn error_node_index(error: &GqlError) -> Option<usize> {
     }
 }
 
+/// Timeline items are a preview, so their errors do not reduce coverage.
+fn is_timeline_preview_error(error: &GqlError) -> bool {
+    error.path.as_deref().is_some_and(|path| {
+        path.iter().any(|segment| {
+            matches!(
+                segment.as_str(),
+                Some("timelineItems" | "readyTimeline" | "xrefTimeline")
+            )
+        })
+    })
+}
+
+/// Whether an error hit the `headRef` of the pull request at `index` of a node list, so that a
+/// null `headRef` proves nothing.
+fn head_ref_has_error(errors: &[GqlError], index: usize) -> bool {
+    let index = u64::try_from(index).ok();
+    // An error without a path may concern any field.
+    errors.iter().any(|error| match error.path.as_deref() {
+        None | Some([]) => true,
+        Some(path) => path.windows(3).any(|w| {
+            w[0].as_str() == Some("nodes")
+                && w[1].as_u64() == index
+                && w[2].as_str() == Some("headRef")
+        }),
+    })
+}
+
+/// Whether an error hit a cross-reference timeline, so that missing items prove nothing.
+fn xref_timeline_has_error(errors: &[GqlError]) -> bool {
+    errors.iter().any(|error| {
+        error.path.as_deref().is_some_and(|path| {
+            path.iter()
+                .any(|segment| segment.as_str() == Some("xrefTimeline"))
+        })
+    })
+}
+
 #[derive(Deserialize)]
 struct RestRepo {
     node_id: String,
@@ -601,6 +688,159 @@ struct SearchSummary {
 }
 
 #[derive(Deserialize)]
+struct ArtifactEnvelope {
+    artifacts: Vec<ArtifactMeta>,
+}
+
+/// An identifier reported as a string or an integer; every other JSON type is rejected.
+#[derive(Clone)]
+struct ScalarId(String);
+
+struct ScalarIdVisitor;
+
+impl Visitor<'_> for ScalarIdVisitor {
+    type Value = ScalarId;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string or integer identifier")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(ScalarId(value.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(ScalarId(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(ScalarId(value.to_string()))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(ScalarId(value.to_string()))
+    }
+}
+
+impl<'de> Deserialize<'de> for ScalarId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ScalarIdVisitor)
+    }
+}
+
+/// Metadata only. There is deliberately no `body` field and no flattened catch-all, so serde
+/// discards artifact contents while parsing.
+#[derive(Deserialize)]
+struct ArtifactMeta {
+    id: ScalarId,
+    number: Option<i64>,
+    version_id: Option<ScalarId>,
+    version: Option<ScalarId>,
+    name: Option<String>,
+    artifact_type: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[allow(clippy::option_option)]
+    #[serde(default, deserialize_with = "some_option")]
+    commit_oid: Option<Option<String>>,
+    actor: Option<ArtifactActor>,
+    author: Option<ArtifactActor>,
+    created_at: Option<DateTime<Utc>>,
+    updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactActor {
+    login: Option<String>,
+}
+
+enum ArtifactPageOutcome {
+    Loaded {
+        artifacts: Vec<ArtifactMeta>,
+        complete: bool,
+    },
+    Unavailable,
+}
+
+#[derive(Deserialize)]
+struct RestPull {
+    node_id: Option<String>,
+    head: RestHead,
+}
+
+#[derive(Deserialize)]
+struct RestHead {
+    sha: String,
+}
+
+/// Accepts a bare array as well as an `artifacts` envelope without building a `Value` tree.
+fn parse_artifacts(bytes: &[u8]) -> Result<Vec<ArtifactMeta>, GitHubError> {
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+        parse_json(bytes)
+    } else {
+        parse_json::<ArtifactEnvelope>(bytes).map(|envelope| envelope.artifacts)
+    }
+}
+
+fn capped_label(text: &str) -> String {
+    text.chars().take(ARTIFACT_TEXT_LIMIT).collect()
+}
+
+/// Returns the version and whether GitHub reported all of its metadata. `None` means the version
+/// cannot be told apart from others or GitHub omitted a field that must not be invented.
+fn artifact_input(meta: ArtifactMeta) -> Option<(SyncedArtifactVersionInput, bool)> {
+    let ScalarId(artifact_id) = meta.id;
+    if artifact_id.is_empty() || artifact_id.len() > ARTIFACT_TEXT_LIMIT {
+        return None;
+    }
+    let number = meta.number?;
+    let artifact_type = meta.artifact_type.or(meta.kind)?;
+    let created_at = meta.created_at.or(meta.updated_at)?;
+    let updated_at = meta.updated_at.unwrap_or(created_at);
+    // An omitted field is schema drift, unlike an explicit `null` for an unbound version.
+    let commit_oid_present = meta.commit_oid.is_some();
+    let raw_oid = meta.commit_oid.flatten();
+    let had_oid = raw_oid.is_some();
+    let commit_oid = raw_oid
+        .filter(|oid| (7..=64).contains(&oid.len()) && oid.bytes().all(|b| b.is_ascii_hexdigit()));
+    let invalid_oid = had_oid && commit_oid.is_none();
+    let explicit_id = meta.version_id.or(meta.version);
+    let used_fallback_id = explicit_id.is_none();
+    let version_id = match (explicit_id, &commit_oid) {
+        (Some(ScalarId(id)), _) => id,
+        (None, Some(oid)) => format!("{number}:{oid}"),
+        (None, None) => format!("num:{number}"),
+    };
+    if version_id.is_empty() || version_id.len() > ARTIFACT_TEXT_LIMIT {
+        return None;
+    }
+    let metadata_complete = !used_fallback_id
+        && !invalid_oid
+        && commit_oid_present
+        && meta.created_at.is_some()
+        && meta.updated_at.is_some();
+    let actor = meta.actor.or(meta.author);
+    let version = SyncedArtifactVersionInput {
+        name: capped_label(
+            &meta
+                .name
+                .unwrap_or_else(|| format!("artifact-{artifact_id}")),
+        ),
+        artifact_id,
+        version_id,
+        number,
+        artifact_type: capped_label(&artifact_type),
+        commit_oid,
+        actor_login: actor
+            .and_then(|a| a.login)
+            .map(|login| capped_label(&login)),
+        created_at,
+        updated_at,
+    };
+    Some((version, metadata_complete))
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Conn<T> {
     nodes: Option<Vec<Option<T>>>,
@@ -647,6 +887,63 @@ struct PrNode {
     latest_reviews: Option<Conn<ReviewNode>>,
     review_threads: Option<Conn<ThreadNode>>,
     closing_issues_references: Option<Conn<IssueNode>>,
+    /// Outer `None`: not queried. `Some(None)`: GitHub reported the head ref as null.
+    #[allow(clippy::option_option)]
+    #[serde(default, deserialize_with = "some_option")]
+    head_ref: Option<Option<HeadRefNode>>,
+    #[serde(default, deserialize_with = "lenient_timeline")]
+    timeline_items: Option<Conn<TimelineNode>>,
+    #[serde(default, deserialize_with = "lenient_timeline")]
+    ready_timeline: Option<Conn<TimelineNode>>,
+    #[serde(default, deserialize_with = "lenient_timeline")]
+    xref_timeline: Option<Conn<TimelineNode>>,
+}
+
+/// Timeline items are a preview, so an unreadable one never discards the pull request.
+fn lenient_timeline<'de, D>(deserializer: D) -> Result<Option<Conn<TimelineNode>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+#[derive(Deserialize)]
+struct HeadRefNode {
+    #[serde(rename = "name")]
+    _name: String,
+}
+
+#[allow(clippy::option_option)]
+fn some_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineNode {
+    #[serde(rename = "__typename")]
+    kind: String,
+    id: Option<String>,
+    created_at: Option<DateTime<Utc>>,
+    actor: Option<Actor>,
+    source: Option<SourceNode>,
+}
+
+#[derive(Deserialize)]
+struct SourceNode {
+    #[serde(rename = "__typename")]
+    kind: Option<String>,
+    id: Option<String>,
+    number: Option<i64>,
+    title: Option<String>,
+    state: Option<String>,
+    url: Option<String>,
+    repository: Option<NameWithOwner>,
 }
 
 #[derive(Deserialize)]
@@ -944,9 +1241,104 @@ fn event(
     }
 }
 
+struct MappedPr {
+    pr: SyncedPrInput,
+    fully_read: bool,
+    cross_ref_pr_ids: HashSet<String>,
+    has_invisible_cross_ref: bool,
+}
+
+#[derive(Default)]
+struct Timeline {
+    events: Vec<SyncedEventInput>,
+    issues: Vec<SyncedIssueRefInput>,
+    ready_at: Option<DateTime<Utc>>,
+    cross_ref_pr_ids: HashSet<String>,
+    has_invisible_cross_ref: bool,
+}
+
+fn map_cross_ref(pr_id: &str, source: Option<SourceNode>, timeline: &mut Timeline) {
+    // Only positive evidence of an unreadable pull request counts as an invisible reference.
+    let Some(source) = source else {
+        return;
+    };
+    match (source.kind.as_deref(), source.id) {
+        (Some("PullRequest"), Some(id)) => {
+            timeline.cross_ref_pr_ids.insert(id);
+        }
+        (Some("PullRequest"), None) => timeline.has_invisible_cross_ref = true,
+        (Some("Issue"), Some(id)) => {
+            let Some(url) = sanitize_external_url(source.url.as_deref()) else {
+                return;
+            };
+            let (Some(issue_number), Some(repository)) = (source.number, source.repository) else {
+                return;
+            };
+            timeline.issues.push(SyncedIssueRefInput {
+                id: format!("{pr_id}:issue:{id}"),
+                issue_repo: repository.name_with_owner,
+                issue_number,
+                title: source.title,
+                state: source.state.map(|s| s.to_ascii_lowercase()),
+                link_kind: IssueLinkKind::CrossReference,
+                url,
+                visible: true,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn map_timeline(pr_id: &str, url: &str, conns: [Option<Conn<TimelineNode>>; 3]) -> Timeline {
+    let mut timeline = Timeline::default();
+    let nodes = conns
+        .into_iter()
+        .filter_map(|conn| conn.and_then(|c| c.nodes))
+        .flatten()
+        .flatten();
+    for item in nodes {
+        let (event_type, summary) = match item.kind.as_str() {
+            "ReadyForReviewEvent" => ("ready_for_review", "Marked ready for review"),
+            "ConvertToDraftEvent" => ("convert_to_draft", "Converted to draft"),
+            "ReopenedEvent" => ("reopened", "Pull request reopened"),
+            "HeadRefForcePushedEvent" => ("force_pushed", "Head branch force-pushed"),
+            "ReviewRequestedEvent" => ("review_requested", "Review requested"),
+            "ReviewDismissedEvent" => ("review_dismissed", "Review dismissed"),
+            "CrossReferencedEvent" => ("cross_referenced", "Cross-referenced"),
+            _ => continue,
+        };
+        if item.kind == "CrossReferencedEvent" {
+            map_cross_ref(pr_id, item.source, &mut timeline);
+        }
+        let (Some(id), Some(at)) = (item.id, item.created_at) else {
+            continue;
+        };
+        if event_type == "ready_for_review" {
+            timeline.ready_at = timeline.ready_at.max(Some(at));
+        }
+        let actor = item.actor.as_ref().map(|a| actor_parts(Some(a)));
+        timeline.events.push(event(
+            format!("{pr_id}:{event_type}:{id}"),
+            event_type,
+            actor,
+            summary.to_owned(),
+            url,
+            at,
+        ));
+    }
+    timeline
+}
+
 /// Maps a node and reports whether all of its children and checks were read completely.
 #[allow(clippy::too_many_lines)]
-fn map_pr(node: PrNode, repo_id: &str, viewer_id: &str, maintainer: bool) -> (SyncedPrInput, bool) {
+fn map_pr(
+    node: PrNode,
+    repo_id: &str,
+    viewer_id: &str,
+    maintainer: bool,
+    head_ref_errored: bool,
+    xref_has_error: bool,
+) -> MappedPr {
     let (author_login, author_is_bot) = actor_parts(node.author.as_ref());
     let author_id = node
         .author
@@ -1068,6 +1460,25 @@ fn map_pr(node: PrNode, repo_id: &str, viewer_id: &str, maintainer: bool) -> (Sy
         });
     }
 
+    // Only a readable, error-free window may replace the stored cross-references.
+    let replace_cross_refs = !xref_has_error
+        && node
+            .xref_timeline
+            .as_ref()
+            .is_some_and(|c| c.nodes.is_some());
+    let timeline = map_timeline(
+        &pr_id,
+        &url,
+        [node.ready_timeline, node.xref_timeline, node.timeline_items],
+    );
+    events.extend(timeline.events);
+    // A closing reference wins over a cross-reference to the same issue.
+    for issue in timeline.issues {
+        if issues.iter().all(|known| known.id != issue.id) {
+            issues.push(issue);
+        }
+    }
+
     if let Some(at) = node.merged_at {
         events.push(event(
             format!("{pr_id}:merged"),
@@ -1107,8 +1518,10 @@ fn map_pr(node: PrNode, repo_id: &str, viewer_id: &str, maintainer: bool) -> (Sy
         title: node.title,
         state,
         is_draft: node.is_draft,
-        // A missing head repository does not prove that the branch was deleted.
-        head_ref_deleted: false,
+        // Only an explicit, error-free `"headRef": null` counts; an absent field proves nothing.
+        head_ref_deleted: !head_ref_errored
+            && matches!(node.head_ref, Some(None))
+            && node.head_repository.is_some(),
         head_repo_full_name: node.head_repository.map(|r| r.name_with_owner),
         head_ref: node.head_ref_name,
         head_sha: node.head_ref_oid,
@@ -1129,7 +1542,7 @@ fn map_pr(node: PrNode, repo_id: &str, viewer_id: &str, maintainer: bool) -> (Sy
         labels,
         created_at: node.created_at,
         updated_at: node.updated_at,
-        ready_at: None,
+        ready_at: timeline.ready_at,
         closed_at: node.closed_at,
         merged_at: node.merged_at,
         last_human_activity_at: human_at,
@@ -1147,49 +1560,150 @@ fn map_pr(node: PrNode, repo_id: &str, viewer_id: &str, maintainer: bool) -> (Sy
         replace_reviews: reviews_complete,
         replace_threads: threads_complete,
         replace_issues: issues_complete,
+        replace_cross_refs,
         // Checks are replaced independently of the discussion windows.
         replace_checks: checks_observable,
         // Only a complete repository scan may replace dependency edges.
         replace_dependencies: false,
     };
-    (pr, fully_read)
+    MappedPr {
+        pr,
+        fully_read,
+        cross_ref_pr_ids: timeline.cross_ref_pr_ids,
+        has_invisible_cross_ref: timeline.has_invisible_cross_ref,
+    }
 }
 
-fn add_branch_dependencies(prs: &mut [SyncedPrInput], full_name: &str, default_branch: &str) {
-    let mut heads: HashMap<String, Vec<(String, i64)>> = HashMap::new();
-    for pr in prs.iter().filter(|pr| {
-        pr.state == PrState::Open
-            && pr
-                .head_repo_full_name
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case(full_name))
-    }) {
-        heads
-            .entry(pr.head_ref.clone())
-            .or_default()
-            .push((pr.id.clone(), pr.number));
+fn references(cross_refs: &HashMap<String, HashSet<String>>, from: &str, to: &str) -> bool {
+    cross_refs.get(from).is_some_and(|ids| ids.contains(to))
+}
+
+/// Whether following parent edges from `from` leads to `target`.
+fn reaches(parents: &HashMap<String, Vec<String>>, from: &str, target: &str) -> bool {
+    let mut stack = vec![from];
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if id == target {
+            return true;
+        }
+        if seen.insert(id) {
+            stack.extend(parents.get(id).into_iter().flatten().map(String::as_str));
+        }
     }
-    for pr in prs
-        .iter_mut()
-        .filter(|pr| pr.state == PrState::Open && pr.base_ref != default_branch)
-    {
-        for (parent_id, number) in heads.get(&pr.base_ref).into_iter().flatten() {
-            if *parent_id == pr.id {
-                continue;
+    false
+}
+
+/// Relabels every edge that lies on a directed cycle.
+fn mark_cycles(prs: &mut [SyncedPrInput]) {
+    let parents: HashMap<String, Vec<String>> = prs
+        .iter()
+        .map(|pr| {
+            let ids = pr
+                .dependencies
+                .iter()
+                .filter_map(|e| e.parent_pr_id.clone());
+            (pr.id.clone(), ids.collect())
+        })
+        .collect();
+    for pr in prs {
+        for edge in &mut pr.dependencies {
+            if edge
+                .parent_pr_id
+                .as_deref()
+                .is_some_and(|parent| reaches(&parents, parent, &pr.id))
+            {
+                edge.kind = DependencyKind::Cycle;
+                "cycle detected in stacked pull request graph".clone_into(&mut edge.evidence);
             }
-            pr.dependencies.push(SyncedDepEdgeInput {
-                id: format!("{}:dep:{parent_id}", pr.id),
-                parent_pr_id: Some(parent_id.clone()),
-                parent_label: format!("#{number}"),
-                kind: DependencyKind::BranchHeuristic,
-                evidence: "base ref matches open PR head ref in same repository".to_owned(),
-            });
         }
     }
 }
 
+fn add_branch_dependencies(
+    prs: &mut [SyncedPrInput],
+    full_name: &str,
+    default_branch: &str,
+    cross_refs: &HashMap<String, HashSet<String>>,
+    invisible: &HashSet<String>,
+    open_complete: bool,
+) {
+    let mut heads: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    let mut retired: HashMap<String, (String, i64)> = HashMap::new();
+    for pr in prs.iter().filter(|pr| {
+        pr.head_repo_full_name
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(full_name))
+    }) {
+        // Closing a pull request does not delete its branch; only a deleted head ref does.
+        if pr.head_ref_deleted {
+            retired
+                .entry(pr.head_ref.clone())
+                .or_insert_with(|| (pr.id.clone(), pr.number));
+        } else if pr.state == PrState::Open {
+            heads
+                .entry(pr.head_ref.clone())
+                .or_default()
+                .push((pr.id.clone(), pr.number));
+        }
+    }
+    for pr in &mut *prs {
+        if pr.state != PrState::Open || pr.base_ref == default_branch {
+            continue;
+        }
+        let mut has_open_parent = false;
+        for (parent_id, number) in heads.get(&pr.base_ref).into_iter().flatten() {
+            if *parent_id == pr.id {
+                continue;
+            }
+            has_open_parent = true;
+            let verified = references(cross_refs, &pr.id, parent_id)
+                || references(cross_refs, parent_id, &pr.id);
+            let (kind, evidence) = if verified {
+                (
+                    DependencyKind::Verified,
+                    "base ref matches open PR head ref and cross-referenced",
+                )
+            } else {
+                (
+                    DependencyKind::BranchHeuristic,
+                    "base ref matches open PR head ref in same repository",
+                )
+            };
+            pr.dependencies.push(SyncedDepEdgeInput {
+                id: format!("{}:dep:{parent_id}", pr.id),
+                parent_pr_id: Some(parent_id.clone()),
+                parent_label: format!("#{number}"),
+                kind,
+                evidence: evidence.to_owned(),
+            });
+        }
+        // An incomplete open scan may have missed the real parent.
+        if !has_open_parent && open_complete {
+            if let Some((parent_id, number)) = retired.get(&pr.base_ref) {
+                pr.dependencies.push(SyncedDepEdgeInput {
+                    id: format!("{}:dep:{parent_id}", pr.id),
+                    parent_pr_id: Some(parent_id.clone()),
+                    parent_label: format!("#{number}"),
+                    kind: DependencyKind::DeletedBranch,
+                    evidence: "target base branch belongs to a deleted head ref".to_owned(),
+                });
+            } else if invisible.contains(&pr.id) {
+                pr.dependencies.push(SyncedDepEdgeInput {
+                    id: format!("{}:dep:invisible", pr.id),
+                    parent_pr_id: None,
+                    parent_label: "inaccessible PR".to_owned(),
+                    kind: DependencyKind::InvisibleParent,
+                    evidence: "cross-referenced pull request could not be read".to_owned(),
+                });
+            }
+        }
+    }
+    mark_cycles(prs);
+}
+
 struct Scan {
-    nodes: Vec<PrNode>,
+    /// Each node with whether GitHub failed to read its `headRef` and its cross-references.
+    nodes: Vec<(PrNode, bool, bool)>,
     complete: bool,
     budget: RateBudgetView,
     total: Option<i64>,
@@ -1229,6 +1743,38 @@ fn endpoint(base: &str, segments: &[&str]) -> Result<Url, GitHubError> {
         .pop_if_empty()
         .extend(segments);
     Ok(url)
+}
+
+/// Lowers `per_page` to `size`, keeping the offset of a numbered `page`; each artifact page size
+/// divides the previous one. A URL that already asks for no more than `size` is unchanged.
+fn with_page_size(url: &Url, size: usize) -> Url {
+    let number = |key: &str| {
+        url.query_pairs()
+            .find(|(name, _)| name == key)
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+    };
+    let old = number("per_page");
+    if old.is_some_and(|old| old <= size) {
+        return url.clone();
+    }
+    let page = old
+        .zip(number("page"))
+        .map(|(old, page)| page.saturating_sub(1).saturating_mul(old) / size + 1);
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .into_owned()
+        .filter(|(key, _)| key != "per_page" && (page.is_none() || key != "page"))
+        .collect();
+    let mut resized = url.clone();
+    {
+        let mut query = resized.query_pairs_mut();
+        query.clear().extend_pairs(kept);
+        query.append_pair("per_page", &size.to_string());
+        if let Some(page) = page {
+            query.append_pair("page", &page.to_string());
+        }
+    }
+    resized
 }
 
 impl GitHubClient {
@@ -1558,7 +2104,7 @@ impl GitHubClient {
                 .graphql_page(token, request.query, &mut variables, &mut size)
                 .await?;
             merge_budget(&mut scan.budget, &reply.budget);
-            scan.complete &= reply.errors.is_empty();
+            scan.complete &= reply.errors.iter().all(is_timeline_preview_error);
 
             let Some(root) = reply
                 .data
@@ -1593,7 +2139,7 @@ impl GitHubClient {
                 scan.complete = false;
                 break;
             };
-            for node in nodes {
+            for (index, node) in nodes.into_iter().enumerate() {
                 let parsed = node.and_then(|n| serde_json::from_value::<PrNode>(n).ok());
                 let Some(node) = parsed else {
                     scan.complete = false;
@@ -1602,7 +2148,9 @@ impl GitHubClient {
                 if request.since.is_some_and(|since| node.updated_at < since) {
                     reached_old = true;
                 } else {
-                    scan.nodes.push(node);
+                    let errored = head_ref_has_error(&reply.errors, index);
+                    let xref_errored = xref_timeline_has_error(&reply.errors);
+                    scan.nodes.push((node, errored, xref_errored));
                 }
             }
             let Some(info) = connection.page_info else {
@@ -1651,18 +2199,40 @@ impl GitHubClient {
         let mut budget = open.budget;
         merge_budget(&mut budget, &closed.budget);
         let mut all_children_complete = true;
+        let mut cross_refs = HashMap::new();
+        let mut invisible = HashSet::new();
         let mut prs: Vec<SyncedPrInput> = open
             .nodes
             .into_iter()
             .chain(closed.nodes)
-            .map(|node| {
-                let (pr, fully_read) = map_pr(node, repo_id, viewer_id, true);
-                all_children_complete &= fully_read;
-                pr
+            .map(|(node, head_ref_errored, xref_errored)| {
+                let mapped = map_pr(
+                    node,
+                    repo_id,
+                    viewer_id,
+                    true,
+                    head_ref_errored,
+                    xref_errored,
+                );
+                all_children_complete &= mapped.fully_read;
+                if mapped.has_invisible_cross_ref {
+                    invisible.insert(mapped.pr.id.clone());
+                }
+                cross_refs.insert(mapped.pr.id.clone(), mapped.cross_ref_pr_ids);
+                mapped.pr
             })
             .collect();
         if let Some(branch) = open.default_branch.as_deref() {
-            add_branch_dependencies(&mut prs, &format!("{owner}/{name}"), branch);
+            let full_name = format!("{owner}/{name}");
+            add_branch_dependencies(
+                &mut prs,
+                &full_name,
+                branch,
+                &cross_refs,
+                &invisible,
+                open.complete,
+            );
+            // Closed history may exceed its bound; only the open scan decides parent edges.
             if open.complete {
                 for pr in &mut prs {
                     pr.replace_dependencies = true;
@@ -1731,7 +2301,7 @@ impl GitHubClient {
         }
 
         let mut items = Vec::new();
-        for node in open.nodes.into_iter().chain(closed.nodes) {
+        for (node, head_ref_errored, xref_errored) in open.nodes.into_iter().chain(closed.nodes) {
             if node.author.as_ref().and_then(|a| a.id.as_deref()) != Some(viewer_id) {
                 continue;
             }
@@ -1739,9 +2309,19 @@ impl GitHubClient {
                 complete = false;
                 continue;
             };
-            let (pr, fully_read) = map_pr(node, &repo.id, viewer_id, false);
-            complete &= fully_read;
-            items.push(ExternalPr { repo, pr });
+            let mapped = map_pr(
+                node,
+                &repo.id,
+                viewer_id,
+                false,
+                head_ref_errored,
+                xref_errored,
+            );
+            complete &= mapped.fully_read;
+            items.push(ExternalPr {
+                repo,
+                pr: mapped.pr,
+            });
         }
         Ok(AuthoredSyncResult {
             items,
@@ -1767,7 +2347,8 @@ impl GitHubClient {
                 .graphql(token, NODES_QUERY, &json!({ "ids": chunk }))
                 .await?;
             merge_budget(&mut result.rate_budget, &reply.budget);
-            result.complete &= reply.errors.is_empty();
+            result.complete &= reply.errors.iter().all(is_timeline_preview_error);
+            let xref_errored = xref_timeline_has_error(&reply.errors);
             let nodes = reply.data.get_mut("nodes").map(Value::take);
             let Some(Value::Array(nodes)) = nodes else {
                 result.complete = false;
@@ -1808,11 +2389,208 @@ impl GitHubClient {
                     result.complete = false;
                     continue;
                 };
-                let (pr, fully_read) = map_pr(node, &repo.id, viewer_id, false);
-                result.complete &= fully_read;
-                result.items.push(ExternalPr { repo, pr });
+                let errored = head_ref_has_error(&reply.errors, index);
+                let mapped = map_pr(node, &repo.id, viewer_id, false, errored, xref_errored);
+                result.complete &= mapped.fully_read;
+                result.items.push(ExternalPr {
+                    repo,
+                    pr: mapped.pr,
+                });
             }
         }
         Ok(result)
+    }
+
+    /// Sends one metadata request; `None` means the resource is not visible to this token.
+    async fn artifact_get(
+        &self,
+        token: &str,
+        url: Url,
+        budget: &mut RateBudgetView,
+    ) -> Result<Option<Response>, GitHubError> {
+        let mut version = HeaderMap::new();
+        version.insert(
+            "x-github-api-version",
+            HeaderValue::from_static(ARTIFACT_API_VERSION),
+        );
+        // `headers` replaces the version set by `authorized`; `header` would append to it.
+        let response = self
+            .authorized(self.http.get(url), token)?
+            .headers(version)
+            .send()
+            .await?;
+        let status = response.status();
+        merge_budget(budget, &rest_budget(response.headers()));
+        match check_status(status, response.headers()) {
+            Err(GitHubError::Forbidden | GitHubError::NotFound) => return Ok(None),
+            checked => checked?,
+        }
+        if status != StatusCode::OK {
+            return Err(GitHubError::Status(status.as_u16()));
+        }
+        Ok(Some(response))
+    }
+
+    async fn read_artifact_pages(
+        &self,
+        token: &str,
+        owner: &str,
+        name: &str,
+        number: i64,
+        commit_oid: &str,
+        budget: &mut RateBudgetView,
+    ) -> Result<ArtifactPageOutcome, GitHubError> {
+        let number = number.to_string();
+        let mut url = endpoint(
+            &self.config.api_base_url,
+            &["repos", owner, name, "pulls", &number, "artifacts"],
+        )?;
+        url.query_pairs_mut().append_pair("commit_oid", commit_oid);
+        let origin = url.origin();
+        let mut next = Some(url);
+        let mut artifacts = Vec::new();
+        let mut complete = true;
+        let mut pages = 0;
+        let mut size = 0;
+        while let Some(url) = next.take() {
+            if pages >= MAX_ARTIFACT_PAGES {
+                complete = false;
+                break;
+            }
+            if budget
+                .rest_remaining
+                .is_some_and(|remaining| remaining < REST_BUDGET_RESERVE)
+            {
+                complete = false;
+                break;
+            }
+            let request = with_page_size(&url, ARTIFACT_PAGE_SIZES[size]);
+            let Some(response) = self.artifact_get(token, request, budget).await? else {
+                return Ok(ArtifactPageOutcome::Unavailable);
+            };
+            let headers = response.headers().clone();
+            let bytes = match read_bounded(response).await {
+                Err(GitHubError::Oversized) if size + 1 < ARTIFACT_PAGE_SIZES.len() => {
+                    size += 1;
+                    next = Some(url);
+                    continue;
+                }
+                body => body?,
+            };
+            pages += 1;
+            complete &= !sso_partial(&headers);
+            let page = parse_artifacts(&bytes);
+            drop(bytes);
+            artifacts.extend(page?);
+            match next_link(&headers) {
+                Ok(Some(link)) => match Url::parse(&link) {
+                    Ok(link) if link.origin() == origin => next = Some(link),
+                    Ok(_) => return Err(GitHubError::ForeignLink),
+                    Err(_) => complete = false,
+                },
+                Ok(None) => {}
+                Err(()) => complete = false,
+            }
+        }
+        Ok(ArtifactPageOutcome::Loaded {
+            artifacts,
+            complete,
+        })
+    }
+
+    /// `None` means the pull request is not visible to this token.
+    async fn fetch_pr_head(
+        &self,
+        token: &str,
+        owner: &str,
+        name: &str,
+        number: i64,
+        budget: &mut RateBudgetView,
+    ) -> Result<Option<RestPull>, GitHubError> {
+        let number = number.to_string();
+        let url = endpoint(
+            &self.config.api_base_url,
+            &["repos", owner, name, "pulls", &number],
+        )?;
+        let Some(response) = self.artifact_get(token, url, budget).await? else {
+            return Ok(None);
+        };
+        let bytes = read_bounded(response).await?;
+        let pull = parse_json::<RestPull>(&bytes);
+        drop(bytes);
+        Ok(Some(pull?))
+    }
+
+    /// Reads artifact metadata (never bodies) for the head and for all commits.
+    ///
+    /// `budget` keeps the latest observed REST limits even when an error is returned.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_pr_artifacts(
+        &self,
+        token: &str,
+        owner: &str,
+        name: &str,
+        number: i64,
+        expected_head_sha: &str,
+        expected_pr_id: &str,
+        budget: &mut RateBudgetView,
+    ) -> Result<PrArtifactsFetch, GitHubError> {
+        let mut merged: BTreeMap<(String, String), SyncedArtifactVersionInput> = BTreeMap::new();
+        let mut complete = true;
+        // The head query runs first, so its copy of a version wins.
+        for commit_oid in [expected_head_sha, "all"] {
+            let outcome = self
+                .read_artifact_pages(token, owner, name, number, commit_oid, budget)
+                .await?;
+            let ArtifactPageOutcome::Loaded {
+                artifacts,
+                complete: query_complete,
+            } = outcome
+            else {
+                return Ok(PrArtifactsFetch::Unavailable {
+                    rate_budget: budget.clone(),
+                });
+            };
+            complete &= query_complete;
+            for meta in artifacts {
+                let Some((mut version, metadata_complete)) = artifact_input(meta) else {
+                    complete = false;
+                    continue;
+                };
+                complete &= metadata_complete;
+                let mut key = (version.artifact_id.clone(), version.version_id.clone());
+                // One identity on two commits means that distinct versions collided. Both are
+                // kept: the later one gets a commit-qualified version id, also its storage key.
+                if merged
+                    .get(&key)
+                    .is_some_and(|known| known.commit_oid != version.commit_oid)
+                {
+                    complete = false;
+                    let oid = version.commit_oid.as_deref().unwrap_or("none");
+                    version.version_id = format!("{}@{oid}", version.version_id);
+                    key.1.clone_from(&version.version_id);
+                }
+                merged.entry(key).or_insert(version);
+            }
+        }
+        let pull = self
+            .fetch_pr_head(token, owner, name, number, budget)
+            .await?;
+        let rate_budget = budget.clone();
+        Ok(match pull {
+            None => PrArtifactsFetch::Unavailable { rate_budget },
+            // The repository name and number may now belong to a different pull request.
+            Some(pull) if pull.node_id.as_deref() != Some(expected_pr_id) => {
+                PrArtifactsFetch::Unavailable { rate_budget }
+            }
+            Some(pull) if pull.head.sha != expected_head_sha => {
+                PrArtifactsFetch::HeadChanged { rate_budget }
+            }
+            Some(_) => PrArtifactsFetch::Loaded {
+                versions: merged.into_values().collect(),
+                complete,
+                rate_budget,
+            },
+        })
     }
 }

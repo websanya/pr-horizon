@@ -26,11 +26,13 @@
 - Эндпоинты `GET/PATCH /api/v1/preferences`, `POST /api/v1/sync` и `GET /api/v1/auth/status`. Команды CLI `hash-password` и `generate-master-key`.
 - Fail-closed проверка `PR_HORIZON_PUBLIC_ORIGIN`. HTTPS и локальная авторизация обязательны при любом не-loopback bind или не-loopback публичном origin. TLS завершает внешний reverse proxy.
 
-## Планы на P2
+## Сделано в P2
 
-Это еще не реализовано.
-
-- P2: только метаданные PR Artifacts и их актуальность относительно HEAD, расширенный timeline, аналитика, граф зависимостей.
+- Read-only адаптер PR Artifacts на версии API `2026-03-10`. Используются только метаданные, поле `body` отбрасывается при десериализации. Адаптер управляется флагом `PR_HORIZON_ARTIFACTS_ENABLED`.
+- Расширенный `timelineItems` с отдельными алиасами для `ready_at` и cross-references. Состояние `head_ref_deleted` определяется при явном `headRef: null`.
+- Граф зависимостей для стеков PR с состояниями `Verified`, `BranchHeuristic`, `Cycle`, `DeletedBranch` и `InvisibleParent`. Компонент `DependencyGraph.vue` не показывает ложных блокеров на `default_branch`.
+- Аналитика `merge_latency` только по смерженным PR, окна `30d/90d/365d` и переход из матрицы или таблицы к фильтрации.
+- Рабочий `compose.prod.yml` с host port `127.0.0.1:8787`. В `deploy.yml` проверяются `VPS_PORT`, `VPS_HOST` и `VPS_USER`, атомарный откат выполняется через `.last_good_release`.
 
 ## Проверки
 

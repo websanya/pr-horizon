@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type {
-  ArtifactVersionItem, CheckRunItem, DependencyEdgeItem, DependencyKind, IssueLinkKind,
+  ArtifactVersionItem, CheckRunItem, DependencyEdgeItem, IssueLinkKind,
   PrDetailResponse, ReviewItem, TimelineEventItem,
 } from '../types/api'
 import {
@@ -10,6 +10,7 @@ import {
 } from '../composables/useFormat'
 import StatusChip from './StatusChip.vue'
 import ExternalLink from './ExternalLink.vue'
+import DependencyGraph, { DEPENDENCY_KINDS } from './DependencyGraph.vue'
 
 const props = defineProps<{
   visible: boolean
@@ -106,14 +107,6 @@ const ISSUE_GROUPS: { kind: IssueLinkKind; title: string }[] = [
   { kind: 'mention', title: 'Mentioned issues' },
   { kind: 'cross_reference', title: 'Cross references' },
 ]
-
-const DEPENDENCY_KINDS: Record<DependencyKind, UiMeta> = {
-  verified: { label: 'Verified', icon: 'lucide:circle-check', tone: 'success' },
-  branch_heuristic: { label: 'Branch heuristic', icon: 'lucide:circle-help', tone: 'warning' },
-  cycle: { label: 'Cycle', icon: 'lucide:circle-alert', tone: 'danger' },
-  deleted_branch: { label: 'Deleted or missing branch', icon: 'lucide:circle-x', tone: 'danger' },
-  invisible_parent: { label: 'Invisible parent', icon: 'lucide:circle-help', tone: 'neutral' },
-}
 
 function isChild(edge: DependencyEdgeItem): boolean {
   return edge.pr_id === pr.value?.id
@@ -243,6 +236,12 @@ function snoozeFor(hours: number): void {
               </ul>
             </template>
             <h3>Stacked PR dependencies</h3>
+            <DependencyGraph
+              :pr-id="pr.id"
+              :pr-label="`#${pr.number}`"
+              :edges="detail.dependencies"
+              @open-pr="(id: string) => emit('open-pr', id)"
+            />
             <ul>
               <li v-for="edge in detail.dependencies" :key="edge.id">
                 <span>{{ isChild(edge) ? `Depends on ${edge.parent_label}` : 'Blocks another pull request' }}</span>
@@ -335,7 +334,10 @@ function snoozeFor(hours: number): void {
           </div>
 
           <div v-else>
-            <p><strong>Metadata only; body is never fetched, stored, or rendered</strong></p>
+            <div class="row">
+              <p><strong>Metadata only; body is never fetched, stored, or rendered</strong></p>
+              <ExternalLink :url="safeExternalUrl(pr.url)" label="Open PR on GitHub" />
+            </div>
             <StatusChip :meta="artifactMeta(pr.artifact_freshness)" />
             <ul>
               <li v-for="version in artifacts" :key="version.version_id">

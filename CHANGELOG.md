@@ -2,9 +2,7 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-There is no public release yet. The entries below describe the P0 and P1 stages.
+## [0.2.0] - 2026-12-26
 
 ### Added
 
@@ -19,3 +17,11 @@ There is no public release yet. The entries below describe the P0 and P1 stages.
 - GitHub App OAuth (PKCE) and fine-grained PAT onboarding UI, `PR_HORIZON_GITHUB_TOKEN` bootstrap, and account status dialog with two-step disconnect and data purge (#5)
 - Read-only live sync for `Maintainer` and `My PRs` with `ETag` caching, GraphQL budget reserve, node reconciliation, `X-GitHub-SSO` partial-result handling, per-collection discussion updates, and two-pass removal of revoked private repositories (#5)
 - `GET/PATCH /api/v1/preferences`, live `POST /api/v1/sync`, and fail-closed `PR_HORIZON_PUBLIC_ORIGIN` validation for reverse-proxy deployments (#5)
+- Read-only PR Artifacts metadata adapter (API version `2026-03-10`) that discards `body` during deserialization, keeps HEAD-bound and newer stale versions side by side, checks `node_id` and `head.sha`, steps down `per_page` on oversized pages, and can be disabled with `PR_HORIZON_ARTIFACTS_ENABLED=false` (#6)
+- Extended `timelineItems` queries with separate `readyTimeline` and `xrefTimeline` aliases, `head_ref_deleted` detection on an explicit null `headRef`, and a stacked pull request dependency graph in `DependencyGraph.vue` (#6)
+- `merge_latency` statistics over merged pull requests only, `30d/90d/365d` analytics windows, and click-to-filter drilldown from the heatmap and table (#6)
+
+### Changed
+
+- Made `compose.prod.yml` a live configuration bound to `127.0.0.1:8787`, and updated `deploy.yml` to validate `VPS_PORT`, `VPS_HOST`, and `VPS_USER`, run with `main() </dev/null`, and roll back atomically through `.last_good_release` (#6)
+- Changed the `osv-scanner.toml` waiver field from `ignoreUntil` to `effectiveUntil` (`2027-03-31`) (#6)

@@ -402,6 +402,13 @@ pub struct ReviewLatencyStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeLatencyStats {
+    pub p50_hours: Option<f64>,
+    pub p90_hours: Option<f64>,
+    pub sample_size: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyticsResponse {
     pub days: u32,
     pub coverage_start: DateTime<Utc>,
@@ -411,6 +418,7 @@ pub struct AnalyticsResponse {
     pub heatmap: Vec<RepoBlockerCell>,
     pub weekly_flow: Vec<WeeklyFlowPoint>,
     pub first_review: ReviewLatencyStats,
+    pub merge_latency: MergeLatencyStats,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

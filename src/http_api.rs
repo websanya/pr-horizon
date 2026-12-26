@@ -11,33 +11,43 @@ use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::uri::Authority;
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
-use axum::{Json, Router};
-use chrono::{DateTime, Utc};
+use axum::{Extension, Json, Router};
+use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
+use zeroize::Zeroizing;
 
+use crate::auth::{self, MasterKey, StoredCredentials};
 use crate::domain::{
-    PinRequest, PrQueryParams, RoleKind, SeenRequest, SnoozeRequest, SyncStatusEvent,
+    AuthStatusResponse, LoginRequest, PatSetupRequest, PinRequest, PrQueryParams,
+    PreferencesPayload, RateBudgetView, RoleKind, SeenRequest, SnoozeRequest, SyncStatusEvent,
     UpdateScopeRequest,
 };
+use crate::github::{GitHubError, OAuthTokenSet, ViewerProfile};
 use crate::telemetry::{AppMetrics, RouteLabel, SyncOutcome};
 use crate::{assets, storage};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_LIMIT: usize = 64 * 1024;
 const FALLBACK_CSP: &str = "default-src 'self'; object-src 'none'; frame-ancestors 'none'";
+const MAX_PAT_LEN: usize = 512;
+const MAX_SAVED_VIEWS_BYTES: usize = 32_768;
+/// Marks an account row that has never been linked to a GitHub user.
+const UNCONFIGURED_NODE_PREFIX: &str = "unconfigured:";
+const CSRF_DOMAIN: &str = "pr-horizon:csrf:v1:";
+const LOGIN_PATH: &str = "/api/v1/auth/login";
 
 #[derive(Debug, Default)]
 pub struct SyncState {
@@ -61,11 +71,29 @@ pub struct AppState {
     pub sync_state: Arc<Mutex<SyncState>>,
 }
 
+/// Optional live-mode services. The default has everything switched off.
+#[derive(Clone, Debug, Default)]
+pub struct P1Services {
+    pub password_verifier: Option<crate::auth::LocalPasswordVerifier>,
+    pub master_key: Option<crate::auth::MasterKey>,
+    pub github_app: Option<crate::github::GitHubAppConfig>,
+    pub github_client: Option<crate::github::GitHubClient>,
+    pub pkce_store: crate::auth::OAuthPkceStore,
+    pub sync: Option<crate::sync::SyncCoordinator>,
+    pub cookie_secure: bool,
+    /// Externally visible origin (`scheme://host[:port]`), e.g. behind a reverse proxy.
+    pub public_origin: Option<String>,
+}
+
 /// API failure with a generic body. Internal details are never exposed.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 pub enum ApiError {
     #[error("invalid request")]
     BadRequest,
+    #[error("authentication required")]
+    Unauthorized,
+    #[error("GitHub rejected the credentials")]
+    GithubRejected,
     #[error("cross-origin request refused")]
     Forbidden,
     #[error("host not served here")]
@@ -74,9 +102,15 @@ pub enum ApiError {
     NotFound,
     #[error("request conflicts with current state")]
     Conflict,
+    #[error("GitHub is not connected")]
+    GithubNotConnected,
+    #[error("too many attempts")]
+    TooManyRequests,
     #[error("internal error")]
     Internal,
-    #[error("not implemented before P1")]
+    #[error("GitHub request failed")]
+    Upstream,
+    #[error("not implemented")]
     NotImplemented,
 }
 
@@ -84,11 +118,16 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = match self {
             Self::BadRequest => (StatusCode::BAD_REQUEST, "bad_request"),
+            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            Self::GithubRejected => (StatusCode::UNAUTHORIZED, "github_unauthorized"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             Self::Misdirected => (StatusCode::MISDIRECTED_REQUEST, "misdirected_request"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             Self::Conflict => (StatusCode::CONFLICT, "conflict"),
+            Self::GithubNotConnected => (StatusCode::CONFLICT, "github_not_connected"),
+            Self::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            Self::Upstream => (StatusCode::BAD_GATEWAY, "github_unavailable"),
             Self::NotImplemented => (StatusCode::NOT_IMPLEMENTED, "not_implemented"),
         };
         let body = json!({ "error": code, "message": self.to_string() });
@@ -98,7 +137,7 @@ impl IntoResponse for ApiError {
 
 fn internal<E>(_error: E) -> ApiError {
     // The error text may carry SQL or private values, so only the fact is logged.
-    tracing::error!("storage operation failed");
+    tracing::error!("internal operation failed");
     ApiError::Internal
 }
 
@@ -113,28 +152,142 @@ fn body<T>(payload: Payload<T>) -> Result<T, ApiError> {
     payload.map(|Json(v)| v).map_err(|_| ApiError::BadRequest)
 }
 
+/// Normalized form of the configured public origin.
+#[derive(Clone)]
+struct PublicOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl PublicOrigin {
+    fn parse(raw: &str) -> Option<Self> {
+        let url = reqwest::Url::parse(raw).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        Some(Self {
+            scheme: url.scheme().to_owned(),
+            host: url.host_str()?.to_ascii_lowercase(),
+            port: url.port_or_known_default()?,
+        })
+    }
+
+    /// True when `host[:port]` names this origin. A missing port means the scheme default.
+    fn matches_authority(&self, raw: &str) -> bool {
+        if raw.contains('@') {
+            return false;
+        }
+        let Ok(authority) = raw.parse::<Authority>() else {
+            return false;
+        };
+        if !authority.host().eq_ignore_ascii_case(&self.host) {
+            return false;
+        }
+        if let Some(port) = authority.port_u16() {
+            port == self.port
+        } else {
+            // An unparsable port must not count as an absent one.
+            let default_port = if self.scheme == "https" { 443 } else { 80 };
+            authority.as_str() == authority.host() && self.port == default_port
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SecurityPolicy {
     csp: HeaderValue,
     bound_host: Option<String>,
+    public_origin: Option<PublicOrigin>,
     /// Synthetic data deliberately exposed beyond loopback.
     any_host: bool,
+    /// The browser reaches this server over TLS.
+    https: bool,
+}
+
+/// Shared between the session guard and the handlers that change who is connected.
+#[derive(Clone)]
+struct SessionHub {
+    /// Bumped on logout and disconnect to close open event streams.
+    revoked: Arc<watch::Sender<u64>>,
+    /// Serializes connect, disconnect and logout.
+    connect_lock: Arc<Mutex<()>>,
+}
+
+impl SessionHub {
+    fn new() -> Self {
+        Self {
+            revoked: Arc::new(watch::channel(0).0),
+            connect_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn mark(&self) -> u64 {
+        *self.revoked.borrow()
+    }
+
+    fn revoke(&self) {
+        self.revoked
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
+}
+
+#[derive(Clone)]
+struct SessionPolicy {
+    pool: SqlitePool,
+    account_id: String,
+    cookie_secure: bool,
+    required: bool,
+    auth_generation: Option<String>,
+    hub: SessionHub,
+}
+
+#[derive(Clone)]
+struct ActiveSession {
+    id: String,
+    csrf_token: Zeroizing<String>,
+    expires_at: DateTime<Utc>,
+    /// Revocation counter as it was before this session was looked up.
+    revocation_mark: u64,
+}
+
+/// Inserted into every request by the session guard.
+#[derive(Clone)]
+struct SessionContext(Option<ActiveSession>);
+
+impl SessionContext {
+    fn id(&self) -> Option<&str> {
+        self.0.as_ref().map(|session| session.id.as_str())
+    }
+
+    fn csrf_token(&self) -> Option<String> {
+        self.0
+            .as_ref()
+            .map(|session| session.csrf_token.as_str().to_owned())
+    }
+}
+
+fn local_auth_required(state: &AppState) -> bool {
+    state.has_local_auth && !state.demo_mode
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let policy = SecurityPolicy {
-        csp: HeaderValue::from_str(&state.csp_header)
-            .unwrap_or_else(|_| HeaderValue::from_static(FALLBACK_CSP)),
-        bound_host: state.bound_host.clone(),
-        any_host: state.demo_mode && state.allow_non_loopback,
-    };
-    let metrics = Arc::clone(&state.metrics);
+    build_router_with_services(state, P1Services::default())
+}
 
+fn routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_text))
         .route("/events", get(events))
+        .route("/api/v1/auth/status", get(auth_status))
+        .route(LOGIN_PATH, post(login))
+        .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/pat", post(setup_pat))
+        .route("/api/v1/auth/github/start", post(github_start))
+        .route("/api/v1/auth/github/callback", get(github_callback))
+        .route("/api/v1/auth/disconnect", post(disconnect))
         .route("/api/v1/me", get(me))
         .route("/api/v1/scopes", get(scopes))
         .route("/api/v1/scopes/{repo_id}", patch(update_scope))
@@ -146,11 +299,50 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/prs/{id}/seen", post(mark_seen))
         .route("/api/v1/prs/{id}/pin", post(set_pin))
         .route("/api/v1/prs/{id}/snooze", post(set_snooze))
-        .route("/api/v1/preferences", patch(preferences))
+        .route(
+            "/api/v1/preferences",
+            get(get_preferences).patch(patch_preferences),
+        )
         .route("/api/v1/sync", post(sync))
         .fallback(assets::static_handler)
+}
+
+pub fn build_router_with_services(state: AppState, mut services: P1Services) -> Router {
+    // Demo data never sits behind a password.
+    if state.demo_mode {
+        services.password_verifier = None;
+    }
+    let policy = SecurityPolicy {
+        csp: HeaderValue::from_str(&state.csp_header)
+            .unwrap_or_else(|_| HeaderValue::from_static(FALLBACK_CSP)),
+        bound_host: state.bound_host.clone(),
+        public_origin: services
+            .public_origin
+            .as_deref()
+            .and_then(PublicOrigin::parse),
+        any_host: state.demo_mode && state.allow_non_loopback,
+        https: services.cookie_secure,
+    };
+    let hub = SessionHub::new();
+    let sessions = SessionPolicy {
+        pool: state.pool.clone(),
+        account_id: state.account_id.clone(),
+        cookie_secure: services.cookie_secure,
+        required: local_auth_required(&state),
+        auth_generation: services
+            .password_verifier
+            .as_ref()
+            .map(|verifier| verifier.auth_generation().to_owned()),
+        hub: hub.clone(),
+    };
+    let metrics = Arc::clone(&state.metrics);
+
+    routes()
         .with_state(state)
         // Layers run from the last one added to the first.
+        .layer(middleware::from_fn_with_state(sessions, session_guard))
+        .layer(Extension(services))
+        .layer(Extension(hub))
         .layer(RequestBodyLimitLayer::new(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -158,7 +350,7 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request<Body>| {
-                // Never the URI: it carries IDs and search text.
+                // Never the URI: it carries IDs, search text and OAuth codes.
                 tracing::info_span!(
                     "http_request",
                     method = %request.method(),
@@ -185,6 +377,7 @@ fn route_label<B>(request: &axum::http::Request<B>) -> RouteLabel {
         Some("/api/v1/me") => RouteLabel::Me,
         Some("/api/v1/sync") => RouteLabel::Sync,
         Some("/api/v1/preferences") => RouteLabel::Preferences,
+        Some(path) if path.starts_with("/api/v1/auth/") => RouteLabel::Auth,
         _ => RouteLabel::Other,
     }
 }
@@ -209,9 +402,17 @@ fn is_private_path(path: &str) -> bool {
     )
 }
 
-/// Loopback names with any port, or exactly the bound address.
-fn host_allowed(host: &str, bound_host: Option<&str>) -> bool {
-    if host == "::1" || bound_host.is_some_and(|b| host.eq_ignore_ascii_case(b)) {
+/// Routes that need a session and an explicit host.
+fn is_guarded_path(path: &str) -> bool {
+    path.starts_with("/api/") || path == "/events" || path == "/metrics"
+}
+
+/// Loopback names with any port, exactly the bound address, or the public origin's host.
+fn host_allowed(host: &str, bound_host: Option<&str>, public: Option<&PublicOrigin>) -> bool {
+    if host == "::1"
+        || bound_host.is_some_and(|b| host.eq_ignore_ascii_case(b))
+        || public.is_some_and(|origin| origin.matches_authority(host))
+    {
         return true;
     }
     !host.contains('@')
@@ -221,41 +422,90 @@ fn host_allowed(host: &str, bound_host: Option<&str>) -> bool {
         })
 }
 
-/// True when the request names a host outside the allowlist (DNS rebinding).
-/// A request that names no host at all passes.
+/// True when the request names a host outside the allowlist (DNS rebinding), or a
+/// guarded route names no host at all.
 fn foreign_host(request: &Request, policy: &SecurityPolicy) -> bool {
+    if policy.any_host {
+        return false;
+    }
     let bound = policy.bound_host.as_deref();
+    let public = policy.public_origin.as_ref();
+    let has_browser_headers = request.headers().contains_key(header::ORIGIN)
+        || request
+            .headers()
+            .keys()
+            .any(|k| k.as_str().starts_with("sec-fetch-"));
+    let missing = is_guarded_path(request.uri().path())
+        && has_browser_headers
+        && !request.headers().contains_key(header::HOST)
+        && request.uri().authority().is_none();
     let bad_header = request
         .headers()
         .get_all(header::HOST)
         .iter()
-        .any(|v| !v.to_str().is_ok_and(|h| host_allowed(h, bound)));
+        .any(|v| !v.to_str().is_ok_and(|h| host_allowed(h, bound, public)));
     let bad_target = request
         .uri()
         .authority()
-        .is_some_and(|a| !host_allowed(a.as_str(), bound));
-    !policy.any_host && (bad_header || bad_target)
+        .is_some_and(|a| !host_allowed(a.as_str(), bound, public));
+    missing || bad_header || bad_target
 }
 
-/// True when an `Origin` header is present and is not the requested, allowed host.
+/// Lower-cased host and effective port.
+fn host_and_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    if raw.contains('@') {
+        return None;
+    }
+    let authority = raw.parse::<Authority>().ok()?;
+    Some((
+        authority.host().to_ascii_lowercase(),
+        authority.port_u16().unwrap_or(default_port),
+    ))
+}
+
+/// True when an `Origin` header is present and is neither the public origin nor equal to
+/// the requested scheme, host and port.
 fn foreign_origin(request: &Request, policy: &SecurityPolicy) -> bool {
     let Some(origin) = request.headers().get(header::ORIGIN) else {
         return false;
     };
+    let Some((origin_scheme, origin_authority)) =
+        origin.to_str().ok().and_then(|v| v.split_once("://"))
+    else {
+        return true;
+    };
+    // A reverse proxy may rewrite `Host`, so this match does not depend on it.
+    if policy.public_origin.as_ref().is_some_and(|public| {
+        origin_scheme.eq_ignore_ascii_case(&public.scheme)
+            && public.matches_authority(origin_authority)
+    }) {
+        return false;
+    }
+    let scheme = request
+        .uri()
+        .scheme_str()
+        .unwrap_or(if policy.https { "https" } else { "http" });
+    let default_port = if scheme == "https" { 443 } else { 80 };
     let host = request
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .or_else(|| request.uri().authority().map(Authority::as_str));
-    let origin_host = origin.to_str().ok().and_then(|v| {
-        v.strip_prefix("https://")
-            .or_else(|| v.strip_prefix("http://"))
-    });
-    let (Some(origin_host), Some(host)) = (origin_host, host) else {
+    let Some(host) = host else {
         return true;
     };
-    !origin_host.eq_ignore_ascii_case(host)
-        || (!policy.any_host && !host_allowed(origin_host, policy.bound_host.as_deref()))
+    if !origin_scheme.eq_ignore_ascii_case(scheme) {
+        return true;
+    }
+    let requested = host_and_port(host, default_port);
+    // The public origin is deliberately absent here: it was only acceptable exactly.
+    requested.is_none()
+        || requested != host_and_port(origin_authority, default_port)
+        || (!policy.any_host && !host_allowed(origin_authority, policy.bound_host.as_deref(), None))
+}
+
+fn is_safe_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
 async fn security_headers(
@@ -264,10 +514,7 @@ async fn security_headers(
     next: Next,
 ) -> Response {
     let private = is_private_path(request.uri().path());
-    let safe_method = matches!(
-        *request.method(),
-        Method::GET | Method::HEAD | Method::OPTIONS
-    );
+    let safe_method = is_safe_method(request.method());
     let cross_site = request
         .headers()
         .get("sec-fetch-site")
@@ -300,6 +547,530 @@ async fn security_headers(
     response
 }
 
+/// The single session cookie across all `Cookie` headers. Duplicates are refused.
+fn session_token(headers: &HeaderMap, secure: bool) -> Result<Option<Zeroizing<String>>, ApiError> {
+    let mut found = None;
+    for value in &headers.get_all(header::COOKIE) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        let Ok(cookie) = auth::extract_session_cookie_strict(Some(value), secure) else {
+            return Err(ApiError::BadRequest);
+        };
+        if let Some(cookie) = cookie
+            && found.replace(Zeroizing::new(cookie)).is_some()
+        {
+            return Err(ApiError::BadRequest);
+        }
+    }
+    Ok(found)
+}
+
+/// Derived from the `HttpOnly` session secret, so it can be re-issued without storing it.
+fn derive_csrf(session_token: &str) -> Zeroizing<String> {
+    let input = Zeroizing::new(format!("{CSRF_DOMAIN}{session_token}"));
+    Zeroizing::new(auth::sha256_b64url(input.as_bytes()))
+}
+
+async fn session_guard(
+    State(policy): State<SessionPolicy>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    let guarded = is_guarded_path(path);
+    let exempt = matches!(
+        path,
+        "/api/v1/auth/status" | LOGIN_PATH | "/api/v1/auth/github/callback"
+    );
+    let is_login = path == LOGIN_PATH;
+    let token = if guarded {
+        match session_token(request.headers(), policy.cookie_secure) {
+            Ok(token) => token,
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        None
+    };
+
+    let revocation_mark = policy.hub.mark();
+    let mut session = None;
+    let mut csrf_hash = None;
+    if let Some(token) = token {
+        let found = storage::find_session_by_token_hash(
+            &policy.pool,
+            &policy.account_id,
+            &auth::sha256_b64url(token.as_bytes()),
+            policy.auth_generation.as_deref(),
+            Utc::now(),
+        )
+        .await;
+        match found {
+            Ok(Some(record)) => {
+                csrf_hash = Some(record.csrf_hash);
+                session = Some(ActiveSession {
+                    id: record.id,
+                    csrf_token: derive_csrf(&token),
+                    expires_at: record.expires_at,
+                    revocation_mark,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => return internal(error).into_response(),
+        }
+    }
+
+    if policy.required && guarded && !exempt && session.is_none() {
+        return ApiError::Unauthorized.into_response();
+    }
+    if let Some(expected) = csrf_hash
+        && !is_login
+        && !is_safe_method(request.method())
+    {
+        let valid = request
+            .headers()
+            .get(auth::CSRF_HEADER_NAME)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| auth::verify_hash_ct(&expected, value));
+        if !valid {
+            return ApiError::Forbidden.into_response();
+        }
+    }
+    request.extensions_mut().insert(SessionContext(session));
+    next.run(request).await
+}
+
+/// Creates the local account row if it is missing, without touching an existing one.
+///
+/// # Errors
+/// Fails when the database cannot be written.
+pub async fn ensure_account(pool: &SqlitePool, account_id: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO accounts (id, github_node_id, login, name, avatar_url, auth_mode, created_at)
+         VALUES (?1, ?2, 'local', NULL, NULL, 'unconfigured', ?3)
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(account_id)
+    .bind(format!("{UNCONFIGURED_NODE_PREFIX}{account_id}"))
+    .bind(Utc::now())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Encrypts and stores a verified GitHub connection in one transaction. Data belonging
+/// to a previously connected, different GitHub user is purged with it.
+/// `bootstrap_suppressed` keeps `PR_HORIZON_GITHUB_TOKEN` from being applied on restart.
+///
+/// # Errors
+/// Fails when encryption or a database write fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn store_github_connection(
+    pool: &SqlitePool,
+    account_id: &str,
+    master_key: &MasterKey,
+    auth_mode: &str,
+    viewer: &ViewerProfile,
+    tokens: &OAuthTokenSet,
+    budget: &RateBudgetView,
+    bootstrap_suppressed: bool,
+) -> anyhow::Result<()> {
+    let credentials = StoredCredentials {
+        access_token: tokens.access_token.as_str().to_owned(),
+        refresh_token: tokens
+            .refresh_token
+            .as_ref()
+            .map(|token| token.as_str().to_owned()),
+    };
+    let blob = master_key.encrypt_credentials(account_id, auth_mode, &credentials)?;
+    let now = Utc::now();
+    let record = storage::EncryptedCredentialRecord {
+        auth_mode: auth_mode.to_owned(),
+        nonce_b64: blob.nonce_b64,
+        ciphertext_b64: blob.ciphertext_b64,
+        access_expires_at: tokens.access_expires_at,
+        refresh_expires_at: tokens.refresh_expires_at,
+        updated_at: now,
+        // Assigned by the storage transaction.
+        generation: 0,
+    };
+    ensure_account(pool, account_id).await?;
+    storage::connect_github_account(
+        pool,
+        account_id,
+        &viewer.id,
+        &viewer.login,
+        viewer.name.as_deref(),
+        viewer.avatar_url.as_deref(),
+        &record,
+        budget,
+        bootstrap_suppressed,
+        now,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_sync(services: &P1Services) {
+    if let Some(sync) = &services.sync {
+        sync.clear_error().await;
+        sync.trigger_now();
+    }
+}
+
+async fn connection_generation(state: &AppState) -> Result<i64, ApiError> {
+    storage::get_connection_generation(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)
+}
+
+/// Details are only filled in for an authenticated caller.
+async fn status_response(
+    state: &AppState,
+    services: &P1Services,
+    authenticated: bool,
+    csrf_token: Option<String>,
+) -> Result<AuthStatusResponse, ApiError> {
+    let mut status = AuthStatusResponse {
+        demo_mode: state.demo_mode,
+        local_auth_required: local_auth_required(state),
+        authenticated,
+        github_connected: false,
+        github_app_configured: services.github_app.is_some(),
+        master_key_configured: services.master_key.is_some(),
+        auth_mode: if state.demo_mode {
+            "demo"
+        } else {
+            "unconfigured"
+        }
+        .to_owned(),
+        login: None,
+        csrf_token,
+        coverage_complete: false,
+        last_sync_at: None,
+        rate_budget: None,
+        sync_error: None,
+    };
+    if !authenticated {
+        return Ok(status);
+    }
+    if !state.demo_mode {
+        let record = storage::load_encrypted_credentials(&state.pool, &state.account_id)
+            .await
+            .map_err(internal)?;
+        if let Some(record) = record {
+            status.github_connected = true;
+            status.auth_mode = record.auth_mode;
+        }
+    }
+    let visible = state.demo_mode || status.github_connected;
+    let me = storage::get_me(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)?
+        .filter(|_| visible);
+    if let Some(me) = me {
+        status.login = Some(me.login);
+        status.coverage_complete = me.coverage_complete;
+        status.last_sync_at = me.last_sync_at;
+    }
+    status.rate_budget = storage::get_rate_budget(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)?;
+    if let Some(sync) = &services.sync {
+        status.sync_error = sync.last_error().await;
+    }
+    Ok(status)
+}
+
+async fn auth_status(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    Extension(session): Extension<SessionContext>,
+) -> Result<Response, ApiError> {
+    let authenticated = !local_auth_required(&state) || session.0.is_some();
+    let status = status_response(&state, &services, authenticated, session.csrf_token()).await?;
+    Ok(Json(status).into_response())
+}
+
+async fn login(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    payload: Payload<LoginRequest>,
+) -> Result<Response, ApiError> {
+    let verifier = services
+        .password_verifier
+        .as_ref()
+        .ok_or(ApiError::BadRequest)?;
+    let password = Zeroizing::new(body(payload)?.password);
+    match verifier.verify(&password).await.map_err(internal)? {
+        Some(true) => {}
+        Some(false) => return Err(ApiError::Unauthorized),
+        None => return Err(ApiError::TooManyRequests),
+    }
+    ensure_account(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)?;
+    let token = auth::mint_token().map_err(internal)?;
+    let session_id = auth::mint_token().map_err(internal)?;
+    let csrf = derive_csrf(&token);
+    let now = Utc::now();
+    storage::create_session(
+        &state.pool,
+        &state.account_id,
+        &session_id,
+        &auth::sha256_b64url(token.as_bytes()),
+        &auth::sha256_b64url(csrf.as_bytes()),
+        Some(verifier.auth_generation()),
+        now,
+        now + TimeDelta::seconds(auth::SESSION_TTL_SECS),
+    )
+    .await
+    .map_err(internal)?;
+    let cookie = auth::build_session_cookie(&token, services.cookie_secure, auth::SESSION_TTL_SECS);
+    let status = status_response(&state, &services, true, Some(csrf.as_str().to_owned())).await?;
+    Ok(([(header::SET_COOKIE, cookie)], Json(status)).into_response())
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    Extension(hub): Extension<SessionHub>,
+    Extension(session): Extension<SessionContext>,
+) -> Result<Response, ApiError> {
+    let _guard = hub.connect_lock.lock().await;
+    if let Some(id) = session.id() {
+        storage::delete_session(&state.pool, &state.account_id, id)
+            .await
+            .map_err(internal)?;
+        services.pkce_store.invalidate_session(id);
+        hub.revoke();
+    }
+    let cookie = auth::build_clear_session_cookie(services.cookie_secure);
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response())
+}
+
+async fn setup_pat(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    Extension(hub): Extension<SessionHub>,
+    Extension(session): Extension<SessionContext>,
+    payload: Payload<PatSetupRequest>,
+) -> Result<Response, ApiError> {
+    if state.demo_mode {
+        return Err(ApiError::Conflict);
+    }
+    let raw = Zeroizing::new(body(payload)?.token);
+    let token = raw.trim();
+    if token.is_empty() || token.len() > MAX_PAT_LEN {
+        return Err(ApiError::BadRequest);
+    }
+    let (Some(master_key), Some(client)) = (&services.master_key, &services.github_client) else {
+        return Err(ApiError::BadRequest);
+    };
+    let mark = session
+        .0
+        .as_ref()
+        .map_or_else(|| hub.mark(), |active| active.revocation_mark);
+    let generation = connection_generation(&state).await?;
+    let (viewer, budget) = client
+        .fetch_viewer(token)
+        .await
+        .map_err(|error| match error {
+            GitHubError::Unauthorized | GitHubError::Forbidden | GitHubError::GraphqlForbidden => {
+                ApiError::GithubRejected
+            }
+            _ => ApiError::Upstream,
+        })?;
+    let tokens = OAuthTokenSet {
+        access_token: Zeroizing::new(token.to_owned()),
+        refresh_token: None,
+        access_expires_at: None,
+        refresh_expires_at: None,
+    };
+    {
+        let _guard = hub.connect_lock.lock().await;
+        // A logout, disconnect or other connection during the GitHub call wins.
+        if hub.mark() != mark || connection_generation(&state).await? != generation {
+            return Err(ApiError::Conflict);
+        }
+        store_github_connection(
+            &state.pool,
+            &state.account_id,
+            master_key,
+            "pat",
+            &viewer,
+            &tokens,
+            &budget,
+            true,
+        )
+        .await
+        .map_err(internal)?;
+        services.pkce_store.invalidate_all();
+    }
+    start_sync(&services).await;
+    let status = status_response(&state, &services, true, session.csrf_token()).await?;
+    Ok(Json(status).into_response())
+}
+
+/// `302 Found`; the built-in redirect helpers use other status codes.
+fn found(location: &str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, location.to_owned())]).into_response()
+}
+
+async fn github_start(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    Extension(session): Extension<SessionContext>,
+) -> Result<Json<Value>, ApiError> {
+    if state.demo_mode {
+        return Err(ApiError::Conflict);
+    }
+    let (Some(app), Some(_), Some(client)) = (
+        &services.github_app,
+        &services.master_key,
+        &services.github_client,
+    ) else {
+        return Err(ApiError::BadRequest);
+    };
+    let generation = connection_generation(&state).await?;
+    let flow = services
+        .pkce_store
+        .start(session.id(), generation, Utc::now())
+        .map_err(|_| ApiError::Conflict)?;
+    let url = client
+        .build_authorize_url(app, &flow.state, &flow.code_challenge)
+        .map_err(internal)?;
+    Ok(Json(json!({ "authorize_url": url })))
+}
+
+/// A `SameSite=Strict` cookie is withheld on the redirect back from GitHub. One
+/// same-origin reload sends it; without a session after that, sign-in is required.
+fn session_required(headers: &HeaderMap, uri: &Uri) -> Response {
+    let cross_site = headers
+        .get("sec-fetch-site")
+        .is_some_and(|v| v == "cross-site");
+    if cross_site && let Some(target) = uri.path_and_query() {
+        return (
+            StatusCode::OK,
+            [(header::REFRESH, format!("0; url={target}"))],
+        )
+            .into_response();
+    }
+    found("/?auth_error=session_required")
+}
+
+#[derive(Deserialize)]
+struct CallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn github_callback(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    Extension(hub): Extension<SessionHub>,
+    Extension(session): Extension<SessionContext>,
+    headers: HeaderMap,
+    uri: Uri,
+    params: Params<CallbackParams>,
+) -> Result<Response, ApiError> {
+    if state.demo_mode {
+        return Err(ApiError::Conflict);
+    }
+    if local_auth_required(&state) && session.0.is_none() {
+        return Ok(session_required(&headers, &uri));
+    }
+    let params = query(params)?;
+    if params.error.is_some() {
+        if let Some(value) = params.state.as_deref() {
+            let _ = services
+                .pkce_store
+                .consume_any(value, session.id(), Utc::now());
+        }
+        return Ok(found("/?auth_error=access_denied"));
+    }
+    let (Some(app), Some(master_key), Some(client)) = (
+        &services.github_app,
+        &services.master_key,
+        &services.github_client,
+    ) else {
+        return Err(ApiError::BadRequest);
+    };
+    let mark = session
+        .0
+        .as_ref()
+        .map_or_else(|| hub.mark(), |active| active.revocation_mark);
+    let generation = connection_generation(&state).await?;
+    let verifier = params.state.as_deref().and_then(|value| {
+        services
+            .pkce_store
+            .consume(value, session.id(), generation, Utc::now())
+    });
+    let (Some(verifier), Some(code)) = (verifier, params.code.map(Zeroizing::new)) else {
+        return Ok(found("/?auth_error=invalid_state"));
+    };
+    let exchange = async {
+        let tokens = client
+            .exchange_oauth_code(app, &code, &verifier)
+            .await
+            .ok()?;
+        let (viewer, budget) = client.fetch_viewer(&tokens.access_token).await.ok()?;
+        Some((tokens, viewer, budget))
+    };
+    // Both calls share one deadline, shorter than `REQUEST_TIMEOUT`.
+    let Ok(Some((tokens, viewer, budget))) =
+        tokio::time::timeout(Duration::from_secs(12), exchange).await
+    else {
+        return Ok(found("/?auth_error=exchange_failed"));
+    };
+    {
+        let _guard = hub.connect_lock.lock().await;
+        if hub.mark() != mark || connection_generation(&state).await? != generation {
+            return Ok(found("/?auth_error=invalid_state"));
+        }
+        store_github_connection(
+            &state.pool,
+            &state.account_id,
+            master_key,
+            "github_app",
+            &viewer,
+            &tokens,
+            &budget,
+            true,
+        )
+        .await
+        .map_err(internal)?;
+        services.pkce_store.invalidate_all();
+    }
+    start_sync(&services).await;
+    Ok(found("/"))
+}
+
+async fn disconnect(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    Extension(hub): Extension<SessionHub>,
+    Extension(session): Extension<SessionContext>,
+) -> Result<Response, ApiError> {
+    if state.demo_mode {
+        return Err(ApiError::Conflict);
+    }
+    {
+        let _guard = hub.connect_lock.lock().await;
+        storage::purge_account_github_data(&state.pool, &state.account_id)
+            .await
+            .map_err(internal)?;
+        services.pkce_store.invalidate_all();
+        hub.revoke();
+    }
+    if let Some(sync) = &services.sync {
+        sync.clear_error().await;
+    }
+    let status = status_response(&state, &services, true, session.csrf_token()).await?;
+    Ok(Json(status).into_response())
+}
+
 async fn healthz(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "status": "ok", "uptime_seconds": state.started_at.elapsed().as_secs() }))
 }
@@ -320,16 +1091,47 @@ async fn metrics_text(State(state): State<AppState>) -> Result<Response, ApiErro
     Ok(([(header::CONTENT_TYPE, content_type)], text).into_response())
 }
 
+/// The stream ends when the session is revoked or expires.
 async fn events(
     State(state): State<AppState>,
+    Extension(hub): Extension<SessionHub>,
+    Extension(session): Extension<SessionContext>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = BroadcastStream::new(state.event_tx.subscribe()).filter_map(|item| async move {
-        match item {
-            Ok(event) => Event::default().json_data(&event).ok().map(Ok),
-            // The client fell behind and should reload.
-            Err(_) => Some(Ok(Event::default().event("resync").data("{}"))),
-        }
+    let mut revoked = hub.revoked.subscribe();
+    let mark = session
+        .0
+        .as_ref()
+        .map_or_else(|| hub.mark(), |active| active.revocation_mark);
+    let deadline = session.0.as_ref().map(|active| {
+        let left = (active.expires_at - Utc::now())
+            .to_std()
+            .unwrap_or_default();
+        tokio::time::Instant::now() + left
     });
+    let closed = async move {
+        let revocation = async {
+            let _ = revoked.wait_for(|current| *current != mark).await;
+        };
+        let expiry = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = revocation => {}
+            () = expiry => {}
+        }
+    };
+    let stream = BroadcastStream::new(state.event_tx.subscribe())
+        .filter_map(|item| async move {
+            match item {
+                Ok(event) => Event::default().json_data(&event).ok().map(Ok),
+                // The client fell behind and should reload.
+                Err(_) => Some(Ok(Event::default().event("resync").data("{}"))),
+            }
+        })
+        .take_until(closed);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
@@ -528,8 +1330,31 @@ async fn set_snooze(
     }
 }
 
-async fn preferences() -> ApiError {
-    ApiError::NotImplemented
+async fn get_preferences(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let preferences = storage::get_preferences(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)?;
+    Ok(Json(preferences).into_response())
+}
+
+async fn patch_preferences(
+    State(state): State<AppState>,
+    payload: Payload<PreferencesPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let request = body(payload)?;
+    let size = serde_json::to_string(&request.saved_views)
+        .map_err(internal)?
+        .len();
+    if !request.saved_views.is_array() || size > MAX_SAVED_VIEWS_BYTES {
+        return Err(ApiError::BadRequest);
+    }
+    ensure_account(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)?;
+    storage::save_preferences(&state.pool, &state.account_id, &request.saved_views)
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 fn demo_sync_event(at: DateTime<Utc>, coverage_complete: bool) -> SyncStatusEvent {
@@ -543,13 +1368,37 @@ fn demo_sync_event(at: DateTime<Utc>, coverage_complete: bool) -> SyncStatusEven
     }
 }
 
-async fn sync(State(state): State<AppState>) -> Result<Response, ApiError> {
+async fn live_sync(state: &AppState, services: &P1Services) -> Result<Response, ApiError> {
+    let connected = storage::load_encrypted_credentials(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)?
+        .is_some();
+    if !connected {
+        return Err(ApiError::GithubNotConnected);
+    }
+    let coordinator = services.sync.as_ref().ok_or(ApiError::Internal)?;
+    let coverage_complete = storage::get_me(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)?
+        .is_some_and(|me| me.coverage_complete);
+    coordinator.trigger_now();
+    let event = SyncStatusEvent {
+        phase: "queued".to_owned(),
+        processed: 0,
+        total: None,
+        coverage_complete,
+        message: Some("Synchronization queued".to_owned()),
+        at: Utc::now(),
+    };
+    Ok((StatusCode::ACCEPTED, Json(event)).into_response())
+}
+
+async fn sync(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+) -> Result<Response, ApiError> {
     if !state.demo_mode {
-        let body = json!({
-            "error": "not_implemented",
-            "message": "live GitHub synchronization is planned for P1; nothing was synced"
-        });
-        return Ok((StatusCode::NOT_IMPLEMENTED, Json(body)).into_response());
+        return live_sync(&state, &services).await;
     }
     let now = Utc::now();
     let coverage_complete = storage::touch_demo_sync(&state.pool, &state.account_id, now)

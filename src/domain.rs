@@ -446,3 +446,80 @@ pub struct SyncStatusEvent {
     pub message: Option<String>,
     pub at: DateTime<Utc>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateBudgetView {
+    pub rest_remaining: Option<i64>,
+    pub rest_limit: Option<i64>,
+    pub rest_reset_at: Option<DateTime<Utc>>,
+    pub graphql_remaining: Option<i64>,
+    pub graphql_limit: Option<i64>,
+    pub graphql_cost_last: Option<i64>,
+    pub graphql_reset_at: Option<DateTime<Utc>>,
+    pub backoff_until: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AuthStatusResponse {
+    pub demo_mode: bool,
+    pub local_auth_required: bool,
+    pub authenticated: bool,
+    pub github_connected: bool,
+    pub github_app_configured: bool,
+    pub master_key_configured: bool,
+    /// `demo`, `github_app`, `pat` or `unconfigured`.
+    pub auth_mode: String,
+    pub login: Option<String>,
+    pub csrf_token: Option<String>,
+    pub coverage_complete: bool,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub rate_budget: Option<RateBudgetView>,
+    pub sync_error: Option<String>,
+}
+
+impl std::fmt::Debug for AuthStatusResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthStatusResponse")
+            .field("demo_mode", &self.demo_mode)
+            .field("authenticated", &self.authenticated)
+            .field("github_connected", &self.github_connected)
+            .field("auth_mode", &self.auth_mode)
+            .field(
+                "csrf_token",
+                &self.csrf_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct LoginRequest {
+    pub password: String,
+}
+
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct PatSetupRequest {
+    pub token: String,
+}
+
+impl std::fmt::Debug for PatSetupRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PatSetupRequest")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreferencesPayload {
+    pub saved_views: serde_json::Value,
+}

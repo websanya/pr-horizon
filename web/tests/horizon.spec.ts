@@ -5,10 +5,12 @@ import { fileURLToPath } from 'node:url'
 import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
+import AccountDialog from '../app/components/AccountDialog.vue'
+import AuthGate from '../app/components/AuthGate.vue'
 import BucketFilterBar from '../app/components/BucketFilterBar.vue'
 import { artifactMeta, blockerMeta, checkRunState, safeExternalUrl } from '../app/composables/useFormat'
-import { usePrApi } from '../app/composables/usePrApi'
-import type { ArtifactFreshness, BucketCounts } from '../app/types/api'
+import { setCsrfToken, setUnauthorizedHandler, usePrApi } from '../app/composables/usePrApi'
+import type { ArtifactFreshness, AuthStatusResponse, BucketCounts } from '../app/types/api'
 import { BLOCKER_KINDS, defaultFilters, fromParams, toParams, type PrFilters } from '../app/utils/filters'
 import { loadSavedViews, SAVED_VIEWS_KEY, storeSavedViews } from '../app/utils/savedViews'
 import { parseSyncEvent } from '../app/utils/sync'
@@ -142,6 +144,118 @@ describe('BucketFilterBar', () => {
     await wrapper.get('[data-bucket="ci"]').trigger('click')
     const emitted = wrapper.emitted<[PrFilters]>('update:filters')
     expect(emitted?.[0]?.[0].bucket).toBe('ci')
+  })
+})
+
+const legatoStubs = {
+  WlButton: defineComponent({ template: '<button type="button"><slot /></button>' }),
+  WlInput: defineComponent({
+    props: { modelValue: { type: String, default: '' } },
+    emits: ['update:modelValue'],
+    template: '<input :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)">',
+  }),
+  WlDialog: defineComponent({
+    props: { visible: Boolean },
+    template: '<div v-if="visible"><slot /></div>',
+  }),
+  WlPill: defineComponent({ template: '<span><slot /></span>' }),
+}
+
+function authStatus(patch: Partial<AuthStatusResponse> = {}): AuthStatusResponse {
+  return {
+    demo_mode: false, local_auth_required: true, authenticated: true, github_connected: true,
+    github_app_configured: true, master_key_configured: true, auth_mode: 'pat', login: 'octo',
+    csrf_token: 'csrf', coverage_complete: false, last_sync_at: null, sync_error: null,
+    rate_budget: {
+      rest_remaining: 4900, rest_limit: 5000, rest_reset_at: null,
+      graphql_remaining: 4820, graphql_limit: 5000, graphql_cost_last: 3, graphql_reset_at: null,
+      backoff_until: null, updated_at: '2026-12-26T00:00:00Z',
+    },
+    ...patch,
+  }
+}
+
+describe('usePrApi auth', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    setCsrfToken(null)
+    setUnauthorizedHandler(null)
+  })
+
+  it('forwards the CSRF header on writes only', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true })
+    vi.stubGlobal('$fetch', fetchMock)
+    setCsrfToken('abc')
+    const api = usePrApi()
+    await api.setPin('p1', true)
+    await api.savePreferences([])
+    await api.getMe()
+    expect(fetchMock.mock.calls[0]?.[1].headers).toEqual({ 'X-CSRF-Token': 'abc' })
+    expect(fetchMock.mock.calls[1]?.[1].headers).toEqual({ 'X-CSRF-Token': 'abc' })
+    expect(fetchMock.mock.calls[2]?.[1].headers).toBeUndefined()
+  })
+
+  it('reports 401 except from login', async () => {
+    const unauthorized = Object.assign(new Error('unauthorized'), { statusCode: 401 })
+    vi.stubGlobal('$fetch', vi.fn().mockRejectedValue(unauthorized))
+    const handler = vi.fn()
+    setUnauthorizedHandler(handler)
+    const api = usePrApi()
+    await expect(api.login('nope')).rejects.toBe(unauthorized)
+    expect(handler).not.toHaveBeenCalled()
+    await expect(api.getMe()).rejects.toBe(unauthorized)
+    expect(handler).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('AuthGate', () => {
+  function render(status: AuthStatusResponse) {
+    return mount(AuthGate, {
+      props: { status, busy: false, error: null, dark: false },
+      global: { components: legatoStubs },
+    })
+  }
+
+  it('emits the password once and clears the input', async () => {
+    const wrapper = render(authStatus({ authenticated: false, github_connected: false }))
+    expect(wrapper.text()).toContain('Local Password Login')
+    const input = wrapper.get('input[aria-label="Password"]')
+    expect(input.attributes('type')).toBe('password')
+    await input.setValue('hunter2')
+    await wrapper.findAll('button').find((b) => b.text() === 'Sign in')!.trigger('click')
+    expect(wrapper.emitted('login')).toEqual([['hunter2']])
+    expect((input.element as HTMLInputElement).value).toBe('')
+  })
+
+  it('shows App permissions and all PAT limitations', () => {
+    const text = render(authStatus({ github_connected: false })).text()
+    for (const part of [
+      'Metadata', 'Pull requests', 'Issues', 'Checks', 'Commit statuses', 'Actions', 'Deployments',
+      'Single resource owner',
+      'Outside collaborator repos may be inaccessible',
+      'Organization policy may block or require approval',
+      'Some endpoints such as Checks may report unknown',
+      'Connect GitHub App',
+    ]) {
+      expect(text).toContain(part)
+    }
+  })
+})
+
+describe('AccountDialog', () => {
+  it('shows budget and limitations and confirms disconnect in two steps', async () => {
+    const wrapper = mount(AccountDialog, {
+      props: { visible: true, status: authStatus(), me: null, busy: false, error: null },
+      global: { components: legatoStubs },
+    })
+    expect(wrapper.text()).toContain('4820/5000')
+    expect(wrapper.text()).toContain('Single resource owner')
+    const button = (label: string) => wrapper.findAll('button').find((b) => b.text() === label)!
+    await button('Disconnect GitHub & purge local data').trigger('click')
+    expect(wrapper.emitted('disconnect')).toBeUndefined()
+    expect(wrapper.text()).toContain('Cancel')
+    await button('Confirm disconnect').trigger('click')
+    expect(wrapper.emitted('disconnect')).toHaveLength(1)
   })
 })
 

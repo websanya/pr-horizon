@@ -8,9 +8,9 @@ It keeps two queues apart, pull requests in repositories you are responsible for
 
 ## Status
 
-P0 is complete. The repository stays private for now. The license is MIT.
+P0 and P1 are complete. The repository stays private for now. The license is MIT.
 
-P0 is a demo and contract stage. It does not sync your live queues into the dashboard yet.
+P2, which covers PR Artifacts metadata only, is still planned.
 
 ## What works now
 
@@ -19,14 +19,22 @@ P0 is a demo and contract stage. It does not sync your live queues into the dash
 - Synthetic data through `--demo` and `--demo-scale 5000`
 - Benchmarks on 5000 PRs across 100 repositories, with a measured p95 of 49.3 ms from the `bench` subcommand and 56.7 ms inside the `perf_prs_5000` test
 - A read-only `spike-github` contract probe, verified against live GitHub, where authored PR reconciliation matched 87 == 87
-- A fail-closed check on non-loopback bind addresses
+- Local session authentication with Argon2id password verification and CSRF checks
+- Encrypted storage for GitHub credentials, keyed by `PR_HORIZON_MASTER_KEY`
+- GitHub onboarding through App OAuth with PKCE or a fine-grained PAT
+- Live read-only sync for the `Maintainer` and `My PRs` queues, with `ETag` caching and a GraphQL budget reserve
+- `hash-password` and `generate-master-key` subcommands
+- A preferences API at `/api/v1/preferences`
+- Fail-closed checks on non-loopback bind addresses and on `PR_HORIZON_PUBLIC_ORIGIN` for reverse-proxy deployments
 - CI, SecOps, Docker, release and deploy scaffolding on Debian 13
 
 ## Limits
 
 PR Horizon is read-only. It does not approve, comment, merge, close or rerun anything, and it is not a replacement for GitHub review.
 
-Live sync and local session authentication ship in P1. PR Artifacts support arrives in P2 and covers metadata only. Artifact bodies are never rendered or stored.
+It does not terminate TLS. For non-loopback deployments, run an external reverse proxy and set `PR_HORIZON_PUBLIC_ORIGIN` to the `https://` origin.
+
+PR Artifacts support is planned for P2 and is not implemented yet. It will cover metadata only. Artifact bodies are never rendered or stored.
 
 ## Build and run
 
@@ -49,6 +57,24 @@ Start it with the larger dataset.
 ```sh
 cargo run --release -- --demo-scale 5000
 ```
+
+Start live mode. First create a master key and a password hash. Generate the key once and keep it outside the database and its backups.
+
+```sh
+cargo run --release -- generate-master-key
+cargo run --release -- hash-password
+```
+
+Run the next commands one line at a time. Each `read` waits silently for you to paste a value, which keeps it out of shell history.
+
+```sh
+read -rs PR_HORIZON_MASTER_KEY
+read -rs PR_HORIZON_LOCAL_PASSWORD_HASH
+export PR_HORIZON_MASTER_KEY PR_HORIZON_LOCAL_PASSWORD_HASH
+cargo run --release -- serve
+```
+
+Connect GitHub from the onboarding screen, or set `PR_HORIZON_GITHUB_TOKEN` before the first start.
 
 Prepare and check the container setup.
 

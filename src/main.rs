@@ -2,7 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
+use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,19 +11,33 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
+use pr_horizon::auth::{EncryptedBlob, LocalPasswordVerifier, MasterKey, hash_password_argon2id};
+use pr_horizon::github::{GitHubAppConfig, GitHubClient, GitHubConfig, GitHubError, OAuthTokenSet};
 use pr_horizon::github_spike::{ArtifactTarget, AuthToken, SpikeConfig, probe_github};
-use pr_horizon::http_api::{AppState, SyncState, build_router};
+use pr_horizon::http_api::{
+    AppState, P1Services, SyncState, build_router, build_router_with_services, ensure_account,
+    store_github_connection,
+};
+use pr_horizon::sync::SyncCoordinator;
 use pr_horizon::telemetry::{AppMetrics, init_tracing};
 use pr_horizon::{assets, demo, storage};
+use secrecy::SecretString;
+use subtle::ConstantTimeEq;
 use tempfile::TempDir;
 use tokio::sync::{Mutex, broadcast, watch};
 use tower::ServiceExt;
+use zeroize::Zeroizing;
 
 const P95_BUDGET_MS: f64 = 150.0;
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Time open connections get to drain; event streams never finish on their own.
+const HTTP_DRAIN_GRACE: Duration = Duration::from_secs(5);
+/// Time the sync worker gets to commit an in-flight token rotation.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
+const DEFAULT_SYNC_INTERVAL_SECS: u64 = 300;
+const MAX_STDIN_PASSWORD_BYTES: u64 = 4096;
 
 #[derive(Parser)]
 #[command(name = "pr-horizon", version, args_conflicts_with_subcommands = true)]
@@ -46,6 +61,10 @@ enum Command {
     Bench(BenchArgs),
     /// Probe GitHub API contracts (read-only)
     SpikeGithub(SpikeArgs),
+    /// Read a password from stdin and print its Argon2id hash
+    HashPassword,
+    /// Print a new random 32-byte master key (base64)
+    GenerateMasterKey,
 }
 
 #[derive(Args)]
@@ -87,6 +106,18 @@ struct SpikeArgs {
     probe_artifacts: Option<String>,
 }
 
+/// Settings read straight from the environment so that they never appear in `--help`.
+struct P1Config {
+    master_key: Option<MasterKey>,
+    password_verifier: Option<LocalPasswordVerifier>,
+    github_app: Option<GitHubAppConfig>,
+    bootstrap_token: Option<Zeroizing<String>>,
+    cookie_secure: bool,
+    public_origin: Option<String>,
+    sync_interval: Duration,
+    github: GitHubConfig,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
@@ -107,7 +138,30 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Serve(args)) => serve(args).await,
         Some(Command::Bench(args)) => bench(args).await,
         Some(Command::SpikeGithub(args)) => spike(args).await,
+        Some(Command::HashPassword) => hash_password(),
+        Some(Command::GenerateMasterKey) => generate_master_key(),
     }
+}
+
+fn hash_password() -> Result<()> {
+    let mut input = Zeroizing::new(String::with_capacity(4096));
+    std::io::stdin()
+        .lock()
+        .take(MAX_STDIN_PASSWORD_BYTES)
+        .read_to_string(&mut input)
+        .context("failed to read the password from stdin")?;
+    let password = input
+        .strip_suffix("\r\n")
+        .or_else(|| input.strip_suffix('\n'))
+        .unwrap_or(input.as_str());
+    println!("{}", hash_password_argon2id(password)?);
+    Ok(())
+}
+
+fn generate_master_key() -> Result<()> {
+    let key = Zeroizing::new(MasterKey::generate_base64()?);
+    println!("{}", key.as_str());
+    Ok(())
 }
 
 async fn healthcheck(url: &str) -> Result<()> {
@@ -129,16 +183,237 @@ async fn healthcheck(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_bind(addr: SocketAddr, has_local_auth: bool, demo: bool, allow: bool) -> Result<()> {
-    if addr.ip().is_loopback() || has_local_auth || (demo && allow) {
+/// True for `localhost` and loopback IP literals. `reqwest` does not re-export `url::Host`,
+/// so the normalized host text is inspected instead.
+fn origin_is_loopback(origin: &str) -> bool {
+    reqwest::Url::parse(origin).is_ok_and(|url| {
+        url.host_str().is_some_and(|host| {
+            let literal = host.trim_start_matches('[').trim_end_matches(']');
+            host.eq_ignore_ascii_case("localhost")
+                || literal.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        })
+    })
+}
+
+/// Reachable from elsewhere: bound beyond loopback, or published under a non-loopback origin.
+fn is_exposed(addr: SocketAddr, public_origin: Option<&str>) -> bool {
+    !addr.ip().is_loopback() || public_origin.is_some_and(|origin| !origin_is_loopback(origin))
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+fn check_bind(
+    addr: SocketAddr,
+    exposed: bool,
+    has_local_auth: bool,
+    demo: bool,
+    allow: bool,
+) -> Result<()> {
+    if !exposed || has_local_auth || (demo && allow) {
         return Ok(());
     }
     bail!(
-        "refusing to listen on a non-loopback address without authentication. Real data requires \
-         local session authentication (PR_HORIZON_LOCAL_PASSWORD_HASH), which this build does not \
-         implement yet; bind to 127.0.0.1. Synthetic data may be exposed with --demo \
-         --allow-non-loopback."
+        "refusing to listen on {addr} without authentication: it is a non-loopback address or \
+         has a non-loopback public origin. Set PR_HORIZON_LOCAL_PASSWORD_HASH (see \
+         `pr-horizon hash-password`), or bind to 127.0.0.1 without a public origin. \
+         Synthetic data may be exposed with --demo --allow-non-loopback."
     )
+}
+
+/// Empty counts as unset. The value is never echoed in errors.
+fn env_value(name: &str) -> Result<Option<Zeroizing<String>>> {
+    match std::env::var(name) {
+        Ok(value) if value.is_empty() => Ok(None),
+        Ok(value) => Ok(Some(Zeroizing::new(value))),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => bail!("{name} is not valid UTF-8"),
+    }
+}
+
+fn env_or(name: &str, default: &str) -> Result<String> {
+    Ok(env_value(name)?.map_or_else(|| default.to_owned(), |value| value.as_str().to_owned()))
+}
+
+fn load_github_app() -> Result<Option<GitHubAppConfig>> {
+    let id = env_value("PR_HORIZON_GITHUB_APP_CLIENT_ID")?;
+    let secret = env_value("PR_HORIZON_GITHUB_APP_CLIENT_SECRET")?;
+    let redirect = env_value("PR_HORIZON_GITHUB_APP_REDIRECT_URL")?;
+    match (id, secret, redirect) {
+        (None, None, None) => Ok(None),
+        (Some(id), Some(secret), Some(redirect)) => Ok(Some(GitHubAppConfig {
+            client_id: id.as_str().to_owned(),
+            client_secret: SecretString::from(secret.as_str().to_owned()),
+            redirect_url: redirect.as_str().to_owned(),
+        })),
+        _ => bail!(
+            "PR_HORIZON_GITHUB_APP_CLIENT_ID, PR_HORIZON_GITHUB_APP_CLIENT_SECRET and \
+             PR_HORIZON_GITHUB_APP_REDIRECT_URL must be set together"
+        ),
+    }
+}
+
+/// Validates the public origin and returns it normalized. The value is never echoed.
+fn load_public_origin() -> Result<Option<String>> {
+    let Some(raw) = env_value("PR_HORIZON_PUBLIC_ORIGIN")? else {
+        return Ok(None);
+    };
+    let url = reqwest::Url::parse(&raw).context("PR_HORIZON_PUBLIC_ORIGIN is not a valid URL")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("PR_HORIZON_PUBLIC_ORIGIN must be an http or https URL with a host");
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("PR_HORIZON_PUBLIC_ORIGIN must not contain credentials, a path or a query");
+    }
+    Ok(Some(url.origin().ascii_serialization()))
+}
+
+/// Transport rules for the public origin and the session cookie. Returns the `Secure` flag.
+fn validate_transport_policy(
+    demo_mode: bool,
+    exposed: bool,
+    public_origin: Option<&str>,
+    cookie_secure_override: Option<bool>,
+) -> Result<bool> {
+    let live_exposed = !demo_mode && exposed;
+    if live_exposed && public_origin.is_some_and(|origin| !origin.starts_with("https://")) {
+        bail!("PR_HORIZON_PUBLIC_ORIGIN must use https on a non-loopback address");
+    }
+    let cookie_secure = cookie_secure_override.unwrap_or(live_exposed);
+    if live_exposed && !cookie_secure {
+        bail!("PR_HORIZON_COOKIE_SECURE=false is only allowed on a loopback address");
+    }
+    Ok(cookie_secure)
+}
+
+fn load_p1_config(addr: SocketAddr, demo_mode: bool) -> Result<P1Config> {
+    let master_key = env_value("PR_HORIZON_MASTER_KEY")?
+        .map(|raw| MasterKey::parse(&raw))
+        .transpose()
+        .context("invalid PR_HORIZON_MASTER_KEY")?;
+    // Demo mode never installs a password.
+    let password_verifier = if demo_mode {
+        None
+    } else {
+        env_value("PR_HORIZON_LOCAL_PASSWORD_HASH")?
+            .map(|raw| LocalPasswordVerifier::parse(&raw))
+            .transpose()
+            .context("invalid PR_HORIZON_LOCAL_PASSWORD_HASH")?
+    };
+
+    let public_origin = load_public_origin()?;
+    let exposed = is_exposed(addr, public_origin.as_deref());
+    let cookie_secure_override = match env_value("PR_HORIZON_COOKIE_SECURE")?
+        .as_ref()
+        .map(|value| value.as_str())
+    {
+        None => None,
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        Some(_) => bail!("PR_HORIZON_COOKIE_SECURE must be 'true' or 'false'"),
+    };
+    let cookie_secure = validate_transport_policy(
+        demo_mode,
+        exposed,
+        public_origin.as_deref(),
+        cookie_secure_override,
+    )?;
+
+    let interval_secs = match env_value("PR_HORIZON_SYNC_INTERVAL_SECS")? {
+        None => DEFAULT_SYNC_INTERVAL_SECS,
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .context("PR_HORIZON_SYNC_INTERVAL_SECS must be a whole number")?,
+    };
+
+    Ok(P1Config {
+        master_key,
+        password_verifier,
+        github_app: load_github_app()?,
+        bootstrap_token: env_value("PR_HORIZON_GITHUB_TOKEN")?,
+        cookie_secure,
+        public_origin,
+        sync_interval: Duration::from_secs(interval_secs.clamp(30, 3600)),
+        github: GitHubConfig {
+            api_base_url: env_or("PR_HORIZON_GITHUB_API_URL", "https://api.github.com")?,
+            oauth_base_url: env_or("PR_HORIZON_GITHUB_OAUTH_URL", "https://github.com")?,
+        },
+    })
+}
+
+/// Stores the bootstrap token, or rotates a stored PAT that differs from it. Other kinds of
+/// credentials are never overwritten, and an explicit disconnect keeps the token from
+/// being applied again.
+async fn bootstrap_pat(
+    pool: &sqlx::SqlitePool,
+    account_id: &str,
+    client: &GitHubClient,
+    master_key: Option<&MasterKey>,
+    token: Option<Zeroizing<String>>,
+) -> Result<()> {
+    let Some(token) = token else {
+        return Ok(());
+    };
+    let master_key = master_key.context(
+        "PR_HORIZON_GITHUB_TOKEN is set but PR_HORIZON_MASTER_KEY is missing; the master key is \
+         required to store credentials encrypted (see `pr-horizon generate-master-key`)",
+    )?;
+    if storage::is_bootstrap_suppressed(pool, account_id).await? {
+        return Ok(());
+    }
+    let rotating = match storage::load_encrypted_credentials(pool, account_id).await? {
+        None => false,
+        Some(record) if record.auth_mode == "pat" => {
+            let blob = EncryptedBlob {
+                nonce_b64: record.nonce_b64.clone(),
+                ciphertext_b64: record.ciphertext_b64.clone(),
+            };
+            let Ok(stored) = master_key.decrypt_credentials(account_id, &record.auth_mode, &blob)
+            else {
+                tracing::warn!("stored credentials cannot be decrypted; they were left unchanged");
+                return Ok(());
+            };
+            if bool::from(stored.access_token.as_bytes().ct_eq(token.as_bytes())) {
+                return Ok(());
+            }
+            true
+        }
+        Some(_) => return Ok(()),
+    };
+    match client.fetch_viewer(&token).await {
+        Ok((viewer, budget)) => {
+            let tokens = OAuthTokenSet {
+                access_token: token,
+                refresh_token: None,
+                access_expires_at: None,
+                refresh_expires_at: None,
+            };
+            store_github_connection(
+                pool, account_id, master_key, "pat", &viewer, &tokens, &budget, false,
+            )
+            .await
+        }
+        // A stale environment token must not stop a server that already has a connection.
+        Err(GitHubError::Unauthorized | GitHubError::Forbidden | GitHubError::GraphqlForbidden)
+            if rotating =>
+        {
+            tracing::warn!("GitHub rejected PR_HORIZON_GITHUB_TOKEN; keeping the stored token");
+            Ok(())
+        }
+        Err(
+            error @ (GitHubError::Unauthorized
+            | GitHubError::Forbidden
+            | GitHubError::GraphqlForbidden),
+        ) => Err(anyhow::Error::new(error).context("GitHub rejected PR_HORIZON_GITHUB_TOKEN")),
+        Err(_) => {
+            tracing::warn!("could not verify the bootstrap token; it was not stored");
+            Ok(())
+        }
+    }
 }
 
 fn app_state(
@@ -164,15 +439,58 @@ fn app_state(
     }
 }
 
+async fn live_services(state: &AppState, config: P1Config) -> Result<P1Services> {
+    ensure_account(&state.pool, &state.account_id).await?;
+    if config.master_key.is_none() {
+        tracing::warn!("PR_HORIZON_MASTER_KEY is not set; GitHub cannot be connected");
+    }
+    let client = GitHubClient::new(config.github).context("failed to build the GitHub client")?;
+    bootstrap_pat(
+        &state.pool,
+        &state.account_id,
+        &client,
+        config.master_key.as_ref(),
+        config.bootstrap_token,
+    )
+    .await?;
+    let coordinator = SyncCoordinator::new(
+        state.pool.clone(),
+        state.account_id.clone(),
+        client.clone(),
+        config.master_key.clone(),
+        config.github_app.clone(),
+        Arc::clone(&state.metrics),
+        state.event_tx.clone(),
+        config.sync_interval,
+    );
+    Ok(P1Services {
+        password_verifier: config.password_verifier,
+        master_key: config.master_key,
+        github_app: config.github_app,
+        github_client: Some(client),
+        sync: Some(coordinator),
+        cookie_secure: config.cookie_secure,
+        public_origin: config.public_origin,
+        ..P1Services::default()
+    })
+}
+
 async fn serve(args: ServeArgs) -> Result<()> {
     init_tracing(&args.log_format)?;
     let addr: SocketAddr = args
         .bind
         .parse()
         .context("--bind must be an IP address and port")?;
-    // A configured hash alone must not count until sessions are enforced.
-    let has_local_auth = false;
-    check_bind(addr, has_local_auth, args.demo, args.allow_non_loopback)?;
+    let config = load_p1_config(addr, args.demo)?;
+    let has_local_auth = config.password_verifier.is_some();
+    let exposed = is_exposed(addr, config.public_origin.as_deref());
+    check_bind(
+        addr,
+        exposed,
+        has_local_auth,
+        args.demo,
+        args.allow_non_loopback,
+    )?;
 
     let database_url = args.database_url.unwrap_or_else(|| {
         if args.demo {
@@ -199,23 +517,54 @@ async fn serve(args: ServeArgs) -> Result<()> {
         has_local_auth,
     );
     state.bound_host = Some(addr.to_string());
-    let router = build_router(state);
+    let services = if args.demo {
+        P1Services {
+            cookie_secure: config.cookie_secure,
+            public_origin: config.public_origin,
+            ..P1Services::default()
+        }
+    } else {
+        live_services(&state, config).await?
+    };
+
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .context("failed to bind the listener")?;
+    let (stop_tx, _) = watch::channel(false);
+    let worker = services
+        .sync
+        .as_ref()
+        .map(|sync| sync.spawn(stop_tx.subscribe()));
+    let router = build_router_with_services(state, services);
     tracing::info!(demo = args.demo, "server listening on {addr}");
-    serve_until_signal(listener, router).await?;
+    let served = serve_until_signal(listener, router, &stop_tx).await;
+
+    stop_tx.send_replace(true);
+    if let Some(mut worker) = worker
+        && tokio::time::timeout(SHUTDOWN_GRACE, &mut worker)
+            .await
+            .is_err()
+    {
+        worker.abort();
+        // A cancelled task is the expected outcome here.
+        let _ = worker.await;
+    }
     pool.close().await;
-    Ok(())
+    served
 }
 
 /// Graceful shutdown with a deadline, because open event streams never finish.
-async fn serve_until_signal(listener: tokio::net::TcpListener, router: Router) -> Result<()> {
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let mut deadline_rx = stop_rx.clone();
+async fn serve_until_signal(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    stop_tx: &watch::Sender<bool>,
+) -> Result<()> {
+    let mut stop_rx = stop_tx.subscribe();
+    let mut deadline_rx = stop_tx.subscribe();
+    let signal_tx = stop_tx.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        let _ = stop_tx.send(true);
+        signal_tx.send_replace(true);
     });
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {
         let _ = stop_rx.wait_for(|stop| *stop).await;
@@ -224,7 +573,7 @@ async fn serve_until_signal(listener: tokio::net::TcpListener, router: Router) -
         result = async { server.await } => result.context("server failed"),
         () = async {
             let _ = deadline_rx.wait_for(|stop| *stop).await;
-            tokio::time::sleep(SHUTDOWN_GRACE).await;
+            tokio::time::sleep(HTTP_DRAIN_GRACE).await;
         } => Ok(()),
     }
 }
@@ -260,6 +609,7 @@ fn scratch_database_url(dir: &TempDir) -> String {
 async fn timed_get(router: &Router, uri: &str) -> Result<f64> {
     let request = Request::builder()
         .uri(uri)
+        .header(header::HOST, "127.0.0.1")
         .body(Body::empty())
         .context("invalid bench request")?;
     let started = Instant::now();
@@ -384,4 +734,62 @@ async fn spike(args: SpikeArgs) -> Result<()> {
     let text = serde_json::to_string_pretty(&report).context("failed to encode the report")?;
     println!("{text}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use super::{check_bind, is_exposed, origin_is_loopback, validate_transport_policy};
+
+    #[test]
+    fn loopback_origins_are_recognized() {
+        for origin in [
+            "http://localhost:3000",
+            "http://127.0.0.1:8787",
+            "https://[::1]:8443",
+        ] {
+            assert!(origin_is_loopback(origin), "{origin}");
+        }
+        for origin in ["https://pr.example.com", "https://localhost.example.com"] {
+            assert!(!origin_is_loopback(origin), "{origin}");
+        }
+    }
+
+    #[test]
+    fn exposure_considers_bind_address_and_public_origin() {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 8787));
+        let wildcard = SocketAddr::from(([0, 0, 0, 0], 8787));
+        assert!(!is_exposed(loopback, None));
+        assert!(!is_exposed(loopback, Some("http://localhost:3000")));
+        assert!(is_exposed(loopback, Some("https://pr.example.com")));
+        assert!(is_exposed(wildcard, None));
+    }
+
+    #[test]
+    fn exposed_bind_requires_auth_or_explicit_demo() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 8787));
+        assert!(check_bind(addr, false, false, false, false).is_ok());
+        assert!(check_bind(addr, true, false, false, false).is_err());
+        assert!(check_bind(addr, true, false, true, false).is_err());
+        assert!(check_bind(addr, true, false, false, true).is_err());
+        assert!(check_bind(addr, true, true, false, false).is_ok());
+        assert!(check_bind(addr, true, false, true, true).is_ok());
+    }
+
+    #[test]
+    fn live_exposed_transport_requires_https_and_secure_cookie() {
+        let https = Some("https://pr.example.com");
+        let http = Some("http://pr.example.com");
+        assert!(validate_transport_policy(false, true, http, None).is_err());
+        assert!(matches!(
+            validate_transport_policy(false, true, https, None),
+            Ok(true)
+        ));
+        assert!(validate_transport_policy(false, true, https, Some(false)).is_err());
+        assert!(matches!(
+            validate_transport_policy(false, false, None, None),
+            Ok(false)
+        ));
+    }
 }

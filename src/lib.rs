@@ -3,10 +3,13 @@
 #![forbid(unsafe_code)]
 
 pub mod assets;
+pub mod auth;
 pub mod demo;
 pub mod domain;
+pub mod github;
 pub mod github_spike;
 pub mod http_api;
 pub mod storage;
+pub mod sync;
 pub mod telemetry;
 pub mod triage;

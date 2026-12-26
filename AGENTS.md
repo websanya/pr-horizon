@@ -17,11 +17,19 @@
 - Fail-closed при bind не на loopback.
 - Каркас CI, SecOps, Docker, release и deploy на Debian 13.
 
-## Планы на P1-P2
+## Сделано в P1
+
+- Локальная авторизация с сессиями и проверкой пароля через Argon2id. Cookie сессии `HttpOnly` и `SameSite=Lax`, на не-loopback это `__Host-pr_horizon_session`. `X-CSRF-Token` сверяется в постоянном времени, выход и отключение отзывают сессии и сбрасывают `/events`.
+- Учетные данные GitHub шифруются `ChaCha20Poly1305` с привязкой AAD и внешним ключом `PR_HORIZON_MASTER_KEY`.
+- GitHub подключается через App OAuth с PKCE или fine-grained PAT. Есть онбординг в UI и bootstrap через `PR_HORIZON_GITHUB_TOKEN`.
+- Read-only синхронизация очередей «Maintainer» и «My PRs» с `ETag`/`304`, резервом GraphQL, сверкой открытых узлов и защитой от частичной выдачи `X-GitHub-SSO`. Потерянные приватные репозитории удаляются после двух полных пропусков.
+- Эндпоинты `GET/PATCH /api/v1/preferences`, `POST /api/v1/sync` и `GET /api/v1/auth/status`. Команды CLI `hash-password` и `generate-master-key`.
+- Fail-closed проверка `PR_HORIZON_PUBLIC_ORIGIN`. HTTPS и локальная авторизация обязательны при любом не-loopback bind или не-loopback публичном origin. TLS завершает внешний reverse proxy.
+
+## Планы на P2
 
 Это еще не реализовано.
 
-- P1: live sync, локальная авторизация с сессиями, onboarding, выбор ролей, обе очереди на реальных данных, триаж, фильтры, pin/snooze/read state.
 - P2: только метаданные PR Artifacts и их актуальность относительно HEAD, расширенный timeline, аналитика, граф зависимостей.
 
 ## Проверки

@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
-  BucketCounts, MeResponse, PrDetailResponse, PrListItem, PrListResponse,
+  AuthStatusResponse, BucketCounts, MeResponse, PrDetailResponse, PrListItem, PrListResponse,
   PrState, PrView, SavedView, SyncStatusEvent,
 } from '../types/api'
-import { usePrApi } from '../composables/usePrApi'
+import { errorStatus, setCsrfToken, setUnauthorizedHandler, usePrApi } from '../composables/usePrApi'
 import { useTheme } from '../composables/useTheme'
 import {
   BLOCKER_KINDS, BUCKET_KEYS, defaultFilters, fromParams, toParams, type PrFilters,
 } from '../utils/filters'
-import { loadSavedViews, storeSavedViews } from '../utils/savedViews'
+import { loadSavedViews, SAVED_VIEWS_KEY, storeSavedViews } from '../utils/savedViews'
 import { parseSyncEvent } from '../utils/sync'
+import AccountDialog from '../components/AccountDialog.vue'
 import AppHeader from '../components/AppHeader.vue'
+import AuthGate from '../components/AuthGate.vue'
 import BucketFilterBar from '../components/BucketFilterBar.vue'
 import PrTableDesktop from '../components/PrTableDesktop.vue'
 import PrCardListMobile from '../components/PrCardListMobile.vue'
@@ -24,6 +26,15 @@ const api = usePrApi()
 const route = useRoute()
 const router = useRouter()
 const { theme, toggleTheme } = useTheme()
+
+const authStatus = ref<AuthStatusResponse | null>(null)
+const authBusy = ref(false)
+const authError = ref<string | null>(null)
+const oauthError = ref<string | null>(null)
+const bootError = ref<string | null>(null)
+const accountOpen = ref(false)
+const accountBusy = ref(false)
+const accountError = ref<string | null>(null)
 
 const view = ref<PrView>('maintainer')
 const filters = ref<PrFilters>(defaultFilters())
@@ -58,10 +69,36 @@ const analyticsOpen = ref(false)
 const revision = ref(0)
 const mobile = ref(false)
 
+// `active` marks a running dashboard session; `epoch` discards responses from an ended one.
+// `authEpoch` discards auth responses that a later sign-in or sign-out has overtaken.
+let active = false
+let epoch = 0
+let authEpoch = 0
+let savedViewEdits = 0
+
+const ACTIVE_PHASES = new Set(['queued', 'discovering', 'syncing', 'reconciling', 'refreshing'])
+
 const syncing = computed(() => {
   const event = syncEvent.value
-  return syncRequested.value || (event !== null && event.total !== null && event.processed < event.total)
+  return syncRequested.value || (event !== null && ACTIVE_PHASES.has(event.phase))
 })
+
+function isGated(status: AuthStatusResponse): boolean {
+  return (status.local_auth_required && !status.authenticated)
+    || (!status.demo_mode && !status.github_connected)
+}
+
+const gated = computed(() => authStatus.value !== null && isGated(authStatus.value))
+
+const AUTH_ERRORS: Record<string, string> = {
+  access_denied: 'GitHub authorization was cancelled.',
+  oauth_denied: 'GitHub authorization was cancelled.',
+  invalid_state: 'The GitHub sign-in request expired. Start it again.',
+  state_mismatch: 'The GitHub sign-in request expired. Start it again.',
+  session_required: 'Sign in to PR Horizon first, then connect GitHub again.',
+  exchange_failed: 'GitHub did not complete the connection. Try again.',
+  not_configured: 'GitHub App sign-in is not configured on the server.',
+}
 
 function queryString(key: string): string {
   const value = route.query[key]
@@ -84,6 +121,8 @@ function readQuery(): void {
 }
 
 function writeQuery(): void {
+  // Outside a session the URL is left alone, so a sign-out keeps it empty.
+  if (!active) return
   const f = filters.value
   const query: Record<string, string> = { view: view.value, state: f.state }
   if (f.bucket) query.bucket = f.bucket
@@ -100,6 +139,7 @@ readQuery()
 let listController: AbortController | null = null
 
 async function loadList(keep: boolean): Promise<void> {
+  if (!active) return
   listController?.abort()
   const current = new AbortController()
   listController = current
@@ -132,7 +172,7 @@ async function loadList(keep: boolean): Promise<void> {
 }
 
 async function loadMore(): Promise<void> {
-  if (!nextCursor.value || loadingMore.value) return
+  if (!active || !nextCursor.value || loadingMore.value) return
   const controller = listController
   loadingMore.value = true
   try {
@@ -141,7 +181,7 @@ async function loadMore(): Promise<void> {
     items.value = [...items.value, ...page.items]
     nextCursor.value = page.next_cursor
   } catch {
-    listError.value = 'Could not load more pull requests'
+    if (controller === listController) listError.value = 'Could not load more pull requests'
   } finally {
     loadingMore.value = false
   }
@@ -152,31 +192,63 @@ function roleCount(c: BucketCounts) {
 }
 
 async function loadHeader(): Promise<void> {
+  if (!active) return
+  const started = epoch
   try {
     const [user, maintainer, mine] = await Promise.all([
       api.getMe(),
       api.listPrs({ view: 'maintainer', limit: 1 }),
       api.listPrs({ view: 'mine', limit: 1 }),
     ])
+    if (started !== epoch) return
     me.value = user
     roleCounts.value = { maintainer: roleCount(maintainer.bucket_counts), mine: roleCount(mine.bucket_counts) }
   } catch {
-    actionError.value = 'Could not refresh status'
+    if (started === epoch) actionError.value = 'Could not refresh status'
   }
 }
 
 async function loadRepos(): Promise<void> {
+  if (!active) return
+  const started = epoch
   try {
     const scopes = await api.getScopes()
+    if (started !== epoch) return
     repos.value = scopes.filter((s) => s.included).map((s) => s.full_name)
   } catch {
-    actionError.value = 'Could not load repository list'
+    if (started === epoch) actionError.value = 'Could not load repository list'
+  }
+}
+
+async function loadPreferences(): Promise<void> {
+  const started = epoch
+  const edits = savedViewEdits
+  savedViews.value = loadSavedViews()
+  try {
+    const payload = await api.getPreferences()
+    if (started !== epoch || edits !== savedViewEdits) return
+    if (authStatus.value?.demo_mode && !payload.saved_views.length) return
+    savedViews.value = storeSavedViews(payload.saved_views) ? loadSavedViews() : payload.saved_views
+  } catch {
+    // The browser copy loaded above stays in use.
+  }
+}
+
+async function refreshStatus(): Promise<void> {
+  const started = epoch
+  const auth = authEpoch
+  try {
+    const status = await api.getAuthStatus()
+    if (started === epoch && auth === authEpoch) applyStatus(status)
+  } catch {
+    // Keep the last known status.
   }
 }
 
 let detailController: AbortController | null = null
 
 async function loadDetail(): Promise<void> {
+  if (!active) return
   detailController?.abort()
   const id = selectedId.value
   detailError.value = null
@@ -212,26 +284,29 @@ async function loadTimeline(): Promise<void> {
       timeline: { items: [...current.timeline.items, ...page.items], next_cursor: page.next_cursor },
     }
   } catch {
-    detailError.value = 'Could not load more events'
+    if (detail.value === current) detailError.value = 'Could not load more events'
   } finally {
     timelineLoading.value = false
   }
 }
 
 function refreshAll(): void {
+  if (!active) return
   revision.value += 1
+  void refreshStatus()
   void loadList(true)
   void loadHeader()
   void loadDetail()
 }
 
 async function act(run: () => Promise<unknown>): Promise<void> {
+  const started = epoch
   actionError.value = null
   try {
     await run()
-    refreshAll()
+    if (started === epoch) refreshAll()
   } catch {
-    actionError.value = 'The action failed. Try again.'
+    if (started === epoch) actionError.value = 'The action failed. Try again.'
   }
 }
 
@@ -258,19 +333,22 @@ function setSnooze(until: string | null): void {
 }
 
 async function sync(): Promise<void> {
-  if (syncing.value) return
+  if (!active || syncing.value) return
+  const started = epoch
   syncRequested.value = true
   actionError.value = null
   try {
-    syncEvent.value = await api.triggerSync()
+    const event = await api.triggerSync()
+    if (started !== epoch) return
+    syncEvent.value = event
     refreshAll()
   } catch (error) {
-    const unavailable = typeof error === 'object' && error !== null && 'statusCode' in error && error.statusCode === 501
-    actionError.value = unavailable
+    if (started !== epoch) return
+    actionError.value = errorStatus(error) === 501
       ? 'Live synchronization is not available yet. Nothing was synced.'
       : 'The action failed. Try again.'
   } finally {
-    syncRequested.value = false
+    if (started === epoch) syncRequested.value = false
   }
 }
 
@@ -279,8 +357,14 @@ function saveView(name: string): void {
     ...savedViews.value,
     { id: crypto.randomUUID(), name, params: toParams(view.value, filters.value) },
   ]
-  if (storeSavedViews(next)) savedViews.value = next
-  else actionError.value = 'Could not save the view'
+  const started = epoch
+  const stored = storeSavedViews(next)
+  savedViewEdits += 1
+  savedViews.value = next
+  void api.savePreferences(next).catch(() => {
+    if (started !== epoch) return
+    actionError.value = stored ? 'The view was saved in this browser only' : 'Could not save the view'
+  })
 }
 
 function applyView(saved: SavedView): void {
@@ -316,6 +400,7 @@ function moveCursor(step: number): void {
 }
 
 function onKey(event: KeyboardEvent): void {
+  if (!active || accountOpen.value) return
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
     paletteOpen.value = !paletteOpen.value
@@ -352,6 +437,240 @@ function invalidate(): void {
   liveTimer = setTimeout(refreshAll, 500)
 }
 
+function openEvents(): void {
+  disconnected = false
+  source = new EventSource('/events')
+  source.onmessage = (message: MessageEvent<string>) => {
+    const event = parseSyncEvent(message.data)
+    if (!event) return
+    syncEvent.value = event
+    invalidate()
+  }
+  source.addEventListener('resync', () => {
+    syncEvent.value = null
+    invalidate()
+  })
+  source.addEventListener('error', () => {
+    disconnected = true
+    // A refused reconnect closes the source for good, usually because the session ended.
+    if (source?.readyState === 2) void refreshStatus()
+  })
+  source.addEventListener('open', () => {
+    if (disconnected) {
+      syncEvent.value = null
+      invalidate()
+    }
+    disconnected = false
+  })
+}
+
+function startSession(): void {
+  active = true
+  loading.value = true
+  openEvents()
+  void loadPreferences()
+  void loadList(false)
+  void loadHeader()
+  void loadRepos()
+  void loadDetail()
+}
+
+function stopSession(): void {
+  active = false
+  epoch += 1
+  source?.close()
+  source = null
+  clearTimeout(liveTimer)
+  clearTimeout(filterTimer)
+  listController?.abort()
+  listController = null
+  detailController?.abort()
+  detailController = null
+  items.value = []
+  counts.value = null
+  nextCursor.value = null
+  partial.value = false
+  detail.value = null
+  me.value = null
+  repos.value = []
+  roleCounts.value = {}
+  savedViews.value = []
+  cursorId.value = null
+  syncEvent.value = null
+  syncRequested.value = false
+  loading.value = true
+  loadingMore.value = false
+  detailLoading.value = false
+  timelineLoading.value = false
+  listError.value = null
+  actionError.value = null
+  detailError.value = null
+  accountOpen.value = false
+  scopesOpen.value = false
+  paletteOpen.value = false
+}
+
+// Callers must have checked that the response is still current.
+function applyStatus(status: AuthStatusResponse): void {
+  setCsrfToken(status.csrf_token ?? null)
+  authStatus.value = status
+  if (isGated(status)) {
+    if (active) stopSession()
+  } else if (!active) startSession()
+}
+
+async function loadAuth(): Promise<void> {
+  bootError.value = null
+  const auth = authEpoch
+  try {
+    const status = await api.getAuthStatus()
+    if (auth !== authEpoch) return
+    applyStatus(status)
+    if (oauthError.value && !gated.value) actionError.value = oauthError.value
+  } catch {
+    if (auth === authEpoch) bootError.value = 'Could not reach the PR Horizon server'
+  }
+}
+
+// Locks the UI locally instead of refetching, so a repeating 401 cannot restart the session in a loop.
+function handleUnauthorized(): void {
+  const status = authStatus.value
+  if (!active || !status) return
+  authEpoch += 1
+  stopSession()
+  if (status.local_auth_required) {
+    setCsrfToken(null)
+    authStatus.value = { ...status, authenticated: false, csrf_token: null }
+    authError.value = 'Your session expired. Sign in again.'
+  } else {
+    authStatus.value = { ...status, demo_mode: false, github_connected: false }
+    authError.value = 'GitHub access was rejected. Connect again.'
+  }
+}
+
+async function handleLogin(password: string): Promise<void> {
+  if (authBusy.value) return
+  authBusy.value = true
+  authError.value = null
+  const auth = ++authEpoch
+  try {
+    const status = await api.login(password)
+    if (auth !== authEpoch) return
+    authEpoch += 1
+    applyStatus(status)
+  } catch (error) {
+    if (auth !== authEpoch) return
+    const code = errorStatus(error)
+    if (code === 401 || code === 403) authError.value = 'Incorrect password.'
+    else if (code === 429) authError.value = 'Too many attempts. Wait a moment and try again.'
+    else authError.value = 'Sign in failed. Try again.'
+  } finally {
+    authBusy.value = false
+  }
+}
+
+async function handleConnectPat(token: string): Promise<void> {
+  if (authBusy.value) return
+  authBusy.value = true
+  authError.value = null
+  oauthError.value = null
+  const auth = ++authEpoch
+  try {
+    const status = await api.connectPat(token)
+    if (auth !== authEpoch) return
+    authEpoch += 1
+    applyStatus(status)
+  } catch {
+    if (auth !== authEpoch) return
+    authError.value = 'Could not connect the token. Check its owner and permissions, then try again.'
+    await refreshStatus()
+  } finally {
+    authBusy.value = false
+  }
+}
+
+function isSafeAuthorizeUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    if (url.username || url.password) return false
+    return value.startsWith('https://') || (value.startsWith('http://127.0.0.1') && url.hostname === '127.0.0.1')
+  } catch {
+    return false
+  }
+}
+
+async function handleConnectApp(): Promise<void> {
+  if (authBusy.value) return
+  authBusy.value = true
+  authError.value = null
+  oauthError.value = null
+  const auth = authEpoch
+  const failure = 'Could not start GitHub sign-in. Try again.'
+  try {
+    const response = await api.startGithubOAuth()
+    if (auth !== authEpoch) return
+    if (isSafeAuthorizeUrl(response.authorize_url)) window.location.assign(response.authorize_url)
+    else authError.value = failure
+  } catch {
+    if (auth !== authEpoch) return
+    authError.value = failure
+    await refreshStatus()
+  } finally {
+    authBusy.value = false
+  }
+}
+
+// Filters, selection and the URL belong to the identity that just left.
+async function resetWorkspace(): Promise<void> {
+  view.value = 'maintainer'
+  filters.value = defaultFilters()
+  selectedId.value = null
+  cursorId.value = null
+  await router.replace({ query: {} })
+}
+
+async function endSession(run: () => Promise<unknown>, failure: string, purge: boolean): Promise<void> {
+  if (accountBusy.value) return
+  accountBusy.value = true
+  accountError.value = null
+  authEpoch += 1
+  try {
+    await run()
+    authEpoch += 1
+    stopSession()
+    if (purge) {
+      try {
+        localStorage.removeItem(SAVED_VIEWS_KEY)
+      } catch {
+        // Storage may be unavailable.
+      }
+    }
+    await resetWorkspace()
+    authError.value = null
+    oauthError.value = null
+    authStatus.value = null
+    await loadAuth()
+  } catch {
+    accountError.value = failure
+  } finally {
+    accountBusy.value = false
+  }
+}
+
+function handleLogout(): void {
+  void endSession(() => api.logout(), 'Could not sign out. Try again.', false)
+}
+
+function handleDisconnect(): void {
+  void endSession(() => api.disconnectGithub(), 'Could not disconnect GitHub. Try again.', true)
+}
+
+function openAccount(): void {
+  accountError.value = null
+  accountOpen.value = true
+  void refreshStatus()
+}
+
 function onMedia(): void {
   mobile.value = media?.matches ?? false
 }
@@ -372,115 +691,134 @@ onMounted(() => {
   onMedia()
   media.addEventListener('change', onMedia)
   window.addEventListener('keydown', onKey)
+  setUnauthorizedHandler(handleUnauthorized)
 
-  source = new EventSource('/events')
-  source.onmessage = (message: MessageEvent<string>) => {
-    const event = parseSyncEvent(message.data)
-    if (!event) return
-    syncEvent.value = event
-    invalidate()
+  const code = queryString('auth_error')
+  if (code) {
+    oauthError.value = AUTH_ERRORS[code] ?? 'GitHub sign-in failed. Try again.'
+    const query = { ...route.query }
+    delete query.auth_error
+    void router.replace({ query })
   }
-  source.addEventListener('resync', () => {
-    syncEvent.value = null
-    invalidate()
-  })
-  source.addEventListener('error', () => { disconnected = true })
-  source.addEventListener('open', () => {
-    if (disconnected) {
-      syncEvent.value = null
-      invalidate()
-    }
-    disconnected = false
-  })
 
-  savedViews.value = loadSavedViews()
-  void loadList(false)
-  void loadHeader()
-  void loadRepos()
-  void loadDetail()
+  void loadAuth()
 })
 
 onBeforeUnmount(() => {
-  source?.close()
-  source = null
+  setUnauthorizedHandler(null)
+  stopSession()
   media?.removeEventListener('change', onMedia)
   window.removeEventListener('keydown', onKey)
-  clearTimeout(liveTimer)
-  clearTimeout(filterTimer)
-  listController?.abort()
-  detailController?.abort()
 })
 </script>
 
 <template>
   <div>
-    <AppHeader
-      :view="view"
-      :counts="roleCounts"
-      :me="me"
-      :syncing="syncing"
-      :analytics-open="analyticsOpen"
+    <div v-if="!authStatus" class="pad">
+      <div v-if="bootError" class="banner" role="alert">
+        ✕ {{ bootError }}.
+        <WlButton size="sm" @click="loadAuth">Retry</WlButton>
+      </div>
+      <div v-else class="pad" aria-busy="true" aria-label="Loading">
+        <WlSkeleton v-for="n in 4" :key="n" height="32px" />
+      </div>
+    </div>
+
+    <AuthGate
+      v-else-if="gated"
+      :status="authStatus"
+      :busy="authBusy"
+      :error="authError ?? oauthError"
       :dark="theme === 'legato-dark'"
-      @update:view="(value: PrView) => (view = value)"
-      @sync="sync"
-      @scopes="scopesOpen = true"
-      @analytics="analyticsOpen = !analyticsOpen"
-      @palette="paletteOpen = true"
+      @login="handleLogin"
+      @connect-pat="handleConnectPat"
+      @connect-app="handleConnectApp"
+      @logout="handleLogout"
       @theme="toggleTheme"
     />
-    <main>
-      <BucketFilterBar
-        v-model:filters="filters"
-        v-model:hidden-columns="hiddenColumns"
-        :counts="counts"
-        :repos="repos"
-        :saved-views="savedViews"
-        @apply-view="applyView"
-        @save-view="saveView"
+
+    <template v-else>
+      <AppHeader
+        :view="view"
+        :counts="roleCounts"
+        :me="me"
+        :syncing="syncing"
+        :sync-phase="syncEvent?.phase ?? null"
+        :auth-status="authStatus"
+        :analytics-open="analyticsOpen"
+        :dark="theme === 'legato-dark'"
+        @update:view="(value: PrView) => (view = value)"
+        @sync="sync"
+        @scopes="scopesOpen = true"
+        @analytics="analyticsOpen = !analyticsOpen"
+        @palette="paletteOpen = true"
+        @theme="toggleTheme"
+        @account="openAccount"
       />
+      <main>
+        <BucketFilterBar
+          v-model:filters="filters"
+          v-model:hidden-columns="hiddenColumns"
+          :counts="counts"
+          :repos="repos"
+          :saved-views="savedViews"
+          @apply-view="applyView"
+          @save-view="saveView"
+        />
 
-      <div v-if="listError" class="banner" role="alert">
-        ✕ {{ listError }}.
-        <span v-if="items.length">Showing previously loaded data.</span>
-        <WlButton size="sm" @click="loadList(true)">Retry</WlButton>
-      </div>
-      <div v-if="actionError" class="banner" role="alert">✕ {{ actionError }}</div>
-      <div v-if="partial" class="banner" role="status">! Coverage is partial. Some repositories may be missing.</div>
+        <div v-if="listError" class="banner" role="alert">
+          ✕ {{ listError }}.
+          <span v-if="items.length">Showing previously loaded data.</span>
+          <WlButton size="sm" @click="loadList(true)">Retry</WlButton>
+        </div>
+        <div v-if="actionError" class="banner" role="alert">✕ {{ actionError }}</div>
+        <div v-if="partial" class="banner" role="status">! Coverage is partial. Some repositories may be missing.</div>
 
-      <div v-if="loading" class="pad" aria-busy="true" aria-label="Loading pull requests">
-        <WlSkeleton v-for="n in 8" :key="n" height="32px" />
-      </div>
-      <PrCardListMobile v-else-if="mobile" :items="items" @select="open" />
-      <PrTableDesktop
-        v-else
-        v-model:hidden-columns="hiddenColumns"
-        :items="items"
-        :cursor-id="cursorId"
-        :loading="false"
-        @select="open"
+        <div v-if="loading" class="pad" aria-busy="true" aria-label="Loading pull requests">
+          <WlSkeleton v-for="n in 8" :key="n" height="32px" />
+        </div>
+        <PrCardListMobile v-else-if="mobile" :items="items" @select="open" />
+        <PrTableDesktop
+          v-else
+          v-model:hidden-columns="hiddenColumns"
+          :items="items"
+          :cursor-id="cursorId"
+          :loading="false"
+          @select="open"
+        />
+        <div v-if="nextCursor" class="pad">
+          <WlButton size="sm" :loading="loadingMore" @click="loadMore">Load more</WlButton>
+        </div>
+
+        <AnalyticsPanel v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" />
+      </main>
+
+      <PrDetailDrawer
+        :visible="selectedId !== null"
+        :detail="detail"
+        :loading="detailLoading"
+        :error="detailError"
+        :timeline-loading="timelineLoading"
+        @update:visible="(value: boolean) => { if (!value) selectedId = null }"
+        @mark-seen="markSeen"
+        @pin="setPin"
+        @snooze="setSnooze"
+        @load-timeline="loadTimeline"
+        @open-pr="open"
       />
-      <div v-if="nextCursor" class="pad">
-        <WlButton size="sm" :loading="loadingMore" @click="loadMore">Load more</WlButton>
-      </div>
-
-      <AnalyticsPanel v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" />
-    </main>
-
-    <PrDetailDrawer
-      :visible="selectedId !== null"
-      :detail="detail"
-      :loading="detailLoading"
-      :error="detailError"
-      :timeline-loading="timelineLoading"
-      @update:visible="(value: boolean) => { if (!value) selectedId = null }"
-      @mark-seen="markSeen"
-      @pin="setPin"
-      @snooze="setSnooze"
-      @load-timeline="loadTimeline"
-      @open-pr="open"
-    />
-    <ScopesDialog v-model:visible="scopesOpen" @changed="onScopesChanged" />
-    <HorizonCommandPalette v-model:visible="paletteOpen" :items="items" @command="onCommand" @jump="open" />
+      <ScopesDialog v-model:visible="scopesOpen" @changed="onScopesChanged" />
+      <HorizonCommandPalette v-model:visible="paletteOpen" :items="items" @command="onCommand" @jump="open" />
+      <AccountDialog
+        v-model:visible="accountOpen"
+        :status="authStatus"
+        :me="me"
+        :busy="accountBusy"
+        :error="accountError"
+        @logout="handleLogout"
+        @disconnect="handleDisconnect"
+        @sync="sync"
+      />
+    </template>
   </div>
 </template>
 

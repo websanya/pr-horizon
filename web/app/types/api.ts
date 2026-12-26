@@ -376,3 +376,35 @@ export interface SavedView {
   name: string
   params: ViewQueryParams
 }
+
+export interface RateBudgetView {
+  rest_remaining: number | null
+  rest_limit: number | null
+  rest_reset_at: string | null
+  graphql_remaining: number | null
+  graphql_limit: number | null
+  graphql_cost_last: number | null
+  graphql_reset_at: string | null
+  backoff_until: string | null
+  updated_at: string
+}
+
+export interface AuthStatusResponse {
+  demo_mode: boolean
+  local_auth_required: boolean
+  authenticated: boolean
+  github_connected: boolean
+  github_app_configured: boolean
+  master_key_configured: boolean
+  auth_mode: string
+  login: string | null
+  csrf_token: string | null
+  coverage_complete: boolean
+  last_sync_at: string | null
+  rate_budget: RateBudgetView | null
+  sync_error: string | null
+}
+
+export interface PreferencesPayload {
+  saved_views: SavedView[]
+}

@@ -1,12 +1,15 @@
 import type {
   AnalyticsResponse,
+  AuthStatusResponse,
   ChecksResponse,
   MeResponse,
   OkResponse,
+  PreferencesPayload,
   PrDetailResponse,
   PrListResponse,
   PrQueryParams,
   PrView,
+  SavedView,
   ScopeItem,
   SyncStatusEvent,
   TimelinePage,
@@ -14,32 +17,87 @@ import type {
 } from '~/types/api'
 
 const API_BASE = '/api/v1'
+const LOGIN_PATH = '/auth/login'
 
 interface ApiOptions {
-  method?: 'GET' | 'POST' | 'PATCH'
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'
   query?: object
   body?: object
   signal?: AbortSignal
 }
 
-// P0 serves synthetic data on loopback only; P1 will enforce HttpOnly session cookies. No tokens exist in JS.
-async function request<T>(path: string, options: ApiOptions = {}): Promise<T> {
-  const response = await $fetch(`${API_BASE}${path}`, {
-    method: options.method ?? 'GET',
-    query: options.query as Record<string, unknown> | undefined,
-    body: options.body as Record<string, unknown> | undefined,
-    signal: options.signal,
-    cache: 'no-store',
-    credentials: 'same-origin',
-    retry: 0,
-  })
-  return response as T
+// Held in memory only. The session itself lives in an HttpOnly cookie that JS cannot read.
+let csrfToken: string | null = null
+let onUnauthorized: (() => void) | null = null
+
+export function setCsrfToken(token: string | null): void {
+  csrfToken = token
 }
+
+export function getCsrfToken(): string | null {
+  return csrfToken
+}
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  onUnauthorized = fn
+}
+
+export function errorStatus(error: unknown): number | null {
+  if (typeof error !== 'object' || error === null) return null
+  const value = error as { statusCode?: unknown; status?: unknown }
+  if (typeof value.statusCode === 'number') return value.statusCode
+  return typeof value.status === 'number' ? value.status : null
+}
+
+async function request<T>(path: string, options: ApiOptions = {}): Promise<T> {
+  const method = options.method ?? 'GET'
+  const headers = method !== 'GET' && csrfToken ? { 'X-CSRF-Token': csrfToken } : undefined
+  try {
+    const response = await $fetch(`${API_BASE}${path}`, {
+      method,
+      query: options.query as Record<string, unknown> | undefined,
+      body: options.body as Record<string, unknown> | undefined,
+      signal: options.signal,
+      cache: 'no-store',
+      credentials: 'same-origin',
+      retry: 0,
+      ...(headers ? { headers } : {}),
+    })
+    return response as T
+  } catch (error) {
+    if (errorStatus(error) === 401 && path !== LOGIN_PATH) onUnauthorized?.()
+    throw error
+  }
+}
+
+// The caller stores the CSRF token, after checking that the response is not stale.
+const authRequest = (path: string, options: ApiOptions = {}) => request<AuthStatusResponse>(path, options)
 
 const prPath = (id: string) => `/prs/${encodeURIComponent(id)}`
 
 export function usePrApi() {
   return {
+    getAuthStatus: (signal?: AbortSignal) => authRequest('/auth/status', { signal }),
+
+    login: (password: string) => authRequest(LOGIN_PATH, { method: 'POST', body: { password } }),
+
+    logout: async () => {
+      const response = await request<OkResponse>('/auth/logout', { method: 'POST' })
+      csrfToken = null
+      return response
+    },
+
+    connectPat: (token: string) => authRequest('/auth/pat', { method: 'POST', body: { token } }),
+
+    startGithubOAuth: () => request<{ authorize_url: string }>('/auth/github/start', { method: 'POST' }),
+
+    disconnectGithub: () => authRequest('/auth/disconnect', { method: 'POST' }),
+
+    getPreferences: (signal?: AbortSignal) => request<PreferencesPayload>('/preferences', { signal }),
+
+    savePreferences: (savedViews: SavedView[]) =>
+      request<OkResponse>('/preferences', { method: 'PATCH', body: { saved_views: savedViews } }),
+
     listPrs: (params: PrQueryParams, signal?: AbortSignal) =>
       request<PrListResponse>('/prs', { query: params, signal }),
 

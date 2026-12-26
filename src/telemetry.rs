@@ -66,6 +66,7 @@ label_enum!(RouteLabel {
     Me => "me",
     Sync => "sync",
     Preferences => "preferences",
+    Auth => "auth",
     Other => "other",
 });
 

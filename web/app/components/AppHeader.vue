@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { MeResponse, PrView } from '../types/api'
+import type { AuthStatusResponse, MeResponse, PrView } from '../types/api'
 
 interface RoleCount { open: number; needs_attention: number }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   view: PrView
   counts: Partial<Record<PrView, RoleCount>>
   me: MeResponse | null
   syncing: boolean
   analyticsOpen: boolean
   dark: boolean
-}>()
+  authStatus?: AuthStatusResponse | null
+  syncPhase?: string | null
+}>(), { authStatus: null, syncPhase: null })
 
 const emit = defineEmits<{
   'update:view': [view: PrView]
@@ -20,6 +22,7 @@ const emit = defineEmits<{
   analytics: []
   palette: []
   theme: []
+  account: []
 }>()
 
 const tabs: readonly { key: PrView; label: string }[] = [
@@ -37,6 +40,12 @@ const lastSync = computed<number | null>(() => {
   if (!value) return null
   const time = Date.parse(value)
   return Number.isNaN(time) ? null : time
+})
+
+const rate = computed<string | null>(() => {
+  const budget = props.authStatus?.rate_budget
+  if (budget?.graphql_remaining == null) return null
+  return `GQL ${budget.graphql_remaining}/${budget.graphql_limit ?? '?'}`
 })
 </script>
 
@@ -69,8 +78,9 @@ const lastSync = computed<number | null>(() => {
     <div class="status">
       <WlPill v-if="me" tone="neutral">{{ me.login }} · {{ me.auth_mode }}</WlPill>
       <WlPill v-if="me" tone="neutral">{{ me.coverage_complete ? 'Full coverage' : 'Partial coverage' }}</WlPill>
+      <WlPill v-if="rate" tone="neutral">{{ rate }}</WlPill>
       <span role="status" aria-live="polite">
-        <template v-if="syncing">↻ Syncing</template>
+        <template v-if="syncing">↻ Syncing<template v-if="syncPhase">: {{ syncPhase }}</template></template>
         <template v-else-if="lastSync !== null">✓ Synced <WlRelativeTime :value="lastSync" :interval="1000" /></template>
         <template v-else>? Not synced yet</template>
       </span>
@@ -80,7 +90,10 @@ const lastSync = computed<number | null>(() => {
     <div class="actions">
       <WlButton size="sm" @click="emit('scopes')">Scopes</WlButton>
       <WlButton size="sm" :aria-pressed="analyticsOpen" @click="emit('analytics')">Analytics</WlButton>
-      <WlButton size="sm" @click="emit('palette')">Commands <WlKbd :keys="['Ctrl/⌘', 'K']" /></WlButton>
+      <WlButton size="sm" @click="emit('palette')">
+        <span class="cmd">Commands <WlKbd :keys="['Ctrl/⌘', 'K']" /></span>
+      </WlButton>
+      <WlButton size="sm" @click="emit('account')">Account</WlButton>
       <WlButton size="sm" :aria-label="dark ? 'Switch to light theme' : 'Switch to dark theme'" @click="emit('theme')">
         {{ dark ? '☾ Dark' : '☀ Light' }}
       </WlButton>
@@ -100,4 +113,5 @@ h1 { margin: 0; font-size: 16px; }
 .tab-mine.active { border-bottom-color: var(--prh-outgoing, currentColor); }
 .status, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
 .actions { margin-left: auto; }
+.cmd { display: inline-flex; align-items: center; gap: 6px; }
 </style>

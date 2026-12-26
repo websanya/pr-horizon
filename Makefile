@@ -37,8 +37,9 @@ compose-check: ## Validate both Compose files
 	@set -euo pipefail; \
 	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	docker compose -f docker-compose.yml config >"$$tmp/dev.yml"; \
+	cp compose.prod.yml "$$tmp/"; touch "$$tmp/pr-horizon.env"; \
 	PR_HORIZON_IMAGE_TAG=v0.0.0 PR_HORIZON_IMAGE_DIGEST=$(DUMMY_DIGEST) \
-	  docker compose -f compose.prod.yml config >"$$tmp/prod.yml"; \
+	  docker compose -f "$$tmp/compose.prod.yml" config >"$$tmp/prod.yml"; \
 	if grep -E 'privileged:[[:space:]]*true|docker\.sock' "$$tmp/dev.yml" "$$tmp/prod.yml"; then \
 	  echo 'forbidden Compose setting' >&2; exit 1; \
 	fi; \

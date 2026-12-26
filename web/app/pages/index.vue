@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
-  AuthStatusResponse, BucketCounts, MeResponse, PrDetailResponse, PrListItem, PrListResponse,
+  AuthStatusResponse, BlockerKind, BucketCounts, MeResponse, PrDetailResponse, PrListItem, PrListResponse,
   PrState, PrView, SavedView, SyncStatusEvent,
 } from '../types/api'
 import { errorStatus, setCsrfToken, setUnauthorizedHandler, usePrApi } from '../composables/usePrApi'
@@ -370,6 +370,12 @@ function saveView(name: string): void {
 function applyView(saved: SavedView): void {
   view.value = saved.params.view
   filters.value = fromParams(saved.params)
+}
+
+// Analytics spans both views; the list keeps the current one, so it may show fewer rows than the cell count.
+function applyAnalyticsFilter(repoFullName: string, blocker: BlockerKind): void {
+  filters.value = { ...defaultFilters(), repo: repoFullName, blocker }
+  window.scrollTo({ top: 0 })
 }
 
 function open(id: string): void {
@@ -790,7 +796,7 @@ onBeforeUnmount(() => {
           <WlButton size="sm" :loading="loadingMore" @click="loadMore">Load more</WlButton>
         </div>
 
-        <AnalyticsPanel v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" />
+        <AnalyticsPanel v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" @select-cell="applyAnalyticsFilter" />
       </main>
 
       <PrDetailDrawer

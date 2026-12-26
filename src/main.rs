@@ -116,6 +116,7 @@ struct P1Config {
     public_origin: Option<String>,
     sync_interval: Duration,
     github: GitHubConfig,
+    artifacts_enabled: bool,
 }
 
 #[tokio::main]
@@ -330,6 +331,15 @@ fn load_p1_config(addr: SocketAddr, demo_mode: bool) -> Result<P1Config> {
             .context("PR_HORIZON_SYNC_INTERVAL_SECS must be a whole number")?,
     };
 
+    let artifacts_enabled = match env_value("PR_HORIZON_ARTIFACTS_ENABLED")?
+        .as_ref()
+        .map(|value| value.as_str())
+    {
+        None | Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        Some(_) => bail!("PR_HORIZON_ARTIFACTS_ENABLED must be 'true' or 'false'"),
+    };
+
     Ok(P1Config {
         master_key,
         password_verifier,
@@ -342,6 +352,7 @@ fn load_p1_config(addr: SocketAddr, demo_mode: bool) -> Result<P1Config> {
             api_base_url: env_or("PR_HORIZON_GITHUB_API_URL", "https://api.github.com")?,
             oauth_base_url: env_or("PR_HORIZON_GITHUB_OAUTH_URL", "https://github.com")?,
         },
+        artifacts_enabled,
     })
 }
 
@@ -462,6 +473,7 @@ async fn live_services(state: &AppState, config: P1Config) -> Result<P1Services>
         Arc::clone(&state.metrics),
         state.event_tx.clone(),
         config.sync_interval,
+        config.artifacts_enabled,
     );
     Ok(P1Services {
         password_verifier: config.password_verifier,

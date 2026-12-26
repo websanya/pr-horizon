@@ -201,8 +201,10 @@ pub struct SyncedPrInput {
     pub replace_reviews: bool,
     /// Same for review threads and their comments.
     pub replace_threads: bool,
-    /// Same for issue links.
+    /// Same for closing issue links.
     pub replace_issues: bool,
+    /// Same for cross-reference issue links, which come from the timeline preview.
+    pub replace_cross_refs: bool,
     /// Set when the current-head checks were read completely.
     pub replace_checks: bool,
     /// Set only by complete repository scans; otherwise dependency edges are only added.
@@ -1290,11 +1292,18 @@ async fn upsert_pr_row(
            deletions = excluded.deletions, changed_files = excluded.changed_files,
            commits = excluded.commits, labels_json = excluded.labels_json,
            created_at = excluded.created_at, updated_at = excluded.updated_at,
-           ready_at = excluded.ready_at, closed_at = excluded.closed_at,
+           ready_at = COALESCE(excluded.ready_at, pull_requests.ready_at),
+           closed_at = excluded.closed_at,
            merged_at = excluded.merged_at,
            last_human_activity_at = excluded.last_human_activity_at,
            last_activity_at = excluded.last_activity_at,
            last_meaningful_event_at = excluded.last_meaningful_event_at,
+           artifact_coverage_complete = CASE
+             WHEN pull_requests.head_sha IS excluded.head_sha
+             THEN pull_requests.artifact_coverage_complete ELSE 0 END,
+           artifact_checked_at = CASE
+             WHEN pull_requests.head_sha IS excluded.head_sha
+             THEN pull_requests.artifact_checked_at ELSE NULL END,
            version = excluded.version, synced_at = excluded.synced_at",
     )
     .bind(account_id)
@@ -1378,7 +1387,13 @@ async fn clear_complete_children(
         ),
         (
             pr.replace_issues,
-            "DELETE FROM issue_refs WHERE account_id = ?1 AND pr_id = ?2",
+            "DELETE FROM issue_refs
+             WHERE account_id = ?1 AND pr_id = ?2 AND link_kind = 'closing'",
+        ),
+        (
+            pr.replace_cross_refs,
+            "DELETE FROM issue_refs
+             WHERE account_id = ?1 AND pr_id = ?2 AND link_kind = 'cross_reference'",
         ),
     ] {
         if replace {
@@ -1522,7 +1537,9 @@ async fn insert_links_and_events(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(account_id, id) DO UPDATE SET
                title = excluded.title, state = excluded.state, url = excluded.url,
-               visible = excluded.visible",
+               visible = excluded.visible,
+               link_kind = CASE WHEN issue_refs.link_kind = 'closing' THEN 'closing'
+                 ELSE excluded.link_kind END",
         )
         .bind(account_id)
         .bind(&issue.id)
@@ -1565,6 +1582,20 @@ async fn insert_dependencies(
     account_id: &str,
     pr: &SyncedPrInput,
 ) -> Result<()> {
+    if pr
+        .dependencies
+        .iter()
+        .any(|edge| edge.parent_pr_id.is_some())
+    {
+        sqlx::query(
+            "DELETE FROM dependency_edges
+             WHERE account_id = ?1 AND pr_id = ?2 AND parent_pr_id IS NULL",
+        )
+        .bind(account_id)
+        .bind(&pr.id)
+        .execute(&mut *conn)
+        .await?;
+    }
     for edge in &pr.dependencies {
         sqlx::query(
             "INSERT INTO dependency_edges (account_id, id, pr_id, parent_pr_id, parent_label,
@@ -1572,7 +1603,11 @@ async fn insert_dependencies(
              VALUES (?1, ?2, ?3,
                (SELECT id FROM pull_requests WHERE account_id = ?1 AND id = ?4),
                ?5, ?6, ?7)
-             ON CONFLICT(account_id, id) DO NOTHING",
+             ON CONFLICT(account_id, id) DO UPDATE SET
+               parent_pr_id = excluded.parent_pr_id,
+               parent_label = excluded.parent_label,
+               kind = excluded.kind,
+               evidence = excluded.evidence",
         )
         .bind(account_id)
         .bind(&edge.id)
@@ -1594,6 +1629,20 @@ async fn write_pr_batch(
     now: DateTime<Utc>,
 ) -> Result<()> {
     for pr in prs {
+        let old_base: Option<String> = sqlx::query_scalar(
+            "SELECT base_ref FROM pull_requests WHERE account_id = ?1 AND id = ?2",
+        )
+        .bind(account_id)
+        .bind(&pr.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if old_base.is_some_and(|old| old != pr.base_ref) {
+            sqlx::query("DELETE FROM dependency_edges WHERE account_id = ?1 AND pr_id = ?2")
+                .bind(account_id)
+                .bind(&pr.id)
+                .execute(&mut *conn)
+                .await?;
+        }
         upsert_pr_row(conn, account_id, pr, now).await?;
         clear_complete_children(conn, account_id, pr).await?;
         insert_discussion(conn, account_id, pr).await?;

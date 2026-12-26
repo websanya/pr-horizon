@@ -6,17 +6,40 @@ import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import AccountDialog from '../app/components/AccountDialog.vue'
+import AnalyticsPanel from '../app/components/AnalyticsPanel.vue'
 import AuthGate from '../app/components/AuthGate.vue'
 import BucketFilterBar from '../app/components/BucketFilterBar.vue'
+import DependencyGraph from '../app/components/DependencyGraph.vue'
 import { artifactMeta, blockerMeta, checkRunState, safeExternalUrl } from '../app/composables/useFormat'
 import { setCsrfToken, setUnauthorizedHandler, usePrApi } from '../app/composables/usePrApi'
-import type { ArtifactFreshness, AuthStatusResponse, BucketCounts } from '../app/types/api'
+import type { AnalyticsResponse, ArtifactFreshness, AuthStatusResponse, BucketCounts, DependencyEdgeItem, DependencyKind } from '../app/types/api'
 import { BLOCKER_KINDS, defaultFilters, fromParams, toParams, type PrFilters } from '../app/utils/filters'
 import { loadSavedViews, SAVED_VIEWS_KEY, storeSavedViews } from '../app/utils/savedViews'
 import { parseSyncEvent } from '../app/utils/sync'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
 const appDir = resolve(testDir, '../app')
+
+const apiMock = vi.hoisted(() => ({ getAnalytics: null as null | ((...args: unknown[]) => unknown) }))
+vi.mock('../app/composables/usePrApi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../app/composables/usePrApi')>()
+  return {
+    ...actual,
+    usePrApi: () => {
+      const real = actual.usePrApi()
+      return apiMock.getAnalytics ? { ...real, getAnalytics: apiMock.getAnalytics } : real
+    },
+  }
+})
+vi.mock('echarts/core', () => ({
+  use: () => {},
+  init: () => ({ setOption: () => {}, on: () => {}, resize: () => {}, dispose: () => {} }),
+}))
+vi.mock('echarts/charts', () => ({ BarChart: {}, LineChart: {}, HeatmapChart: {} }))
+vi.mock('echarts/components', () => ({
+  GridComponent: {}, TooltipComponent: {}, LegendComponent: {}, VisualMapComponent: {},
+}))
+vi.mock('echarts/renderers', () => ({ CanvasRenderer: {} }))
 
 describe('useFormat', () => {
   it('rejects unsafe or schemeless URLs', () => {
@@ -286,5 +309,81 @@ describe('static safety', () => {
       return /\u2014|--/.test(template)
     })
     expect(hits).toEqual([])
+  })
+})
+
+describe('DependencyGraph', () => {
+  const edge = (id: string, prId: string, parent: string | null, kind: DependencyKind) => ({
+    id, pr_id: prId, parent_pr_id: parent, parent_label: `label-${id}`, kind, evidence: `evidence-${id}`,
+  }) as DependencyEdgeItem
+
+  function render() {
+    return mount(DependencyGraph, {
+      props: {
+        prId: 'me',
+        prLabel: 'a/b#2',
+        edges: [
+          edge('1', 'me', 'parent-1', 'verified'),
+          edge('2', 'me', null, 'invisible_parent'),
+          edge('3', 'me', null, 'deleted_branch'),
+          edge('4', 'child-1', 'me', 'cycle'),
+          edge('5', 'child-2', 'me', 'branch_heuristic'),
+        ],
+      },
+      global: { components: legatoStubs },
+    })
+  }
+
+  it('renders both directions and marks non-verified edges', () => {
+    const wrapper = render()
+    expect(wrapper.get('[aria-current="true"]').text()).toBe('a/b#2')
+    expect(wrapper.get('button[aria-label="Open parent label-1"]').text()).toBe('label-1')
+    expect(wrapper.get('button[aria-label="Open Dependent PR 1"]').text()).toBe('Dependent PR 1')
+    const labels = ['Verified', 'Invisible parent', 'Deleted or missing branch', 'Cycle', 'Branch heuristic']
+    const nodes = wrapper.findAll('li.node')
+    expect(nodes).toHaveLength(labels.length)
+    nodes.forEach((node, index) => {
+      expect(node.text()).toContain(labels[index])
+      expect(node.classes().includes('unverified')).toBe(index !== 0)
+    })
+  })
+
+  it('emits the target PR id for parent and dependent clicks', async () => {
+    const wrapper = render()
+    await wrapper.get('button[aria-label="Open parent label-1"]').trigger('click')
+    await wrapper.get('button[aria-label="Open Dependent PR 1"]').trigger('click')
+    expect(wrapper.emitted('open-pr')).toEqual([['parent-1'], ['child-1']])
+  })
+})
+
+describe('AnalyticsPanel', () => {
+  afterEach(() => {
+    apiMock.getAnalytics = null
+  })
+
+  it('shows windows and merge latency, and selects a cell from the table', async () => {
+    const response = {
+      days: 90, coverage_complete: true, coverage_start: '2026-01-01T00:00:00Z', open_total: 3,
+      aging: [], weekly_flow: [],
+      heatmap: [{ repo_full_name: 'a/b', blocker: 'ci_failed', count: 2 }],
+      first_review: { p50_hours: 1, p90_hours: 2, sample_size: 4, open_without_review: 0, from_created_fallback: 0 },
+      merge_latency: { p50_hours: 5, p90_hours: 20, sample_size: 7 },
+    } as unknown as AnalyticsResponse
+    const getAnalytics = vi.fn().mockResolvedValue(response)
+    apiMock.getAnalytics = getAnalytics
+    const wrapper = mount(AnalyticsPanel, {
+      props: { expanded: true, theme: 'light', revision: 0 },
+      global: { components: { ...legatoStubs, WlSkeleton: defineComponent({ template: '<div />' }) } },
+    })
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Time to merge'))
+    expect(getAnalytics).toHaveBeenCalledWith(90, expect.anything())
+    const buttons = wrapper.findAll('[aria-label="Analytics window"] button')
+    expect(buttons.map((b) => b.text())).toEqual(['30d', '90d', '365d'])
+    const merge = wrapper.findAll('article').find((a) => a.get('h3').text() === 'Time to merge')!
+    expect(merge.findAll('dd').map((d) => d.text()).slice(0, 3)).toEqual(['5.0h', '20.0h', '7'])
+    await wrapper.findAll('button').find((b) => b.text() === 'Show table view')!.trigger('click')
+    await wrapper.get('button[aria-label^="Filter a/b by"]').trigger('click')
+    expect(wrapper.emitted('select-cell')).toEqual([['a/b', 'ci_failed']])
+    wrapper.unmount()
   })
 })

@@ -341,6 +341,12 @@ export interface ReviewLatencyStats {
   from_created_fallback: number
 }
 
+export interface MergeLatencyStats {
+  p50_hours: number | null
+  p90_hours: number | null
+  sample_size: number
+}
+
 export interface AnalyticsResponse {
   days: number
   coverage_start: string
@@ -350,6 +356,7 @@ export interface AnalyticsResponse {
   heatmap: RepoBlockerCell[]
   weekly_flow: WeeklyFlowPoint[]
   first_review: ReviewLatencyStats
+  merge_latency: MergeLatencyStats
 }
 
 export interface UpdateScopeRequest {

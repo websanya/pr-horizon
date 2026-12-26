@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::anyhow;
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::{Row, SqlitePool};
 use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -22,10 +22,10 @@ use zeroize::Zeroizing;
 use crate::auth::{EncryptedBlob, MasterKey, StoredCredentials};
 use crate::domain::{PrState, RateBudgetView, SyncStatusEvent};
 use crate::github::{
-    ExternalPr, GitHubAppConfig, GitHubClient, GitHubError, RepoDiscoveryResult, empty_budget,
-    merge_budget,
+    ExternalPr, GitHubAppConfig, GitHubClient, GitHubError, PrArtifactsFetch, RepoDiscoveryResult,
+    empty_budget, merge_budget,
 };
-use crate::storage::{self, EncryptedCredentialRecord, SyncedPrInput};
+use crate::storage::{self, ArtifactRefreshCandidate, EncryptedCredentialRecord, SyncedPrInput};
 use crate::telemetry::{AppMetrics, SyncOutcome};
 
 const ETAG_KEY: &str = "user_repos";
@@ -39,6 +39,10 @@ const BUDGET_FALLBACK_BACKOFF_MINUTES: i64 = 5;
 const MAX_CONSECUTIVE_FORBIDDEN: u32 = 3;
 const FORBIDDEN_BACKOFF_SECS: i64 = 60;
 const ROTATION_RETRY_DELAYS_MS: [u64; 3] = [100, 250, 500];
+const ARTIFACT_BATCH_LIMIT: i64 = 10;
+const ARTIFACT_STALE_MINUTES: i64 = 30;
+const ARTIFACT_PR_TIMEOUT: Duration = Duration::from_secs(15);
+const REST_BUDGET_RESERVE: i64 = 200;
 
 struct Inner {
     pool: SqlitePool,
@@ -49,6 +53,7 @@ struct Inner {
     metrics: Arc<AppMetrics>,
     event_tx: broadcast::Sender<SyncStatusEvent>,
     interval: Duration,
+    artifacts_enabled: bool,
     running: AtomicBool,
     stopping: AtomicBool,
     notify: Notify,
@@ -58,6 +63,8 @@ struct Inner {
     pending_rotation: Mutex<Option<(i64, EncryptedCredentialRecord)>>,
     /// Index of the repository the next pass starts with.
     repo_cursor: AtomicUsize,
+    /// Optional artifact requests pause until then, independently of the core sync.
+    artifacts_backoff_until: Mutex<Option<DateTime<Utc>>>,
 }
 
 #[derive(Clone)]
@@ -160,6 +167,13 @@ fn reserve_reached(pass: &mut Pass) -> bool {
     true
 }
 
+/// Whether too little REST budget is left for optional requests.
+fn rest_reserve_reached(pass: &Pass) -> bool {
+    pass.budget
+        .rest_remaining
+        .is_some_and(|remaining| remaining < REST_BUDGET_RESERVE)
+}
+
 fn event(
     phase: &str,
     processed: u64,
@@ -189,6 +203,7 @@ impl SyncCoordinator {
         metrics: Arc<AppMetrics>,
         event_tx: broadcast::Sender<SyncStatusEvent>,
         interval: Duration,
+        artifacts_enabled: bool,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -200,12 +215,14 @@ impl SyncCoordinator {
                 metrics,
                 event_tx,
                 interval,
+                artifacts_enabled,
                 running: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 notify: Notify::new(),
                 last_error: Mutex::new(None),
                 pending_rotation: Mutex::new(None),
                 repo_cursor: AtomicUsize::new(0),
+                artifacts_backoff_until: Mutex::new(None),
             }),
         }
     }
@@ -721,6 +738,126 @@ impl SyncCoordinator {
         Ok(())
     }
 
+    async fn mark_artifacts_unknown(
+        &self,
+        pass: &Pass,
+        candidate: &ArtifactRefreshCandidate,
+        checked_at: DateTime<Utc>,
+    ) -> Result<(), PassError> {
+        let written = storage::mark_pr_artifacts_unknown_guarded(
+            &self.inner.pool,
+            &self.inner.account_id,
+            pass.generation,
+            &candidate.pr_id,
+            &candidate.head_sha,
+            checked_at,
+        )
+        .await?;
+        still_current(written)
+    }
+
+    /// Refreshes artifact metadata for a bounded batch of open pull requests.
+    #[allow(clippy::too_many_lines)]
+    async fn refresh_artifacts(&self, pass: &mut Pass) -> Result<(), PassError> {
+        let inner = &self.inner;
+        if !inner.artifacts_enabled || rest_reserve_reached(pass) {
+            return Ok(());
+        }
+        let backoff_until = *inner.artifacts_backoff_until.lock().await;
+        if backoff_until.is_some_and(|until| until > Utc::now()) {
+            return Ok(());
+        }
+        let candidates = storage::list_prs_needing_artifact_refresh(
+            &inner.pool,
+            &inner.account_id,
+            Utc::now() - TimeDelta::minutes(ARTIFACT_STALE_MINUTES),
+            ARTIFACT_BATCH_LIMIT,
+        )
+        .await?;
+        for candidate in candidates {
+            self.ensure_current(pass).await?;
+            if rest_reserve_reached(pass) {
+                break;
+            }
+            // Taken before the fetch, so artifacts published meanwhile are not skipped.
+            let fetched_at = Utc::now();
+            let mut budget = pass.budget.clone();
+            let timed = tokio::time::timeout(
+                ARTIFACT_PR_TIMEOUT,
+                inner.github.fetch_pr_artifacts(
+                    &pass.token,
+                    &candidate.owner,
+                    &candidate.repo_name,
+                    candidate.number,
+                    &candidate.head_sha,
+                    &candidate.pr_id,
+                    &mut budget,
+                ),
+            )
+            .await;
+            let Ok(fetched) = timed else {
+                self.persist_budget(pass, &budget).await?;
+                tracing::warn!("PR artifact metadata fetch timed out");
+                self.mark_artifacts_unknown(pass, &candidate, fetched_at)
+                    .await?;
+                continue;
+            };
+            // A failed fetch still reports the REST budget it observed.
+            if fetched.is_err() {
+                self.persist_budget(pass, &budget).await?;
+            }
+            match fetched {
+                Ok(PrArtifactsFetch::Loaded {
+                    versions,
+                    complete,
+                    rate_budget,
+                }) => {
+                    self.persist_budget(pass, &rate_budget).await?;
+                    let written = storage::upsert_pr_artifacts_guarded(
+                        &inner.pool,
+                        &inner.account_id,
+                        pass.generation,
+                        &candidate.pr_id,
+                        &candidate.head_sha,
+                        &versions,
+                        complete,
+                        fetched_at,
+                    )
+                    .await?;
+                    still_current(written)?;
+                }
+                Ok(PrArtifactsFetch::HeadChanged { rate_budget }) => {
+                    self.persist_budget(pass, &rate_budget).await?;
+                }
+                Ok(PrArtifactsFetch::Unavailable { rate_budget }) => {
+                    self.persist_budget(pass, &rate_budget).await?;
+                    self.mark_artifacts_unknown(pass, &candidate, fetched_at)
+                        .await?;
+                }
+                // Artifacts are optional: never fail or back off the completed core sync.
+                Err(error) if is_fatal(&error) => {
+                    if let GitHubError::RateLimited { retry_after_secs } = error {
+                        let secs = retry_after_secs
+                            .unwrap_or(DEFAULT_BACKOFF_SECS)
+                            .clamp(1, MAX_BACKOFF_SECS);
+                        let delta = TimeDelta::seconds(i64::try_from(secs).unwrap_or(60));
+                        *inner.artifacts_backoff_until.lock().await = Some(Utc::now() + delta);
+                    }
+                    self.mark_artifacts_unknown(pass, &candidate, fetched_at)
+                        .await?;
+                    tracing::warn!(%error, "stopping optional artifact refresh");
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "PR artifact metadata fetch failed");
+                    self.mark_artifacts_unknown(pass, &candidate, fetched_at)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn sync_pass(
         &self,
@@ -853,44 +990,51 @@ impl SyncCoordinator {
             .into_iter()
             .filter(|id| !seen.contains(id))
             .collect();
-        if unseen.is_empty() {
-            return Ok(());
-        }
-        self.ensure_current(pass).await?;
-        if reserve_reached(pass) {
-            return Ok(());
-        }
-        let reconciled = inner
-            .github
-            .reconcile_open_nodes(&pass.token, &viewer.id, &unseen)
-            .await;
-        match reconciled {
-            Ok(result) => {
-                self.persist_budget(pass, &result.rate_budget).await?;
-                self.ensure_current(pass).await?;
-                pass.complete &= result.complete;
-                // A PR still open here was beyond a scan bound.
-                pass.complete &= result
-                    .items
-                    .iter()
-                    .all(|item| item.pr.state != PrState::Open);
-                self.store_external(pass, result.items).await?;
-                for id in &result.revoked_or_missing_ids {
-                    let written = storage::delete_pr_guarded(
-                        &inner.pool,
-                        &inner.account_id,
-                        pass.generation,
-                        id,
-                    )
-                    .await?;
-                    still_current(written)?;
+        if !unseen.is_empty() {
+            self.ensure_current(pass).await?;
+            if reserve_reached(pass) {
+                return Ok(());
+            }
+            let reconciled = inner
+                .github
+                .reconcile_open_nodes(&pass.token, &viewer.id, &unseen)
+                .await;
+            match reconciled {
+                Ok(result) => {
+                    self.persist_budget(pass, &result.rate_budget).await?;
+                    self.ensure_current(pass).await?;
+                    pass.complete &= result.complete;
+                    // A PR still open here was beyond a scan bound.
+                    pass.complete &= result
+                        .items
+                        .iter()
+                        .all(|item| item.pr.state != PrState::Open);
+                    self.store_external(pass, result.items).await?;
+                    for id in &result.revoked_or_missing_ids {
+                        let written = storage::delete_pr_guarded(
+                            &inner.pool,
+                            &inner.account_id,
+                            pass.generation,
+                            id,
+                        )
+                        .await?;
+                        still_current(written)?;
+                    }
+                }
+                Err(error) if is_fatal(&error) => return Err(error.into()),
+                Err(error) => {
+                    tracing::warn!(%error, "pull request reconciliation failed");
+                    pass.complete = false;
                 }
             }
-            Err(error) if is_fatal(&error) => return Err(error.into()),
-            Err(error) => {
-                tracing::warn!(%error, "pull request reconciliation failed");
-                pass.complete = false;
-            }
+        }
+        // Artifacts are optional: an error or timeout never fails the completed core sync.
+        match tokio::time::timeout(Duration::from_secs(60), self.refresh_artifacts(pass)).await {
+            Ok(Ok(())) => {}
+            // The core sync is complete; `finish` still discards a superseded pass.
+            Ok(Err(PassError::Cancelled)) => return Ok(()),
+            Ok(Err(_)) => tracing::warn!("optional artifact refresh failed"),
+            Err(_) => tracing::warn!("optional artifact refresh timed out"),
         }
         Ok(())
     }

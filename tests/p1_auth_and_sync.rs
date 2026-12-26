@@ -138,6 +138,7 @@ fn coordinator(
         Arc::new(AppMetrics::new()),
         event_tx,
         Duration::from_secs(120),
+        false,
     )
 }
 

@@ -1,0 +1,205 @@
+@layer theme, base, wl, components, utilities;
+@layer wl.reset, wl.tokens, wl.components;
+
+@import 'tailwindcss';
+@import 'legato-ui/styles/reset.css';
+@import 'legato-ui/styles/fonts/legato.css';
+@import 'legato-ui/styles/base.css';
+@import 'legato-ui/themes/legato.css';
+@import 'legato-ui/themes/legato-dark.css';
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Medium.ttf') format('truetype');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-SemiBold.ttf') format('truetype');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* BRAND.md tokens. Unlayered so they win over library layers. */
+:root,
+[data-wl-theme='legato-dark'] {
+  color-scheme: dark;
+  --prh-canvas: #10141c;
+  --prh-surface: #171d27;
+  --prh-border: #30394b;
+  --prh-text: #eaf0f7;
+  --prh-muted: #a1aec1;
+  --prh-incoming: #4dd8c7;
+  --prh-outgoing: #b6a1ff;
+  --prh-pass: #62d29f;
+  --prh-warn: #f7c86c;
+  --prh-fail: #ff8a96;
+}
+
+[data-wl-theme='legato'] {
+  color-scheme: light;
+  --prh-canvas: #f5f7fa;
+  --prh-surface: #ffffff;
+  --prh-border: #d6dee8;
+  --prh-text: #172033;
+  --prh-muted: #526276;
+  --prh-incoming: #087c72;
+  --prh-outgoing: #6341b9;
+  --prh-pass: #17653b;
+  --prh-warn: #8a4f07;
+  --prh-fail: #a91e31;
+}
+
+/* UNVERIFIED Legato variable names: confirm against the library token stylesheet. */
+[data-wl-theme='legato-dark'],
+[data-wl-theme='legato'] {
+  --wl-color-bg: var(--prh-canvas);
+  --wl-color-surface: var(--prh-surface);
+  --wl-color-border: var(--prh-border);
+  --wl-color-text: var(--prh-text);
+  --wl-color-text-muted: var(--prh-muted);
+  --wl-color-success: var(--prh-pass);
+  --wl-color-warning: var(--prh-warn);
+  --wl-color-danger: var(--prh-fail);
+}
+
+@theme inline {
+  --color-canvas: var(--prh-canvas);
+  --color-surface: var(--prh-surface);
+  --color-line: var(--prh-border);
+  --color-fg: var(--prh-text);
+  --color-muted: var(--prh-muted);
+  --color-incoming: var(--prh-incoming);
+  --color-outgoing: var(--prh-outgoing);
+  --color-pass: var(--prh-pass);
+  --color-warn: var(--prh-warn);
+  --color-fail: var(--prh-fail);
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    background: var(--prh-canvas);
+    color: var(--prh-text);
+    font-family: var(--font-sans);
+  }
+
+  body {
+    min-height: 100dvh;
+    margin: 0;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  a {
+    color: inherit;
+    text-underline-offset: 2px;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--prh-text);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+@layer components {
+  .prh-skip-link {
+    position: fixed;
+    top: 0.5rem;
+    left: 0.5rem;
+    z-index: 1000;
+    padding: 0.5rem 0.75rem;
+    background: var(--prh-surface);
+    color: var(--prh-text);
+    border: 1px solid var(--prh-border);
+    border-radius: 6px;
+    transform: translateY(-200%);
+  }
+
+  .prh-skip-link:focus {
+    transform: translateY(0);
+  }
+
+  .prh-table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--prh-surface);
+    font-size: 0.8125rem;
+  }
+
+  .prh-table th,
+  .prh-table td {
+    height: 40px;
+    padding: 0 0.625rem;
+    border-bottom: 1px solid var(--prh-border);
+    text-align: left;
+    white-space: nowrap;
+  }
+
+  .prh-table th {
+    color: var(--prh-muted);
+    font-weight: 600;
+  }
+
+  .prh-table tbody tr:hover,
+  .prh-table tbody tr:focus-within {
+    background: color-mix(in srgb, var(--prh-text) 5%, var(--prh-surface));
+  }
+
+  .prh-role-incoming {
+    color: var(--prh-incoming);
+  }
+
+  .prh-role-outgoing {
+    color: var(--prh-outgoing);
+  }
+}
+
+@layer utilities {
+  .prh-mono {
+    font-family: var(--font-mono);
+    font-variant-ligatures: none;
+  }
+
+  .prh-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .prh-safe-x {
+    padding-left: max(0.75rem, env(safe-area-inset-left));
+    padding-right: max(0.75rem, env(safe-area-inset-right));
+  }
+
+  .prh-safe-top {
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .prh-safe-bottom {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "name": "pr-horizon-web",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt generate",
+    "typecheck": "nuxi typecheck",
+    "test": "vitest run",
+    "postinstall": "nuxt prepare"
+  },
+  "dependencies": {
+    "@iconify-json/lucide": "^1.2.130",
+    "@nuxt/icon": "^2.5.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@vite-pwa/nuxt": "2.0.5",
+    "echarts": "6.1.0",
+    "legato-ui": "1.7.0",
+    "nuxt": "4.7.1",
+    "tailwindcss": "^4.3.3",
+    "vue": "^3.5.42"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.8",
+    "@vue/test-utils": "^2.5.0",
+    "happy-dom": "^21.0.4",
+    "typescript": "^5.9.3",
+    "vitest": "^5.0.5",
+    "vue-tsc": "^3.3.11"
+  },
+  "overrides": {
+    "tar": "8.2.1",
+    "minimatch": "11.0.27",
+    "glob": "15.0.15"
+  }
+}

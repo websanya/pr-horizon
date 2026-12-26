@@ -1,0 +1,44 @@
+[
+  {
+    "id": 810001,
+    "name": "vela-kit",
+    "full_name": "octo-dev/vela-kit",
+    "owner": {"login": "octo-dev", "id": 900001, "type": "User"},
+    "private": false,
+    "visibility": "public",
+    "fork": false,
+    "archived": false,
+    "disabled": false,
+    "default_branch": "main",
+    "html_url": "https://github.com/octo-dev/vela-kit",
+    "permissions": {"admin": true, "maintain": true, "push": true, "triage": true, "pull": true}
+  },
+  {
+    "id": 810002,
+    "name": "orbit-core",
+    "full_name": "orbit-rs/orbit-core",
+    "owner": {"login": "orbit-rs", "id": 900101, "type": "Organization"},
+    "private": false,
+    "visibility": "public",
+    "fork": false,
+    "archived": false,
+    "disabled": false,
+    "default_branch": "main",
+    "html_url": "https://github.com/orbit-rs/orbit-core",
+    "permissions": {"admin": false, "maintain": false, "push": true, "triage": true, "pull": true}
+  },
+  {
+    "id": 810003,
+    "name": "vela-kit",
+    "full_name": "vela-ui/vela-kit",
+    "owner": {"login": "vela-ui", "id": 900102, "type": "Organization"},
+    "private": false,
+    "visibility": "public",
+    "fork": false,
+    "archived": false,
+    "disabled": false,
+    "default_branch": "main",
+    "html_url": "https://github.com/vela-ui/vela-kit",
+    "permissions": {"admin": false, "maintain": false, "push": false, "triage": true, "pull": true}
+  }
+]

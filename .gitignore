@@ -1,0 +1,31 @@
+# Rust
+target/
+
+# Web
+web/node_modules/
+web/.nuxt/
+web/.output/
+web/dist
+dist/
+
+# Local data
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets and environment
+.env
+.env.*
+!.env.example
+
+# Reports, logs, and temporary files
+*.sarif
+*.log
+tmp/
+
+# Deployment state
+.last_good_image
+
+# OS
+.DS_Store

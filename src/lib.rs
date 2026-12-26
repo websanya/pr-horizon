@@ -1,0 +1,12 @@
+//! PR Horizon: a read-only dashboard for GitHub pull requests.
+
+#![forbid(unsafe_code)]
+
+pub mod assets;
+pub mod demo;
+pub mod domain;
+pub mod github_spike;
+pub mod http_api;
+pub mod storage;
+pub mod telemetry;
+pub mod triage;

@@ -1,0 +1,109 @@
+# ADR-001. Authentication, roles, and API contracts
+
+## Status
+
+Proposed on 26 December 2026. It applies to P1. API behavior described here must be confirmed with `spike-github` before it is treated as supported.
+
+## Context
+
+PR Horizon is a self-hosted, single-user dashboard. It shows incoming pull requests for repositories the user maintains and outgoing pull requests the user authored. It only reads from GitHub. It may hold private repository metadata, so authentication, scope discovery, and data handling need fixed rules.
+
+## Decision
+
+### Authentication modes
+
+P1 supports two modes. All GitHub calls are made by the backend, and no GitHub token is ever stored in or sent to the browser.
+
+#### GitHub App user access token
+
+This is the preferred mode. The user authorizes a GitHub App through the OAuth web flow with PKCE and a CSRF `state` value. The backend receives an expiring user access token and a refresh token.
+
+The App requests these read-only permissions:
+
+- Metadata
+- Pull requests
+- Issues
+- Checks
+- Commit statuses
+- Actions (optional)
+- Deployments (optional)
+
+Tokens are encrypted at rest with `PR_HORIZON_MASTER_KEY`, which is supplied from outside SQLite. The browser receives only a session cookie marked `HttpOnly`, `Secure`, and `SameSite=Lax`. State-changing local requests require CSRF protection.
+
+Access is limited by the App installation, the App permissions, and the user's own permissions. The interface must show what is covered.
+
+#### Fine-grained personal access token
+
+This is the fast-start mode. It has limitations that the interface must state.
+
+- A token is limited to one resource owner.
+- Repositories where the user is an outside collaborator may be inaccessible.
+- Organization policy may require approval or block the token.
+- Some endpoints, including the Checks API, may not accept this token type. CI state that cannot be read is reported as unknown.
+
+### Startup invariant
+
+The server fails closed. If the bind address is anything other than `127.0.0.1` or `::1`, startup is refused unless a local UI password hash and session authentication are configured. This also applies to containers that bind to `0.0.0.0`.
+
+### Scope discovery
+
+#### Maintainer view
+
+The view contains open pull requests whose base repository is in scope. Each repository records one reason for inclusion:
+
+- `owned`
+- `admin`
+- `maintain`
+- `write_opt_in`
+- `manual`
+
+`TRIAGE` and `READ` roles are excluded by default. A manual include or exclude rule takes priority over automatic discovery, but an include rule applies only when access has been verified. Unknown permissions are never promoted to a higher role.
+
+When access to a private repository is confirmed as revoked, its records and derived data are purged. The repository must not appear with a count of 0 pull requests. A temporary API error is not proof of revocation.
+
+#### My PRs view
+
+A pull request belongs here when its author ID matches `viewer.id`. Assignment, review requests, and mentions do not count.
+
+Results are cross-checked with `is:pr author:@me`. Search returns at most 1,000 results per query and may set `incomplete_results`, so history is split into smaller windows. An unfinished scan is reported as partial coverage.
+
+#### Pull requests with both roles
+
+A pull request that matches both views is stored once, keyed by its node ID. It carries two role labels. Combined counters count it once.
+
+### PR Artifacts contract
+
+PR Artifacts is a GitHub public preview, so the adapter is read-only and behind a feature flag that can be disabled without affecting the main synchronization. Requests use REST `apiVersion=2026-03-10`.
+
+- `?commit_oid=<head>` asks for artifacts relevant to the current head. The response may include an unbound version, so each returned `commit_oid` is compared with the head.
+- `?commit_oid=all` removes the commit filter and returns the newest retained version of each artifact. It is not the full version history.
+
+The results are merged by artifact ID. A response that arrives after the head has changed is discarded.
+
+| State | Meaning |
+|---|---|
+| `current` | The artifact is bound to the current head SHA |
+| `stale` | The artifact is bound to a different SHA |
+| `unbound` | The artifact has no commit binding |
+| `unknown` | Head, access, or metadata cannot be established, or the data is out of date |
+| `empty` | A complete and successful query found no artifacts |
+
+A `404`, a permission error, or a partial response does not produce `empty`. The `current` state shows a commit binding only. It does not show that the content is correct or that checks passed.
+
+The artifact body is dropped immediately during deserialization, and the response size has a strict byte limit. The body is never rendered, stored, logged, cached, or exported.
+
+### Security and observability boundaries
+
+- The browser holds no GitHub token.
+- The Service Worker caches static assets only. It never caches API, authentication, event stream, or private responses. Private responses are sent with `Cache-Control: no-store`.
+- The Content Security Policy allows inline scripts only through their `sha256` hashes.
+- Metrics have low cardinality and carry no repository, user, or pull request labels.
+- Logs contain no tokens, keys, or private content.
+
+## Consequences
+
+- The GitHub App mode needs more setup but gives narrow permissions and revocable, expiring credentials.
+- The fine-grained token mode starts faster but may give partial coverage, which must be visible.
+- Losing the master key makes stored tokens unreadable, and the user must authorize again.
+- Remote access requires local authentication and HTTPS.
+- A preview API change can disable artifact status while the rest of the dashboard keeps working.

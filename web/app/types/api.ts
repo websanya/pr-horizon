@@ -1,0 +1,378 @@
+// Mirrors src/domain.rs. Rust Option<T> is serialized as null.
+
+export type RoleKind = 'maintainer' | 'authored'
+export type PrView = 'maintainer' | 'mine'
+
+export type ScopeReason =
+  | 'owned'
+  | 'admin'
+  | 'maintain'
+  | 'write_opt_in'
+  | 'manual'
+  | 'triage'
+  | 'read'
+  | 'excluded'
+
+export type RepoPermission = 'admin' | 'maintain' | 'write' | 'triage' | 'read' | 'unknown'
+
+export type PrState = 'open' | 'closed' | 'merged'
+
+export type Mergeability = 'mergeable' | 'conflicting' | 'unknown'
+
+export type CheckSummaryState = 'success' | 'failure' | 'pending' | 'neutral' | 'none' | 'unknown'
+
+export type ArtifactFreshness = 'current' | 'stale' | 'unbound' | 'unknown' | 'empty'
+
+export type BlockerKind =
+  | 'draft'
+  | 'merge_conflict'
+  | 'ci_failed'
+  | 'changes_requested'
+  | 'unresolved_threads'
+  | 'ci_pending'
+  | 'review_required'
+  | 'merge_queue'
+  | 'ready_candidate'
+  | 'no_checks'
+  | 'stale'
+  | 'unknown'
+  | 'closed'
+  | 'merged'
+
+export type AttentionSide = 'needs_my_attention' | 'waiting_on_other' | 'none'
+
+export type DependencyKind =
+  | 'verified'
+  | 'branch_heuristic'
+  | 'cycle'
+  | 'deleted_branch'
+  | 'invisible_parent'
+
+export type IssueLinkKind = 'closing' | 'mention' | 'cross_reference'
+
+export interface TriageSignal {
+  kind: BlockerKind
+  attention_side: AttentionSide
+  reason_text: string
+  evidence_source: string
+  evidence_at: string | null
+  action_label: string
+  action_url: string | null
+}
+
+export interface TriageDecision {
+  primary_blocker: BlockerKind
+  attention_side: AttentionSide
+  reason_text: string
+  evidence_source: string
+  evidence_at: string | null
+  action_label: string
+  action_url: string | null
+  all_signals: TriageSignal[]
+}
+
+export interface MeResponse {
+  account_id: string
+  login: string
+  name: string | null
+  avatar_url: string | null
+  auth_mode: string
+  last_sync_at: string | null
+  coverage_complete: boolean
+  maintainer_open: number
+  authored_open: number
+}
+
+export interface ScopeItem {
+  repo_id: string
+  full_name: string
+  owner: string
+  name: string
+  visibility: string
+  is_archived: boolean
+  is_fork: boolean
+  permission: RepoPermission
+  reason: ScopeReason
+  included: boolean
+  manual_override: boolean | null
+  write_opt_in: boolean
+  open_pr_count: number
+  checked_at: string
+}
+
+export interface PrListItem {
+  id: string
+  repo_id: string
+  repo_full_name: string
+  number: number
+  title: string
+  url: string
+  author_login: string
+  author_is_bot: boolean
+  state: PrState
+  is_draft: boolean
+  base_ref: string
+  head_ref: string
+  head_repo_full_name: string | null
+  head_sha: string | null
+  labels: string[]
+  additions: number
+  deletions: number
+  changed_files: number
+  commits: number
+  roles: RoleKind[]
+  review_decision: string | null
+  approvals: number
+  changes_requested: number
+  unresolved_threads: number
+  outdated_threads: number
+  check_state: CheckSummaryState
+  checks_failed: number
+  checks_pending: number
+  checks_total: number
+  mergeability: Mergeability
+  artifact_freshness: ArtifactFreshness
+  issue_count: number
+  dependency_count: number
+  created_at: string
+  updated_at: string
+  last_human_activity_at: string | null
+  last_activity_at: string | null
+  unread: boolean
+  pinned: boolean
+  snoozed: boolean
+  version: number
+  triage: TriageDecision
+}
+
+export interface BucketCounts {
+  total_open: number
+  needs_attention: number
+  waiting_on_other: number
+  review: number
+  ci_failed: number
+  ci_pending: number
+  ready_candidate: number
+  stale: number
+  drafts: number
+  unread: number
+  pinned: number
+  snoozed: number
+}
+
+export interface PrListResponse {
+  items: PrListItem[]
+  total: number
+  filtered_total: number
+  bucket_counts: BucketCounts
+  page: number
+  limit: number
+  next_cursor: string | null
+  last_sync_at: string | null
+  coverage_complete: boolean
+}
+
+export interface PrQueryParams {
+  view?: RoleKind | PrView
+  state?: PrState
+  q?: string
+  repo?: string
+  org?: string
+  author?: string
+  draft?: boolean
+  blocker?: BlockerKind
+  attention?: AttentionSide
+  ci?: CheckSummaryState
+  bucket?: string
+  unread?: boolean
+  pinned?: boolean
+  snoozed?: boolean
+  sort?: string
+  page?: number
+  limit?: number
+  cursor?: string
+}
+
+export type ViewQueryParams = PrQueryParams & { view: PrView }
+
+export interface ReviewItem {
+  id: string
+  reviewer_login: string
+  reviewer_is_bot: boolean
+  state: string
+  commit_sha: string | null
+  on_current_head: boolean
+  body_excerpt: string | null
+  submitted_at: string
+}
+
+export interface ReviewThreadItem {
+  id: string
+  path: string | null
+  line: number | null
+  is_resolved: boolean
+  is_outdated: boolean
+  updated_at: string
+}
+
+export interface CommentItem {
+  id: string
+  thread_id: string | null
+  kind: string
+  author_login: string
+  author_is_bot: boolean
+  body_excerpt: string | null
+  created_at: string
+}
+
+export interface CheckRunItem {
+  id: string
+  head_sha: string
+  name: string
+  provider: string
+  status: string
+  conclusion: string | null
+  is_required: boolean | null
+  attempt: number
+  details_url: string | null
+  started_at: string | null
+  completed_at: string | null
+  on_current_head: boolean
+}
+
+export interface ChecksResponse {
+  head_sha: string | null
+  state: CheckSummaryState
+  items: CheckRunItem[]
+}
+
+export interface ArtifactVersionItem {
+  artifact_id: string
+  version_id: string
+  number: number
+  name: string
+  artifact_type: string
+  commit_oid: string | null
+  actor_login: string | null
+  created_at: string
+  updated_at: string
+  freshness: ArtifactFreshness
+}
+
+export interface IssueRefItem {
+  id: string
+  issue_repo: string
+  issue_number: number
+  title: string | null
+  state: string | null
+  link_kind: IssueLinkKind
+  url: string
+  visible: boolean
+}
+
+export interface DependencyEdgeItem {
+  id: string
+  pr_id: string
+  parent_pr_id: string | null
+  parent_label: string
+  kind: DependencyKind
+  evidence: string
+}
+
+export interface TimelineEventItem {
+  id: string
+  event_type: string
+  actor_login: string | null
+  actor_is_bot: boolean
+  summary: string
+  url: string | null
+  source_at: string
+  observed_at: string
+}
+
+export interface TimelinePage {
+  items: TimelineEventItem[]
+  next_cursor: string | null
+}
+
+export interface PrDetailResponse {
+  pr: PrListItem
+  base_sha: string | null
+  changed_since_seen: boolean
+  reviews: ReviewItem[]
+  threads: ReviewThreadItem[]
+  comments: CommentItem[]
+  checks: CheckRunItem[]
+  artifacts: ArtifactVersionItem[]
+  issues: IssueRefItem[]
+  dependencies: DependencyEdgeItem[]
+  timeline: TimelinePage
+}
+
+export interface AgingBucket {
+  bucket: string
+  active: number
+  waiting: number
+  drafts: number
+  pr_ids: string[]
+}
+
+export interface RepoBlockerCell {
+  repo_full_name: string
+  blocker: BlockerKind
+  count: number
+  pr_ids: string[]
+}
+
+export interface WeeklyFlowPoint {
+  week_start: string
+  opened: number
+  merged: number
+  closed_unmerged: number
+  reopened: number
+  backlog_end: number
+}
+
+export interface ReviewLatencyStats {
+  p50_hours: number | null
+  p90_hours: number | null
+  sample_size: number
+  open_without_review: number
+  from_created_fallback: number
+}
+
+export interface AnalyticsResponse {
+  days: number
+  coverage_start: string
+  coverage_complete: boolean
+  open_total: number
+  aging: AgingBucket[]
+  heatmap: RepoBlockerCell[]
+  weekly_flow: WeeklyFlowPoint[]
+  first_review: ReviewLatencyStats
+}
+
+export interface UpdateScopeRequest {
+  included?: boolean | null
+  write_opt_in?: boolean | null
+  clear_override?: boolean
+}
+
+export interface SyncStatusEvent {
+  phase: string
+  processed: number
+  total: number | null
+  coverage_complete: boolean
+  message: string | null
+  at: string
+}
+
+export interface OkResponse {
+  ok: boolean
+}
+
+export interface SavedView {
+  id: string
+  name: string
+  params: ViewQueryParams
+}

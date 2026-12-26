@@ -1,0 +1,257 @@
+name: Deploy
+
+# VPS prerequisites: Docker with Compose >= 2.24, sqlite3, curl, flock;
+# $VPS_APP_DIR (default /opt/pr-horizon) owned by the deploy user, containing
+# pr-horizon.env and a data/ directory owned by 65532:65532. The deploy user
+# needs passwordless sudo if it cannot read and write data/ itself.
+# Environment "production" secrets: VPS_HOST, VPS_USER, VPS_SSH_KEY,
+# VPS_KNOWN_HOSTS. The environment must have required reviewers, otherwise the
+# deployment is refused (private repositories may need a paid plan for this).
+# Also restrict its deployment branches to main.
+# Automatic rollback needs compose.last_good.yml and .last_good_image, both
+# written by a healthy deployment. Without the pair, a failed deployment stops
+# the service.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag, for example v1.2.3
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  verify-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      attestations: read
+    outputs:
+      digest: ${{ steps.resolve.outputs.digest }}
+      owner: ${{ steps.resolve.outputs.owner }}
+      commit: ${{ steps.resolve.outputs.commit }}
+    env:
+      TAG: ${{ inputs.release_tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check branch and environment protection
+        run: |
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::deploy must be dispatched from main"; exit 1; }
+          reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/production" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers")] | length')
+          [[ $reviewers =~ ^[1-9][0-9]*$ ]] || { echo "::error::environment production has no required reviewers"; exit 1; }
+      - name: Check SemVer and release
+        run: |
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          [[ $TAG =~ $re ]] || { echo "::error::release_tag is not SemVer"; exit 1; }
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          [[ $draft == false ]] || { echo "::error::release is a draft"; exit 1; }
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Resolve digest
+        id: resolve
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          image="ghcr.io/$owner/pr-horizon"
+          digest=$(docker buildx imagetools inspect "$image:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh release download "$TAG" --pattern IMAGE_DIGEST.txt
+          [[ $(<IMAGE_DIGEST.txt) == "$image@$digest" ]] || { echo "::error::registry tag does not match the released digest"; exit 1; }
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)
+          [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          gh release download "$TAG" --pattern SOURCE_COMMIT.txt
+          [[ $(<SOURCE_COMMIT.txt) == "$commit" ]] || { echo "::error::git tag does not match the released commit"; exit 1; }
+          {
+            echo "digest=$digest"
+            echo "owner=$owner"
+            echo "commit=$commit"
+          } >>"$GITHUB_OUTPUT"
+      # Releases built while the repo was private have no attestation; after
+      # going public, cut a new release before deploying.
+      - name: Verify provenance
+        if: github.event.repository.private == false
+        env:
+          REF: oci://ghcr.io/${{ steps.resolve.outputs.owner }}/pr-horizon@${{ steps.resolve.outputs.digest }}
+          COMMIT: ${{ steps.resolve.outputs.commit }}
+        run: |
+          gh attestation verify "$REF" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker-build.yml" \
+            --source-ref "refs/tags/$TAG" \
+            --source-digest "$COMMIT"
+      - name: Trivy image gate (amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ github.token }}
+          TRIVY_PLATFORM: linux/amd64
+        with:
+          image-ref: ghcr.io/${{ steps.resolve.outputs.owner }}/pr-horizon@${{ steps.resolve.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Trivy image gate (arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ github.token }}
+          TRIVY_PLATFORM: linux/arm64
+        with:
+          image-ref: ghcr.io/${{ steps.resolve.outputs.owner }}/pr-horizon@${{ steps.resolve.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  deploy:
+    needs: verify-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    env:
+      TAG: ${{ inputs.release_tag }}
+      DIGEST: ${{ needs.verify-release.outputs.digest }}
+      OWNER: ${{ needs.verify-release.outputs.owner }}
+      APP_DIR: ${{ vars.VPS_APP_DIR || '/opt/pr-horizon' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify-release.outputs.commit }}
+          persist-credentials: false
+      - name: Prepare SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          [[ -n $VPS_HOST && -n $VPS_USER && -n $VPS_SSH_KEY && -n $VPS_KNOWN_HOSTS ]]
+          [[ $APP_DIR =~ ^/[A-Za-z0-9._/-]+$ ]]
+          dir="$RUNNER_TEMP/ssh"
+          mkdir -p "$dir"
+          printf '%s\n' "$VPS_SSH_KEY" >"$dir/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" >"$dir/known_hosts"
+          cat >"$dir/config" <<EOF
+          Host vps
+            HostName $VPS_HOST
+            User $VPS_USER
+            IdentityFile $dir/key
+            IdentitiesOnly yes
+            BatchMode yes
+            UserKnownHostsFile $dir/known_hosts
+            StrictHostKeyChecking yes
+            ConnectTimeout 15
+          EOF
+      - name: Upload files
+        run: |
+          ssh_config="$RUNNER_TEMP/ssh/config"
+          # shellcheck disable=SC2029
+          ssh -F "$ssh_config" vps "umask 077; mkdir -p '$APP_DIR/deploy' '$APP_DIR/backups'"
+          scp -F "$ssh_config" compose.prod.yml "vps:$APP_DIR/compose.prod.yml.new"
+          scp -F "$ssh_config" deploy/backup-sqlite.sh "vps:$APP_DIR/deploy/backup-sqlite.sh"
+      - name: Registry login on VPS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # shellcheck disable=SC2029
+          printf '%s' "$GH_TOKEN" | ssh -F "$RUNNER_TEMP/ssh/config" vps \
+            "umask 077; DOCKER_CONFIG='$APP_DIR/.docker' docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin"
+      - name: Back up, deploy, verify
+        run: |
+          # shellcheck disable=SC2029
+          ssh -F "$RUNNER_TEMP/ssh/config" vps "bash -s -- '$APP_DIR' '$TAG' '$DIGEST' '$OWNER'" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          app_dir=$1 tag=$2 digest=$3 owner=$4
+          cd "$app_dir"
+          exec 9>.deploy.lock
+          flock -n 9 || { echo "another deployment is running" >&2; exit 1; }
+          export DOCKER_CONFIG="$app_dir/.docker" PR_HORIZON_IMAGE_OWNER="$owner"
+
+          compose() {
+            local file=$1 image_tag=$2 image_digest=$3
+            shift 3
+            PR_HORIZON_IMAGE_TAG="$image_tag" PR_HORIZON_IMAGE_DIGEST="$image_digest" \
+              docker compose --project-directory "$app_dir" -f "$file" "$@"
+          }
+          healthy() {
+            for _ in {1..30}; do
+              if curl -fsS --max-time 5 http://127.0.0.1:8787/readyz >/dev/null; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          [[ -f pr-horizon.env ]] || { echo "pr-horizon.env is missing" >&2; exit 1; }
+          [[ -d data ]] || { echo "data/ is missing (owner 65532:65532)" >&2; exit 1; }
+
+          as_root=()
+          if [[ ! (-r data && -w data && -x data) ]]; then
+            as_root=(sudo -n)
+            sudo -n true
+          fi
+          if "${as_root[@]}" test -f data/pr-horizon.db; then
+            "${as_root[@]}" bash deploy/backup-sqlite.sh data/pr-horizon.db backups
+          elif [[ -f .last_good_image ]]; then
+            echo "database missing on an existing installation; aborting" >&2
+            exit 1
+          else
+            echo "first deployment: no database to back up"
+          fi
+
+          compose compose.prod.yml.new "$tag" "$digest" pull
+
+          mv compose.prod.yml.new compose.prod.yml
+
+          if compose compose.prod.yml "$tag" "$digest" up -d --remove-orphans && healthy; then
+            # Record the verified pair only after the health check has passed.
+            cp compose.prod.yml compose.last_good.yml.tmp
+            printf '%s %s\n' "$tag" "$digest" >.last_good_image.tmp
+            mv compose.last_good.yml.tmp compose.last_good.yml
+            mv .last_good_image.tmp .last_good_image
+            echo "deployed $tag $digest"
+            exit 0
+          fi
+
+          echo "deployment failed" >&2
+          compose compose.prod.yml "$tag" "$digest" logs --tail 50 || true
+          if [[ -f .last_good_image && -f compose.last_good.yml ]]; then
+            read -r good_tag good_digest <.last_good_image
+            cp compose.last_good.yml compose.prod.yml
+            compose compose.prod.yml "$good_tag" "$good_digest" up -d --remove-orphans
+            # The database is not restored automatically. If the new release ran
+            # an incompatible migration, restore the backup by hand.
+            healthy || { echo "rollback is also unhealthy" >&2; exit 1; }
+            echo "rolled back to $good_tag $good_digest" >&2
+          else
+            compose compose.prod.yml "$tag" "$digest" down || true
+          fi
+          exit 1
+          REMOTE
+      - name: Clean up credentials
+        if: always()
+        run: |
+          if [[ -f $RUNNER_TEMP/ssh/config ]]; then
+            # shellcheck disable=SC2029
+            ssh -F "$RUNNER_TEMP/ssh/config" vps "DOCKER_CONFIG='$APP_DIR/.docker' docker logout ghcr.io" || true
+          fi
+          rm -rf -- "$RUNNER_TEMP/ssh"

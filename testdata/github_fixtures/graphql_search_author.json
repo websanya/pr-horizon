@@ -1,0 +1,52 @@
+{
+  "data": {
+    "search": {
+      "issueCount": 3,
+      "incomplete": false,
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": "Y3Vyc29yOjM="
+      },
+      "nodes": [
+        {
+          "__typename": "PullRequest",
+          "number": 41,
+          "title": "Draft: tighten retry backoff in sync client",
+          "state": "OPEN",
+          "isDraft": true,
+          "url": "https://github.com/vela-ui/orbit-core/pull/41",
+          "author": {"login": "octo-dev"},
+          "repository": {"nameWithOwner": "vela-ui/orbit-core"}
+        },
+        {
+          "__typename": "PullRequest",
+          "number": 77,
+          "title": "Fix flaky keepalive test",
+          "state": "OPEN",
+          "isDraft": false,
+          "url": "https://github.com/ferrum-io/http-proxy/pull/77",
+          "author": {"login": "octo-dev"},
+          "repository": {"nameWithOwner": "ferrum-io/http-proxy"}
+        },
+        {
+          "__typename": "PullRequest",
+          "number": 9,
+          "title": "Scratch experiments notes",
+          "state": "OPEN",
+          "isDraft": false,
+          "url": "https://github.com/octo-dev/vela-kit/pull/9",
+          "author": {"login": "octo-dev"},
+          "repository": {"nameWithOwner": "octo-dev/vela-kit"}
+        }
+      ]
+    }
+  },
+  "rateLimit": {
+    "limit": 5000,
+    "cost": 1,
+    "nodeCount": 3,
+    "remaining": 4984,
+    "used": 16,
+    "resetAt": "2026-12-26T13:00:00Z"
+  }
+}

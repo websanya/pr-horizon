@@ -1,0 +1,176 @@
+// @vitest-environment happy-dom
+import { readdirSync, readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent } from 'vue'
+import BucketFilterBar from '../app/components/BucketFilterBar.vue'
+import { artifactMeta, blockerMeta, checkRunState, safeExternalUrl } from '../app/composables/useFormat'
+import { usePrApi } from '../app/composables/usePrApi'
+import type { ArtifactFreshness, BucketCounts } from '../app/types/api'
+import { BLOCKER_KINDS, defaultFilters, fromParams, toParams, type PrFilters } from '../app/utils/filters'
+import { loadSavedViews, SAVED_VIEWS_KEY, storeSavedViews } from '../app/utils/savedViews'
+import { parseSyncEvent } from '../app/utils/sync'
+
+const testDir = dirname(fileURLToPath(import.meta.url))
+const appDir = resolve(testDir, '../app')
+
+describe('useFormat', () => {
+  it('rejects unsafe or schemeless URLs', () => {
+    for (const value of [
+      'javascript:alert(1)',
+      'data:text/html,hi',
+      'github.com/a/b',
+      '//github.com/a/b',
+      ['https', '://', 'user', ':', 'pass', '@', 'github.com/a/b'].join(''),
+      '',
+      null,
+    ]) {
+      expect(safeExternalUrl(value)).toBeNull()
+    }
+  })
+
+  it('accepts a GitHub https URL', () => {
+    expect(safeExternalUrl('https://github.com/a/b/pull/1')).toBe('https://github.com/a/b/pull/1')
+  })
+
+  it('labels all five artifact states distinctly', () => {
+    const states: ArtifactFreshness[] = ['current', 'stale', 'unbound', 'unknown', 'empty']
+    expect(new Set(states.map((s) => artifactMeta(s).label)).size).toBe(5)
+  })
+
+  it('gives every blocker an icon and a label', () => {
+    for (const kind of BLOCKER_KINDS) {
+      expect(blockerMeta(kind).icon).toBeTruthy()
+      expect(blockerMeta(kind).label).toBeTruthy()
+    }
+  })
+
+  it('maps check run strings conservatively', () => {
+    expect(checkRunState({ status: 'completed', conclusion: 'timed_out' })).toBe('failure')
+    expect(checkRunState({ status: 'IN_PROGRESS', conclusion: null })).toBe('pending')
+    expect(checkRunState({ status: 'completed', conclusion: null })).toBe('unknown')
+  })
+})
+
+describe('backend contract', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('lists the same blocker kinds as src/domain.rs', () => {
+    const rust = readFileSync(resolve(testDir, '../../src/domain.rs'), 'utf8')
+    const block = /str_enum!\(BlockerKind,[^{]*\{([^}]*)\}/.exec(rust)?.[1] ?? ''
+    const wire = [...block.matchAll(/=> "([a-z_]+)"/g)].map((match) => match[1])
+    expect([...BLOCKER_KINDS].sort()).toEqual(wire.sort())
+  })
+
+  it('sends scalar query values and round-trips buckets', () => {
+    const filters: PrFilters = { ...defaultFilters(), bucket: 'ci', repo: 'a/b' }
+    const params = toParams('mine', filters)
+    expect(params).toEqual({ view: 'mine', state: 'open', repo: 'a/b', blocker: 'ci_failed' })
+    expect(fromParams(params)).toEqual(filters)
+    expect(toParams('maintainer', { ...defaultFilters(), bucket: 'attention' }).attention).toBe('needs_my_attention')
+  })
+
+  it('uses the scope, snooze and detail shapes of http_api.rs', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true })
+    vi.stubGlobal('$fetch', fetchMock)
+    const api = usePrApi()
+    await api.updateScope('r 1', { clear_override: true })
+    await api.setSnooze('p1', null, 7)
+    await api.getPrDetail('p1', 'mine')
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/scopes/r%201', expect.objectContaining({
+      method: 'PATCH', body: { clear_override: true },
+    }))
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/v1/prs/p1/snooze', expect.objectContaining({
+      method: 'POST', body: { until: null, current_version: 7 },
+    }))
+    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/v1/prs/p1', expect.objectContaining({
+      query: { view: 'mine' },
+    }))
+  })
+
+  it('persists saved views locally and ignores corrupt data', () => {
+    const view = { id: '1', name: 'CI', params: toParams('maintainer', defaultFilters()) }
+    expect(storeSavedViews([view])).toBe(true)
+    expect(loadSavedViews()).toEqual([view])
+    localStorage.setItem(SAVED_VIEWS_KEY, '{broken')
+    expect(loadSavedViews()).toEqual([])
+  })
+
+  it('parses sync events and rejects other payloads', () => {
+    const event = {
+      phase: 'demo', processed: 0, total: null, coverage_complete: true,
+      message: null, at: '2026-01-01T00:00:00Z',
+    }
+    expect(parseSyncEvent(JSON.stringify(event))).toEqual(event)
+    expect(parseSyncEvent('{}')).toBeNull()
+    expect(parseSyncEvent('not json')).toBeNull()
+  })
+})
+
+describe('BucketFilterBar', () => {
+  const counts: BucketCounts = {
+    total_open: 20, needs_attention: 11, waiting_on_other: 2, review: 8,
+    ci_failed: 3, ci_pending: 1, ready_candidate: 4, stale: 5, drafts: 6,
+    unread: 7, pinned: 9, snoozed: 1,
+  }
+  const stub = defineComponent({ template: '<div><slot /></div>' })
+
+  function render() {
+    return mount(BucketFilterBar, {
+      props: { filters: defaultFilters(), counts, repos: [], savedViews: [], hiddenColumns: [] },
+      global: {
+        components: { WlInput: stub, WlSelect: stub, WlSegmented: stub, WlSwitch: stub, WlButton: stub },
+      },
+    })
+  }
+
+  it('renders counts', () => {
+    const wrapper = render()
+    expect(wrapper.get('[data-bucket="attention"]').text()).toContain('11')
+    expect(wrapper.get('[data-bucket="review"]').text()).toContain('8')
+    expect(wrapper.get('[data-bucket="ready"]').text()).toContain('4')
+    expect(wrapper.get('[data-bucket="pinned"]').text()).toContain('9')
+  })
+
+  it('emits a filter update when a bucket is clicked', async () => {
+    const wrapper = render()
+    await wrapper.get('[data-bucket="ci"]').trigger('click')
+    const emitted = wrapper.emitted<[PrFilters]>('update:filters')
+    expect(emitted?.[0]?.[0].bucket).toBe('ci')
+  })
+})
+
+describe('static safety', () => {
+  function sources(dir: string): string[] {
+    return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) return sources(path)
+      return /\.(vue|ts|js)$/.test(entry.name) ? [path] : []
+    })
+  }
+
+  it('uses no HTML injection or dynamic code APIs', () => {
+    const banned = [/v-html/, /innerHTML/, /outerHTML/, /insertAdjacentHTML/, /\beval\s*\(/, /new\s+Function\s*\(/]
+    const files = sources(appDir)
+    expect(files.length).toBeGreaterThan(0)
+    const hits = files.flatMap((file) => {
+      const text = readFileSync(file, 'utf8')
+      return banned.filter((pattern) => pattern.test(text)).map((pattern) => `${file}: ${pattern.source}`)
+    })
+    expect(hits).toEqual([])
+  })
+
+  it('keeps long dashes out of templates', () => {
+    const files = sources(appDir).filter((file) => file.endsWith('.vue'))
+    const hits = files.filter((file) => {
+      const template = /<template>[\s\S]*<\/template>/.exec(readFileSync(file, 'utf8'))?.[0] ?? ''
+      return /\u2014|--/.test(template)
+    })
+    expect(hits).toEqual([])
+  })
+})

@@ -1,0 +1,18 @@
+title = "PR Horizon secret scanning"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Dependencies and build output"
+paths = [
+    '''(^|/)web/node_modules/''',
+    '''(^|/)web/\.output/''',
+    '''(^|/)target/''',
+]
+
+[[allowlists]]
+description = "Clearly marked synthetic values in GitHub fixtures"
+condition = "AND"
+paths = ['''(^|/)testdata/github_fixtures/''']
+regexes = ['''(?i)(synthetic|example|dummy)''']

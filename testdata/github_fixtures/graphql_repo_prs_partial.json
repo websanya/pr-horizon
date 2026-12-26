@@ -1,0 +1,56 @@
+{
+  "data": {
+    "repository": {
+      "id": "MDEwOlJlcG9zaXRvcnk4MTA1MDA=",
+      "nameWithOwner": "vela-ui/orbit-core",
+      "isArchived": true,
+      "viewerPermission": "MAINTAIN",
+      "pullRequests": {
+        "totalCount": 3,
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": "Y3Vyc29yOjM="
+        },
+        "nodes": [
+          {
+            "id": "PR_kwDOFAKE041",
+            "number": 41,
+            "title": "Draft: tighten retry backoff in sync client",
+            "state": "OPEN",
+            "isDraft": true,
+            "mergeable": "MERGEABLE",
+            "author": {"login": "octo-dev"},
+            "headRefOid": "7b2e4c10d9a58f36e1c04b7d29a6f8e35c71d0a4"
+          },
+          null,
+          {
+            "id": "PR_kwDOFAKE043",
+            "number": 43,
+            "title": "Refresh fixture helpers",
+            "state": "OPEN",
+            "isDraft": false,
+            "mergeable": "UNKNOWN",
+            "author": {"login": "contrib-b"},
+            "headRefOid": "e05b8d13a7c96f2104d8b3e6a9f15c7d2b48e0a1"
+          }
+        ]
+      }
+    }
+  },
+  "rateLimit": {
+    "limit": 5000,
+    "cost": 1,
+    "nodeCount": 4,
+    "remaining": 4986,
+    "used": 14,
+    "resetAt": "2026-12-26T13:00:00Z"
+  },
+  "errors": [
+    {
+      "type": "FORBIDDEN",
+      "path": ["repository", "pullRequests", "nodes", 1],
+      "locations": [{"line": 8, "column": 11}],
+      "message": "Resource not accessible by integration (synthetic fixture)"
+    }
+  ]
+}

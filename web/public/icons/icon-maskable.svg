@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="PR Horizon">
+  <rect width="64" height="64" fill="#10141C"/>
+  <g transform="translate(32 32) scale(0.72) translate(-32 -31)">
+    <path d="M6 41H20M44 41H58" fill="none" stroke="#EAF0F7" stroke-width="5" stroke-linecap="round"/>
+    <path d="M15 18C15 32 21 40 32 40" fill="none" stroke="#4DD8C7" stroke-width="6" stroke-linecap="round"/>
+    <path d="M32 40C43 40 49 32 49 18" fill="none" stroke="#B6A1FF" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="15" cy="18" r="6" fill="#4DD8C7"/>
+    <circle cx="49" cy="18" r="6" fill="#B6A1FF"/>
+    <circle cx="32" cy="41" r="8" fill="#EAF0F7"/>
+  </g>
+</svg>

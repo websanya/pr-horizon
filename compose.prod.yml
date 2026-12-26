@@ -1,0 +1,35 @@
+name: pr-horizon
+
+services:
+  pr-horizon:
+    image: ghcr.io/${PR_HORIZON_IMAGE_OWNER:-websanya}/pr-horizon:${PR_HORIZON_IMAGE_TAG:?set PR_HORIZON_IMAGE_TAG}@${PR_HORIZON_IMAGE_DIGEST:?set PR_HORIZON_IMAGE_DIGEST}
+    # P0 is loopback/demo-only until P1 local session auth ships (ADR-001).
+    # Setting PR_HORIZON_LOCAL_PASSWORD_HASH does NOT yet make it safe to expose
+    # the service on 0.0.0.0 or through a public proxy. The 0.0.0.0 bind below is
+    # inside the container only; keep the published port on 127.0.0.1.
+    # Keep PR_HORIZON_MASTER_KEY in pr-horizon.env (mode 0600, never committed).
+    command: ["serve", "--demo", "--allow-non-loopback", "--bind", "0.0.0.0:8787"]
+    env_file:
+      - path: ./pr-horizon.env
+        required: false
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      # The whole directory, so the database, -wal and -shm stay together.
+      # Host setup: sudo install -d -o 65532 -g 65532 -m 700 data
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped

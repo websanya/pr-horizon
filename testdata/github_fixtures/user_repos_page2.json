@@ -1,0 +1,30 @@
+[
+  {
+    "id": 810004,
+    "name": "http-proxy",
+    "full_name": "ferrum-io/http-proxy",
+    "owner": {"login": "ferrum-io", "id": 900103, "type": "Organization"},
+    "private": false,
+    "visibility": "public",
+    "fork": false,
+    "archived": false,
+    "disabled": false,
+    "default_branch": "main",
+    "html_url": "https://github.com/ferrum-io/http-proxy",
+    "permissions": {"admin": false, "maintain": false, "push": false, "triage": false, "pull": true}
+  },
+  {
+    "id": 810005,
+    "name": "orbit-core",
+    "full_name": "vela-ui/orbit-core",
+    "owner": {"login": "vela-ui", "id": 900102, "type": "Organization"},
+    "private": false,
+    "visibility": "public",
+    "fork": false,
+    "archived": true,
+    "disabled": false,
+    "default_branch": "main",
+    "html_url": "https://github.com/vela-ui/orbit-core",
+    "permissions": {"admin": false, "maintain": true, "push": true, "triage": true, "pull": true}
+  }
+]

@@ -1,0 +1,31 @@
+# OSV-Scanner configuration. Add time-limited exceptions only with a reason:
+#
+# [[IgnoredVulns]]
+# id = "GHSA-xxxx-xxxx-xxxx"
+# ignoreUntil = 2027-03-01
+# reason = "Why this is not exploitable here"
+
+[[IgnoredVulns]]
+id = "CVE-2026-128075"
+ignoreUntil = 2027-03-31
+reason = "nuxt@4.7.1 is latest upstream release; SSR error-page wrapping in Nitro server does not run in PR Horizon's static ssr: false (nuxt generate) bundle served by Rust Axum."
+
+[[IgnoredVulns]]
+id = "CVE-2026-128071"
+ignoreUntil = 2027-03-31
+reason = "nuxt@4.7.1 / @nuxt/nitro-server@4.7.1 latest upstream release; Nitro SSR %2F route-rule matcher is unused because Nitro server does not run in production and Rust Axum enforces routing and headers."
+
+[[IgnoredVulns]]
+id = "CVE-2026-128076"
+ignoreUntil = 2027-03-31
+reason = "nuxt@4.7.1 / @nuxt/nitro-server@4.7.1 latest upstream release; /__nuxt_island/ server component endpoint does not exist in ssr: false static SPA mode."
+
+[[IgnoredVulns]]
+id = "CVE-2026-114132"
+ignoreUntil = 2027-03-31
+reason = "nuxt@4.7.1 / @nuxt/nitro-server@4.7.1 latest upstream release; Nitro server case-sensitive route-rule matcher is unused in static SPA mode served by Rust Axum."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-03-31
+reason = "Informational chrono unmaintained notice (no security vulnerability), tracked alongside deny.toml."

@@ -1,0 +1,76 @@
+{
+  "data": {
+    "viewer": {
+      "login": "octo-dev",
+      "pullRequests": {
+        "totalCount": 2,
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": "Y3Vyc29yOjI="
+        },
+        "nodes": [
+          {
+            "id": "PR_kwDOFAKE077",
+            "number": 77,
+            "title": "Fix flaky keepalive test",
+            "state": "OPEN",
+            "isDraft": false,
+            "mergeable": "MERGEABLE",
+            "isCrossRepository": true,
+            "createdAt": "2026-12-18T14:00:00Z",
+            "updatedAt": "2026-12-25T10:20:00Z",
+            "url": "https://github.com/ferrum-io/http-proxy/pull/77",
+            "author": {"login": "octo-dev"},
+            "viewerDidAuthor": true,
+            "repository": {
+              "nameWithOwner": "ferrum-io/http-proxy",
+              "isFork": false,
+              "owner": {"login": "ferrum-io"}
+            },
+            "headRefName": "fix/keepalive-test",
+            "headRefOid": "c4d19e7a02f6b83d5e90a1c7f2b48d6e0a35c912",
+            "headRepository": {"nameWithOwner": "octo-dev/http-proxy"},
+            "reviewDecision": "REVIEW_REQUIRED",
+            "reviewRequests": {"nodes": []}
+          },
+          {
+            "id": "PR_kwDOFAKE009",
+            "number": 9,
+            "title": "Scratch experiments notes",
+            "state": "OPEN",
+            "isDraft": false,
+            "mergeable": "MERGEABLE",
+            "isCrossRepository": false,
+            "createdAt": "2026-12-23T19:45:00Z",
+            "updatedAt": "2026-12-24T12:00:00Z",
+            "url": "https://github.com/octo-dev/vela-kit/pull/9",
+            "author": {"login": "octo-dev"},
+            "viewerDidAuthor": true,
+            "repository": {
+              "nameWithOwner": "octo-dev/vela-kit",
+              "isFork": false,
+              "owner": {"login": "octo-dev"}
+            },
+            "headRefName": "notes/scratch",
+            "headRefOid": "9a0e6f3b2d17c485e6a1f09b3c2d7e8f14a5b6c7",
+            "headRepository": {"nameWithOwner": "octo-dev/vela-kit"},
+            "reviewDecision": "REVIEW_REQUIRED",
+            "reviewRequests": {
+              "nodes": [
+                {"requestedReviewer": {"login": "contrib-b"}}
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "rateLimit": {
+    "limit": 5000,
+    "cost": 1,
+    "nodeCount": 3,
+    "remaining": 4985,
+    "used": 15,
+    "resetAt": "2026-12-26T13:00:00Z"
+  }
+}

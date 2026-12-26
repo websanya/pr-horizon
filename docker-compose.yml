@@ -1,0 +1,23 @@
+name: pr-horizon-demo
+
+services:
+  pr-horizon:
+    build: .
+    image: pr-horizon:local
+    command: ["serve", "--demo", "--allow-non-loopback", "--bind", "0.0.0.0:8787"]
+    ports:
+      - "127.0.0.1:8787:8787"
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    volumes:
+      - demo-data:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+
+volumes:
+  demo-data:

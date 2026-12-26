@@ -1,0 +1,26 @@
+{
+  "repository": "vela-ui/orbit-core",
+  "pull_number": 42,
+  "query_commit_oid": "all",
+  "total_count": 2,
+  "artifacts": [
+    {
+      "id": 5507,
+      "name": "pr-42-bundle",
+      "pull_number": 42,
+      "commit_oid": "a81d0e5f6c2b9437d10e8a5c4f7b2d9e63c10b58",
+      "created_at": "2026-12-26T08:05:00Z",
+      "size_bytes": 74,
+      "body": "bundle v2 bound to an older commit, different from head"
+    },
+    {
+      "id": 5498,
+      "name": "pr-42-unbound-note",
+      "pull_number": 42,
+      "commit_oid": null,
+      "created_at": "2026-12-24T18:40:00Z",
+      "size_bytes": 58,
+      "body": "unbound artifact without commit binding"
+    }
+  ]
+}

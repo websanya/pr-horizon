@@ -9,6 +9,7 @@ All notable changes to this project are documented in this file. The format foll
 - Signing in starts the first sync if GitHub is already connected and no sync has finished yet (#8)
 - The dashboard shows progress and loads pull requests even if it misses the first sync notification (#8)
 - Blocker counts and filters now match the active queue and exclude snoozed pull requests. The overall total includes snoozed pull requests and counts each pull request once across both queues (#8)
+- Deployments support restricted backup commands and can roll back to releases that stored the image tag and digest in the release pointer (#8)
 
 ## [0.2.0] - 2026-12-26
 

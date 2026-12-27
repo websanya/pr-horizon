@@ -37,7 +37,11 @@ const stateOptions: { value: PrState; label: string }[] = [
   { value: 'merged', label: 'Merged' },
   { value: 'closed', label: 'Closed' },
 ]
-const repoOptions = computed(() => props.repos.map((name) => ({ value: name, label: name })))
+const repoOptions = computed(() => {
+  const names = new Set(props.repos)
+  if (props.filters.repo) names.add(props.filters.repo)
+  return [...names].map((name) => ({ value: name, label: name }))
+})
 const blockerOptions = BLOCKER_KINDS.map((kind) => ({ value: kind, label: blockerMeta(kind).label }))
 const viewOptions = computed(() => props.savedViews.map((view) => ({ value: view.id, label: view.name })))
 
@@ -136,7 +140,7 @@ function save(): void {
         </div>
       </details>
       <WlSwitch size="sm" :model-value="filters.snoozed" @update:model-value="(value: boolean) => patch({ snoozed: value })">
-        Include snoozed
+        Snoozed only
       </WlSwitch>
       <WlSelect
         size="sm" placeholder="Saved views" aria-label="Saved views"

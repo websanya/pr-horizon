@@ -220,14 +220,15 @@ jobs:
           as_root=()
           if [[ ! (-r data && -w data && -x data) ]]; then
             as_root=(sudo -n)
-            sudo -n true
           fi
           if "${as_root[@]}" test -f data/pr-horizon.db; then
             "${as_root[@]}" bash deploy/backup-sqlite.sh data/pr-horizon.db backups
           elif [[ -f .last_good_release || -f .last_good_image ]]; then
-            echo "database missing on an existing installation; aborting" >&2
+            echo "database missing or inaccessible on an existing installation; aborting" >&2
             exit 1
           else
+            # Only a first deployment needs to distinguish an absent DB from denied sudo.
+            if (( ${#as_root[@]} )); then sudo -n true; fi
             echo "first deployment: no database to back up"
           fi
 
@@ -250,6 +251,10 @@ jobs:
               cp compose.prod.yml "$staging/compose.prod.yml"
               printf '%s %s\n' "$tag" "$digest" >"$staging/image.txt"
               mv -T "$staging" "$release"
+            elif [[ ! -f $release/image.txt ]]; then
+              image_tmp=$(mktemp "$release/.image.XXXXXX")
+              printf '%s %s\n' "$tag" "$digest" >"$image_tmp"
+              mv -T "$image_tmp" "$release/image.txt"
             fi
             printf '%s\n' "$release" >.last_good_release.tmp
             mv -f .last_good_release.tmp .last_good_release
@@ -261,9 +266,13 @@ jobs:
           compose compose.prod.yml "$tag" "$digest" logs --tail 50 || true
           good_file=
           if [[ -f .last_good_release ]]; then
-            read -r good_release <.last_good_release
+            read -r good_release good_tag good_digest <.last_good_release
             if [[ -f $good_release/compose.prod.yml && -f $good_release/image.txt ]]; then
               read -r good_tag good_digest <"$good_release/image.txt"
+              good_file=$good_release/compose.prod.yml
+            elif [[ $good_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $good_digest =~ ^sha256:[0-9a-f]{64}$ &&
+                    $good_release == "releases/$good_tag-${good_digest#sha256:}" && -f $good_release/compose.prod.yml ]]; then
+              # Older installations stored the image reference directly in the pointer.
               good_file=$good_release/compose.prod.yml
             fi
           elif [[ -f .last_good_image && -f compose.last_good.yml ]]; then

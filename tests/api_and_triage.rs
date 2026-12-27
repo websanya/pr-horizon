@@ -248,6 +248,51 @@ async fn dual_role_pr_is_listed_twice_but_counted_once() {
 }
 
 #[tokio::test]
+async fn heatmap_queue_counts_exclude_snoozed_pull_requests() {
+    let app = setup().await;
+    let state = detail(&app.router, "PR_edge_03").await;
+    let version = state["pr"]["version"].as_i64().expect("version");
+    let until = (Utc::now() + Duration::days(3)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    post_ok(
+        &app.router,
+        "/api/v1/prs/PR_edge_03/snooze",
+        &json!({ "until": until, "current_version": version }),
+    )
+    .await;
+
+    let analytics = get_json(&app.router, "/api/v1/analytics").await;
+    let cells = array(&analytics["heatmap"]);
+    assert!(
+        cells
+            .iter()
+            .any(|cell| array(&cell["pr_ids"]).iter().any(|id| id == "PR_edge_03"))
+    );
+
+    for (view, field) in [("maintainer", "maintainer_count"), ("mine", "mine_count")] {
+        let uri = format!("/api/v1/prs?view={view}&limit=200");
+        let list = get_json(&app.router, &uri).await;
+        let items = array(&list["items"]);
+        assert_eq!(list["filtered_total"], items.len());
+        assert!(!items.iter().any(|pr| pr["id"] == "PR_edge_03"));
+
+        let mut total = 0;
+        for cell in cells {
+            let expected = items
+                .iter()
+                .filter(|pr| {
+                    pr["repo_full_name"] == cell["repo_full_name"]
+                        && pr["triage"]["primary_blocker"] == cell["blocker"]
+                })
+                .count();
+            assert_eq!(cell[field], expected, "{view}: {cell}");
+            assert_eq!(cell["count"], array(&cell["pr_ids"]).len());
+            total += expected;
+        }
+        assert_eq!(total, items.len());
+    }
+}
+
+#[tokio::test]
 async fn review_and_check_edge_cases() {
     let app = setup().await;
 

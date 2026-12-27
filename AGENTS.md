@@ -22,6 +22,7 @@
 - Локальная авторизация с сессиями и проверкой пароля через Argon2id. Cookie сессии `HttpOnly` и `SameSite=Lax`, на не-loopback это `__Host-pr_horizon_session`. `X-CSRF-Token` сверяется в постоянном времени, выход и отключение отзывают сессии и сбрасывают `/events`.
 - Учетные данные GitHub шифруются `ChaCha20Poly1305` с привязкой AAD и внешним ключом `PR_HORIZON_MASTER_KEY`.
 - GitHub подключается через App OAuth с PKCE или fine-grained PAT. Есть онбординг в UI и bootstrap через `PR_HORIZON_GITHUB_TOKEN`.
+- После подключения GitHub первая синхронизация запускается автоматически. Если она еще не прошла, при локальном входе сервер запускает ее с учетом текущей работы и лимитов GitHub. Дашборд отслеживает `sync_in_progress` и обновляет очереди даже при пропуске события SSE.
 - Read-only синхронизация очередей «Maintainer» и «My PRs» с `ETag`/`304`, резервом GraphQL, сверкой открытых узлов и защитой от частичной выдачи `X-GitHub-SSO`. Потерянные приватные репозитории удаляются после двух полных пропусков.
 - Эндпоинты `GET/PATCH /api/v1/preferences`, `POST /api/v1/sync` и `GET /api/v1/auth/status`. Команды CLI `hash-password` и `generate-master-key`.
 - Fail-closed проверка `PR_HORIZON_PUBLIC_ORIGIN`. HTTPS и локальная авторизация обязательны при любом не-loopback bind или не-loopback публичном origin. TLS завершает внешний reverse proxy.
@@ -31,7 +32,8 @@
 - Read-only адаптер PR Artifacts на версии API `2026-03-10`. Используются только метаданные, поле `body` отбрасывается при десериализации. Адаптер управляется флагом `PR_HORIZON_ARTIFACTS_ENABLED`.
 - Расширенный `timelineItems` с отдельными алиасами для `ready_at` и cross-references. Состояние `head_ref_deleted` определяется при явном `headRef: null`.
 - Граф зависимостей для стеков PR с состояниями `Verified`, `BranchHeuristic`, `Cycle`, `DeletedBranch` и `InvisibleParent`. Компонент `DependencyGraph.vue` не показывает ложных блокеров на `default_branch`.
-- Аналитика `merge_latency` только по смерженным PR, окна `30d/90d/365d` и переход из матрицы или таблицы к фильтрации.
+- Аналитика `merge_latency` только по смерженным PR, окна `30d/90d/365d`.
+- Матрица блокеров и таблица показывают открытые PR текущей очереди без отложенных. По клику открывается тот же набор PR. Общий счетчик включает отложенные PR и учитывает каждый PR один раз, даже если он есть в обеих очередях.
 - Рабочий `compose.prod.yml` с host port `127.0.0.1:8787`. В `deploy.yml` проверяются `VPS_PORT`, `VPS_HOST` и `VPS_USER`, атомарный откат выполняется через `.last_good_release`.
 
 ## Проверки

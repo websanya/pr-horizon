@@ -335,7 +335,7 @@ function snoozeFor(hours: number): void {
 
           <div v-else>
             <div class="row">
-              <p><strong>Metadata only; body is never fetched, stored, or rendered</strong></p>
+              <p><strong>PR Horizon keeps only metadata. It discards artifact bodies when parsing the GitHub response.</strong></p>
               <ExternalLink :url="safeExternalUrl(pr.url)" label="Open PR on GitHub" />
             </div>
             <StatusChip :meta="artifactMeta(pr.artifact_freshness)" />

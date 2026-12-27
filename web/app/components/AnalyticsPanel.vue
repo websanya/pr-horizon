@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { ECharts } from 'echarts/core'
-import type { AnalyticsResponse, BlockerKind } from '../types/api'
+import type { AnalyticsResponse, BlockerKind, PrView } from '../types/api'
 import { blockerMeta, formatAgeBucket } from '../composables/useFormat'
 import { usePrApi } from '../composables/usePrApi'
 
-const props = defineProps<{ expanded: boolean; theme: string; revision: number }>()
+const props = defineProps<{ expanded: boolean; theme: string; revision: number; view: PrView }>()
 const emit = defineEmits<{
   'update:expanded': [expanded: boolean]
   'select-cell': [repoFullName: string, blocker: BlockerKind]
@@ -29,8 +29,22 @@ let observer: ResizeObserver | null = null
 let generation = 0
 let controller: AbortController | null = null
 
-const repos = computed(() => [...new Set(data.value?.heatmap.map((c) => c.repo_full_name) ?? [])])
-const blockers = computed(() => [...new Set(data.value?.heatmap.map((c) => c.blocker) ?? [])])
+const viewLabel = computed(() => (props.view === 'mine' ? 'My PRs' : 'Maintainer'))
+const countField = computed(() => props.view === 'mine' ? 'mine_count' : 'maintainer_count')
+const hasQueueCounts = computed(() => data.value?.heatmap.every((cell) => Number.isInteger(cell[countField.value])))
+const viewCells = computed(() => {
+  if (!hasQueueCounts.value) return []
+  const field = countField.value
+  return (data.value?.heatmap ?? [])
+    .map((cell) => ({ repo_full_name: cell.repo_full_name, blocker: cell.blocker, active: cell[field] }))
+    .filter((cell) => cell.active > 0)
+})
+const repos = computed(() => [...new Set(viewCells.value.map((c) => c.repo_full_name))])
+const blockers = computed(() => [...new Set(viewCells.value.map((c) => c.blocker))])
+const heatMax = computed(() => Math.max(1, ...viewCells.value.map((c) => c.active)))
+// Keep the canvas bounded for large accounts. The table always shows exact counts.
+const maxLabeledRows = 40
+const heatStyle = computed(() => ({ '--rows': Math.min(repos.value.length, maxLabeledRows) }))
 
 async function loadCharts() {
   const [core, chartTypes, components, renderers] = await Promise.all([
@@ -103,13 +117,13 @@ async function render(): Promise<void> {
     xAxis: { type: 'category', data: blockers.value.map((b) => blockerMeta(b).label), axisLabel: { color, rotate: 30 } },
     yAxis: { type: 'category', data: repos.value, axisLabel },
     visualMap: {
-      min: 0, max: Math.max(1, ...d.heatmap.map((c) => c.count)),
+      min: 0, max: heatMax.value,
       orient: 'horizontal', left: 'center', bottom: 0, textStyle: { color },
     },
     series: [{
       type: 'heatmap',
-      label: { show: true },
-      data: d.heatmap.map((c) => [blockers.value.indexOf(c.blocker), repos.value.indexOf(c.repo_full_name), c.count]),
+      label: { show: repos.value.length <= maxLabeledRows },
+      data: viewCells.value.map((c) => [blockers.value.indexOf(c.blocker), repos.value.indexOf(c.repo_full_name), c.active]),
     }],
   })
   heat?.on('click', (params) => {
@@ -158,7 +172,10 @@ watch(() => [props.expanded, props.revision] as const, () => {
     disposeCharts()
   }
 }, { immediate: true })
-watch(() => [table.value, props.theme] as const, () => { void render() }, { flush: 'post' })
+watch(() => props.expanded, (expanded) => {
+  if (expanded) root.value?.scrollIntoView?.({ block: 'start' })
+}, { flush: 'post' })
+watch(() => [table.value, props.theme, props.view] as const, () => { void render() }, { flush: 'post' })
 watch(days, () => {
   disposeCharts()
   data.value = null
@@ -186,14 +203,14 @@ onBeforeUnmount(() => {
         <template v-if="data">
           <span v-if="!data.coverage_complete">! Partial coverage</span>
           <span>Data since {{ data.coverage_start.slice(0, 10) }}</span>
-          <span>{{ data.open_total }} open</span>
+          <span>{{ data.open_total }} open across both views</span>
         </template>
       </template>
     </div>
 
     <template v-if="expanded">
       <p v-if="error" role="alert">✕ {{ error }}</p>
-      <div v-if="!data && !error" aria-busy="true"><WlSkeleton height="180px" /></div>
+      <div v-if="!data && !error" aria-busy="true"><WlSkeleton height="100dvh" /></div>
       <div v-if="data" class="grid">
         <article>
           <h3>Aging queue</h3>
@@ -209,20 +226,27 @@ onBeforeUnmount(() => {
           <div v-else ref="agingEl" class="chart" role="img" aria-label="Stacked bars of pull requests by age" />
         </article>
         <article>
-          <h3>Repository by blocker</h3>
-          <table v-if="table">
-            <caption class="sr">Blocker counts per repository</caption>
+          <h3>Repository by blocker ({{ viewLabel }})</h3>
+          <p class="muted">Open pull requests excluding snoozed ones.</p>
+          <p v-if="!hasQueueCounts" class="muted">Queue counts unavailable.</p>
+          <p v-else-if="!viewCells.length" class="muted">{{ data.coverage_complete ? 'No matching pull requests.' : 'No matches in the available data.' }}</p>
+          <table v-else-if="table">
+            <caption class="sr">Blocker counts per repository for {{ viewLabel }}</caption>
             <thead><tr><th scope="col">Repository</th><th scope="col">Blocker</th><th scope="col">Count</th></tr></thead>
             <tbody>
-              <tr v-for="cell in data.heatmap" :key="`${cell.repo_full_name}:${cell.blocker}`">
+              <tr v-for="cell in viewCells" :key="`${cell.repo_full_name}:${cell.blocker}`">
                 <th scope="row">{{ cell.repo_full_name }}</th>
                 <td><button type="button" class="link-cell" :aria-label="`Filter ${cell.repo_full_name} by ${blockerMeta(cell.blocker).label}`" @click="emit('select-cell', cell.repo_full_name, cell.blocker)">{{ blockerMeta(cell.blocker).label }}</button></td>
-                <td>{{ cell.count }}</td>
+                <td>{{ cell.active }}</td>
               </tr>
             </tbody>
           </table>
-          <div v-else ref="heatEl" class="chart" role="img" aria-label="Heatmap of blockers per repository" />
-          <p v-if="!table" class="muted">Select a cell to filter the list. The table view offers the same action by keyboard.</p>
+          <div
+            v-else ref="heatEl" class="chart heat" role="img"
+            :style="heatStyle"
+            :aria-label="`Heatmap of blockers per repository for ${viewLabel}`"
+          />
+          <p v-if="!table && viewCells.length" class="muted">Select a cell to filter the list. The table view offers the same action by keyboard.</p>
         </article>
         <article>
           <h3>Weekly throughput</h3>
@@ -271,6 +295,7 @@ onBeforeUnmount(() => {
 article { min-width: 0; overflow-x: auto; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 8px; padding: 10px; }
 h3 { margin: 0 0 6px; font-size: 14px; }
 .chart { height: 260px; width: 100%; }
+.heat { min-height: calc(2 * var(--wl-space-64) + var(--rows) * var(--wl-space-24)); }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent); }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; }

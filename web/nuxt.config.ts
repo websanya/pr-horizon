@@ -42,8 +42,7 @@ export default defineNuxtConfig({
   },
 
   icon: {
-    mode: 'css',
-    cssLayer: 'base',
+    mode: 'svg',
     fallbackToApi: false,
     provider: 'none',
     clientBundle: {

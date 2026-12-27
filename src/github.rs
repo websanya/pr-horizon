@@ -29,7 +29,7 @@ use crate::storage::{
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
-const USER_AGENT: &str = "pr-horizon/0.2.0";
+const USER_AGENT: &str = concat!("pr-horizon/", env!("CARGO_PKG_VERSION"));
 const API_VERSION: &str = "2022-11-28";
 const ARTIFACT_API_VERSION: &str = "2026-03-10";
 const MAX_ARTIFACT_PAGES: usize = 10;

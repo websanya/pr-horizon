@@ -2328,9 +2328,15 @@ fn heatmap(open: &[&Record]) -> Vec<RepoBlockerCell> {
                 repo_full_name: item.repo_full_name.clone(),
                 blocker,
                 count: 0,
+                maintainer_count: 0,
+                mine_count: 0,
                 pr_ids: Vec::new(),
             });
         cell.count += 1;
+        if !item.snoozed {
+            cell.maintainer_count += u32::from(item.roles.contains(&RoleKind::Maintainer));
+            cell.mine_count += u32::from(item.roles.contains(&RoleKind::Authored));
+        }
         cell.pr_ids.push(item.id.clone());
     }
     cells.into_values().collect()

@@ -56,6 +56,7 @@ struct Inner {
     artifacts_enabled: bool,
     running: AtomicBool,
     stopping: AtomicBool,
+    pending: AtomicBool,
     notify: Notify,
     /// The message of the last pass and the connection generation it belongs to.
     last_error: Mutex<Option<(i64, String)>>,
@@ -218,6 +219,7 @@ impl SyncCoordinator {
                 artifacts_enabled,
                 running: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
+                pending: AtomicBool::new(false),
                 notify: Notify::new(),
                 last_error: Mutex::new(None),
                 pending_rotation: Mutex::new(None),
@@ -229,12 +231,19 @@ impl SyncCoordinator {
 
     /// Returns immediately and coalesces concurrent triggers.
     pub fn trigger_now(&self) {
+        self.inner.pending.store(true, Ordering::Release);
         self.inner.notify.notify_one();
     }
 
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.inner.running.load(Ordering::Acquire)
+    }
+
+    /// Read pending first. The worker claims a pass before clearing its queued flag.
+    #[must_use]
+    pub fn is_sync_in_progress(&self) -> bool {
+        self.inner.pending.load(Ordering::Acquire) || self.is_running()
     }
 
     pub async fn last_error(&self) -> Option<String> {
@@ -266,6 +275,7 @@ impl SyncCoordinator {
             ));
         }
         let _guard = RunningGuard(&self.inner.running);
+        self.inner.pending.store(false, Ordering::Release);
         let inner = &self.inner;
 
         let Some(record) =
@@ -1060,7 +1070,12 @@ impl SyncCoordinator {
                         continue;
                     }
                     _ = ticker.tick() => {}
-                    () = coordinator.inner.notify.notified() => {}
+                    () = coordinator.inner.notify.notified() => {
+                        // A timer tick may already have picked up this request.
+                        if !coordinator.inner.pending.load(Ordering::Acquire) {
+                            continue;
+                        }
+                    }
                 }
                 let run = coordinator.run_once();
                 tokio::pin!(run);

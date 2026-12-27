@@ -535,7 +535,9 @@ async fn oauth_pkce_exchange_refresh_and_revocation_purge() {
     let server = MockServer::start().await;
     let phase = FakeGitHub::mount(&server).await;
     let key = master_key();
+    let sync = coordinator(&fx.pool, &server, key.clone(), Some(github_app()));
     let services = P1Services {
+        sync: Some(sync.clone()),
         master_key: Some(key.clone()),
         github_app: Some(github_app()),
         github_client: Some(client(&server)),
@@ -569,8 +571,10 @@ async fn oauth_pkce_exchange_refresh_and_revocation_purge() {
     let (_, headers, _) = call(&app, "GET", denied, &[], None).await;
     assert_eq!(headers[header::LOCATION], "/?auth_error=access_denied");
 
-    let sync = coordinator(&fx.pool, &server, key.clone(), Some(github_app()));
+    let (_, _, status) = call(&app, "GET", "/api/v1/auth/status", &[], None).await;
+    assert_eq!(status["sync_in_progress"], true);
     sync.run_once().await.unwrap();
+    assert!(!sync.is_sync_in_progress());
     let refreshed = stored_credentials(&fx.pool, &key).await;
     assert_eq!(refreshed.access_token, "ghu_second");
     assert_eq!(refreshed.refresh_token.as_deref(), Some("ghr_second"));
@@ -617,6 +621,96 @@ fn by_number(items: &[Value], number: i64) -> &Value {
         .iter()
         .find(|item| item["number"] == number)
         .unwrap_or_else(|| panic!("pull request #{number} missing"))
+}
+
+#[tokio::test]
+async fn local_login_first_sync_and_no_restart_after_success() {
+    let fx = fixture().await;
+    let server = MockServer::start().await;
+    FakeGitHub::mount(&server).await;
+    let key = master_key();
+    // Connect via PAT without a coordinator: connected, never synced, and
+    // nothing queued or running.
+    let connect = router(
+        &fx.pool,
+        false,
+        P1Services {
+            master_key: Some(key.clone()),
+            github_client: Some(client(&server)),
+            ..P1Services::default()
+        },
+    );
+    let (status, _, body) = call(
+        &connect,
+        "POST",
+        "/api/v1/auth/pat",
+        &[],
+        Some(json!({ "token": "synthetic_input" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["github_connected"], true);
+    assert!(body["last_sync_at"].is_null());
+
+    let pass = ["synthetic", "local", "input"].join("-");
+    let hash = hash_password_argon2id(&pass).unwrap();
+    let sync = coordinator(&fx.pool, &server, key.clone(), None);
+    let services = P1Services {
+        password_verifier: Some(LocalPasswordVerifier::parse(&hash).unwrap()),
+        master_key: Some(key),
+        github_client: Some(client(&server)),
+        sync: Some(sync.clone()),
+        ..P1Services::default()
+    };
+    let app = router(&fx.pool, true, services);
+
+    // The first local login schedules the initial pass and reports it.
+    let (status, headers, body) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        &[],
+        Some(json!({ "password": pass })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["sync_in_progress"], true);
+    let session = headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookie = [("cookie", session.as_str())];
+    let (_, _, public) = call(&app, "GET", "/api/v1/auth/status", &[], None).await;
+    assert_eq!(public["sync_in_progress"], false);
+
+    // GET auth/status stays read-only: still queued, nothing synced yet.
+    let (status, _, body) = call(&app, "GET", "/api/v1/auth/status", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["authenticated"], true);
+    assert_eq!(body["sync_in_progress"], true);
+    assert!(body["last_sync_at"].is_null());
+
+    // The queued pass runs and records the first sync.
+    sync.run_once().await.unwrap();
+    let (status, _, body) = call(&app, "GET", "/api/v1/auth/status", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["sync_in_progress"], false);
+    assert!(!body["last_sync_at"].is_null());
+
+    // A later login must not schedule another pass.
+    let (status, _, body) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        &[],
+        Some(json!({ "password": pass })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["sync_in_progress"], false);
 }
 
 #[tokio::test]

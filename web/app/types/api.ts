@@ -321,6 +321,8 @@ export interface RepoBlockerCell {
   repo_full_name: string
   blocker: BlockerKind
   count: number
+  maintainer_count: number
+  mine_count: number
   pr_ids: string[]
 }
 
@@ -408,6 +410,7 @@ export interface AuthStatusResponse {
   csrf_token: string | null
   coverage_complete: boolean
   last_sync_at: string | null
+  sync_in_progress: boolean
   rate_budget: RateBudgetView | null
   sync_error: string | null
 }

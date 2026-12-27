@@ -78,9 +78,19 @@ let savedViewEdits = 0
 
 const ACTIVE_PHASES = new Set(['queued', 'discovering', 'syncing', 'reconciling', 'refreshing'])
 
+// The first pass can start before this page subscribes to /events.
+const initialSyncPending = computed(() => {
+  const status = authStatus.value
+  return status !== null && !status.demo_mode && !isGated(status)
+    && status.sync_in_progress && status.last_sync_at === null
+})
+const initialSyncError = ref<string | null>(null)
+let initialSyncTimer: ReturnType<typeof setTimeout> | undefined
+let statusRequest = 0
+
 const syncing = computed(() => {
   const event = syncEvent.value
-  return syncRequested.value || (event !== null && ACTIVE_PHASES.has(event.phase))
+  return syncRequested.value || initialSyncPending.value || (event !== null && ACTIVE_PHASES.has(event.phase))
 })
 
 function isGated(status: AuthStatusResponse): boolean {
@@ -237,11 +247,16 @@ async function loadPreferences(): Promise<void> {
 async function refreshStatus(): Promise<void> {
   const started = epoch
   const auth = authEpoch
+  const request = ++statusRequest
+  clearTimeout(initialSyncTimer)
   try {
     const status = await api.getAuthStatus()
-    if (started === epoch && auth === authEpoch) applyStatus(status)
+    if (started === epoch && auth === authEpoch && request === statusRequest) applyStatus(status)
   } catch {
-    // Keep the last known status.
+    if (started === epoch && auth === authEpoch && request === statusRequest && initialSyncPending.value) {
+      initialSyncError.value = 'Could not check the initial GitHub sync.'
+      initialSyncTimer = setTimeout(refreshStatus, 6000)
+    }
   }
 }
 
@@ -290,10 +305,10 @@ async function loadTimeline(): Promise<void> {
   }
 }
 
-function refreshAll(): void {
+function refreshAll(refreshAuth = true): void {
   if (!active) return
   revision.value += 1
-  void refreshStatus()
+  if (refreshAuth) void refreshStatus()
   void loadList(true)
   void loadHeader()
   void loadDetail()
@@ -372,7 +387,6 @@ function applyView(saved: SavedView): void {
   filters.value = fromParams(saved.params)
 }
 
-// Analytics spans both views; the list keeps the current one, so it may show fewer rows than the cell count.
 function applyAnalyticsFilter(repoFullName: string, blocker: BlockerKind): void {
   filters.value = { ...defaultFilters(), repo: repoFullName, blocker }
   window.scrollTo({ top: 0 })
@@ -487,6 +501,8 @@ function stopSession(): void {
   source?.close()
   source = null
   clearTimeout(liveTimer)
+  clearTimeout(initialSyncTimer)
+  initialSyncError.value = null
   clearTimeout(filterTimer)
   listController?.abort()
   listController = null
@@ -518,11 +534,22 @@ function stopSession(): void {
 
 // Callers must have checked that the response is still current.
 function applyStatus(status: AuthStatusResponse): void {
+  const wasPending = initialSyncPending.value
   setCsrfToken(status.csrf_token ?? null)
   authStatus.value = status
+  initialSyncError.value = null
   if (isGated(status)) {
     if (active) stopSession()
-  } else if (!active) startSession()
+    return
+  }
+  if (!active) startSession()
+  if (initialSyncPending.value) {
+    initialSyncTimer = setTimeout(refreshStatus, 3000)
+  } else if (wasPending) {
+    syncEvent.value = null
+    refreshAll(false)
+    void loadRepos()
+  }
 }
 
 async function loadAuth(): Promise<void> {
@@ -778,9 +805,19 @@ onBeforeUnmount(() => {
           <WlButton size="sm" @click="loadList(true)">Retry</WlButton>
         </div>
         <div v-if="actionError" class="banner" role="alert">✕ {{ actionError }}</div>
-        <div v-if="partial" class="banner" role="status">! Coverage is partial. Some repositories may be missing.</div>
+        <div v-if="initialSyncError" class="banner" role="alert">
+          {{ initialSyncError }}
+          <WlButton size="sm" @click="refreshStatus">Retry</WlButton>
+        </div>
+        <div v-else-if="initialSyncPending" class="banner" role="status" aria-busy="true">
+          Syncing pull requests from GitHub…
+        </div>
+        <div v-else-if="authStatus.sync_error && !authStatus.last_sync_at" class="banner" role="alert">
+          {{ authStatus.sync_error }}
+        </div>
+        <div v-else-if="partial" class="banner" role="status">! Coverage is partial. Some repositories may be missing.</div>
 
-        <div v-if="loading" class="pad" aria-busy="true" aria-label="Loading pull requests">
+        <div v-if="loading || (initialSyncPending && !items.length)" class="pad" aria-busy="true" aria-label="Loading pull requests">
           <WlSkeleton v-for="n in 8" :key="n" height="32px" />
         </div>
         <PrCardListMobile v-else-if="mobile" :items="items" @select="open" />
@@ -796,7 +833,7 @@ onBeforeUnmount(() => {
           <WlButton size="sm" :loading="loadingMore" @click="loadMore">Load more</WlButton>
         </div>
 
-        <AnalyticsPanel v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" @select-cell="applyAnalyticsFilter" />
+        <AnalyticsPanel v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" :view="view" @select-cell="applyAnalyticsFilter" />
       </main>
 
       <PrDetailDrawer

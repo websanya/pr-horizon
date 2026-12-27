@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+### Fixed
+
+- Signing in starts the first sync if GitHub is already connected and no sync has finished yet.
+- The dashboard shows progress and loads pull requests even if it misses the first sync notification.
+- Blocker counts and filters now match the active queue and exclude snoozed pull requests. The overall total includes snoozed pull requests and counts each pull request once across both queues.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

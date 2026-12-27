@@ -12,7 +12,7 @@ import BucketFilterBar from '../app/components/BucketFilterBar.vue'
 import DependencyGraph from '../app/components/DependencyGraph.vue'
 import { artifactMeta, blockerMeta, checkRunState, safeExternalUrl } from '../app/composables/useFormat'
 import { setCsrfToken, setUnauthorizedHandler, usePrApi } from '../app/composables/usePrApi'
-import type { AnalyticsResponse, ArtifactFreshness, AuthStatusResponse, BucketCounts, DependencyEdgeItem, DependencyKind } from '../app/types/api'
+import type { AnalyticsResponse, ArtifactFreshness, AuthStatusResponse, BucketCounts, DependencyEdgeItem, DependencyKind, PrView } from '../app/types/api'
 import { BLOCKER_KINDS, defaultFilters, fromParams, toParams, type PrFilters } from '../app/utils/filters'
 import { loadSavedViews, SAVED_VIEWS_KEY, storeSavedViews } from '../app/utils/savedViews'
 import { parseSyncEvent } from '../app/utils/sync'
@@ -168,6 +168,20 @@ describe('BucketFilterBar', () => {
     const emitted = wrapper.emitted<[PrFilters]>('update:filters')
     expect(emitted?.[0]?.[0].bucket).toBe('ci')
   })
+
+  it('keeps the selected repository option without duplicating it', () => {
+    const select = defineComponent({
+      props: { options: { type: Array, default: () => [] } },
+      template: '<div><span v-for="option in options" :key="option.value">{{ option.value }}</span></div>',
+    })
+    const optionValues = (repo: string, repos: string[]) =>
+      mount(BucketFilterBar, {
+        props: { filters: { ...defaultFilters(), repo }, counts, repos, savedViews: [], hiddenColumns: [] },
+        global: { components: { WlInput: stub, WlSelect: select, WlSegmented: stub, WlSwitch: stub, WlButton: stub } },
+      }).get('[aria-label="Repository"]').findAll('span').map((node) => node.text())
+    expect(optionValues('a/b', ['a/b', 'c/d'])).toEqual(['a/b', 'c/d'])
+    expect(optionValues('authored/only', ['a/b'])).toEqual(['a/b', 'authored/only'])
+  })
 })
 
 const legatoStubs = {
@@ -188,7 +202,7 @@ function authStatus(patch: Partial<AuthStatusResponse> = {}): AuthStatusResponse
   return {
     demo_mode: false, local_auth_required: true, authenticated: true, github_connected: true,
     github_app_configured: true, master_key_configured: true, auth_mode: 'pat', login: 'octo',
-    csrf_token: 'csrf', coverage_complete: false, last_sync_at: null, sync_error: null,
+    csrf_token: 'csrf', coverage_complete: false, last_sync_at: null, sync_in_progress: false, sync_error: null,
     rate_budget: {
       rest_remaining: 4900, rest_limit: 5000, rest_reset_at: null,
       graphql_remaining: 4820, graphql_limit: 5000, graphql_cost_last: 3, graphql_reset_at: null,
@@ -361,20 +375,28 @@ describe('AnalyticsPanel', () => {
     apiMock.getAnalytics = null
   })
 
-  it('shows windows and merge latency, and selects a cell from the table', async () => {
+  function mountWithCells(view: PrView) {
     const response = {
-      days: 90, coverage_complete: true, coverage_start: '2026-01-01T00:00:00Z', open_total: 3,
+      days: 90, coverage_complete: true, coverage_start: '2026-01-01T00:00:00Z', open_total: 5,
       aging: [], weekly_flow: [],
-      heatmap: [{ repo_full_name: 'a/b', blocker: 'ci_failed', count: 2 }],
+      heatmap: [
+        { repo_full_name: 'a/b', blocker: 'ci_failed', count: 3, maintainer_count: 2, mine_count: 1 },
+        { repo_full_name: 'c/d', blocker: 'review_required', count: 2, maintainer_count: 0, mine_count: 2 },
+      ],
       first_review: { p50_hours: 1, p90_hours: 2, sample_size: 4, open_without_review: 0, from_created_fallback: 0 },
       merge_latency: { p50_hours: 5, p90_hours: 20, sample_size: 7 },
     } as unknown as AnalyticsResponse
     const getAnalytics = vi.fn().mockResolvedValue(response)
     apiMock.getAnalytics = getAnalytics
     const wrapper = mount(AnalyticsPanel, {
-      props: { expanded: true, theme: 'light', revision: 0 },
+      props: { expanded: true, theme: 'light', revision: 0, view },
       global: { components: { ...legatoStubs, WlSkeleton: defineComponent({ template: '<div />' }) } },
     })
+    return { wrapper, getAnalytics }
+  }
+
+  it('shows windows and merge latency, and selects a cell from the table', async () => {
+    const { wrapper, getAnalytics } = mountWithCells('maintainer')
     await vi.waitFor(() => expect(wrapper.text()).toContain('Time to merge'))
     expect(getAnalytics).toHaveBeenCalledWith(90, expect.anything())
     const buttons = wrapper.findAll('[aria-label="Analytics window"] button')
@@ -384,6 +406,25 @@ describe('AnalyticsPanel', () => {
     await wrapper.findAll('button').find((b) => b.text() === 'Show table view')!.trigger('click')
     await wrapper.get('button[aria-label^="Filter a/b by"]').trigger('click')
     expect(wrapper.emitted('select-cell')).toEqual([['a/b', 'ci_failed']])
+    wrapper.unmount()
+  })
+
+  it('scopes the heatmap to the active view without refetching', async () => {
+    const { wrapper, getAnalytics } = mountWithCells('maintainer')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Repository by blocker (Maintainer)'))
+    expect(wrapper.text()).toContain('5 open across both views')
+    await wrapper.findAll('button').find((b) => b.text() === 'Show table view')!.trigger('click')
+    const rows = () => wrapper.findAll('article')
+      .find((a) => a.get('h3').text().startsWith('Repository by blocker'))!
+      .findAll('tbody tr')
+    expect(rows().map((row) => row.get('td:last-child').text())).toEqual(['2'])
+    await wrapper.setProps({ view: 'mine' })
+    expect(wrapper.text()).toContain('Repository by blocker (My PRs)')
+    expect(wrapper.text()).not.toContain('Repository by blocker (Maintainer)')
+    expect(rows().map((row) => row.get('td:last-child').text())).toEqual(['1', '2'])
+    await wrapper.get('button[aria-label^="Filter c/d by"]').trigger('click')
+    expect(wrapper.emitted('select-cell')).toEqual([['c/d', 'review_required']])
+    expect(getAnalytics).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 })

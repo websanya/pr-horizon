@@ -377,7 +377,11 @@ pub struct AgingBucket {
 pub struct RepoBlockerCell {
     pub repo_full_name: String,
     pub blocker: BlockerKind,
+    /// Unique open PRs across both queues, including snoozed PRs.
     pub count: u32,
+    /// Counts for the default queue filters exclude snoozed PRs. Roles can overlap.
+    pub maintainer_count: u32,
+    pub mine_count: u32,
     pub pr_ids: Vec<String>,
 }
 
@@ -483,6 +487,8 @@ pub struct AuthStatusResponse {
     pub coverage_complete: bool,
     pub last_sync_at: Option<DateTime<Utc>>,
     pub rate_budget: Option<RateBudgetView>,
+    /// A sync pass is queued or running for the connected account.
+    pub sync_in_progress: bool,
     pub sync_error: Option<String>,
 }
 

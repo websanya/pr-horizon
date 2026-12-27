@@ -210,7 +210,7 @@ struct SecurityPolicy {
 struct SessionHub {
     /// Bumped on logout and disconnect to close open event streams.
     revoked: Arc<watch::Sender<u64>>,
-    /// Serializes connect, disconnect and logout.
+    /// Serializes login, connect, disconnect and logout.
     connect_lock: Arc<Mutex<()>>,
 }
 
@@ -749,6 +749,7 @@ async fn status_response(
         coverage_complete: false,
         last_sync_at: None,
         rate_budget: None,
+        sync_in_progress: false,
         sync_error: None,
     };
     if !authenticated {
@@ -761,6 +762,11 @@ async fn status_response(
         if let Some(record) = record {
             status.github_connected = true;
             status.auth_mode = record.auth_mode;
+            // Sample before reading last_sync_at so completion cannot look like an idle first login.
+            status.sync_in_progress = services
+                .sync
+                .as_ref()
+                .is_some_and(crate::sync::SyncCoordinator::is_sync_in_progress);
         }
     }
     let visible = state.demo_mode || status.github_connected;
@@ -795,6 +801,7 @@ async fn auth_status(
 async fn login(
     State(state): State<AppState>,
     Extension(services): Extension<P1Services>,
+    Extension(hub): Extension<SessionHub>,
     payload: Payload<LoginRequest>,
 ) -> Result<Response, ApiError> {
     let verifier = services
@@ -807,6 +814,7 @@ async fn login(
         Some(false) => return Err(ApiError::Unauthorized),
         None => return Err(ApiError::TooManyRequests),
     }
+    let _connect_guard = hub.connect_lock.lock().await;
     ensure_account(&state.pool, &state.account_id)
         .await
         .map_err(internal)?;
@@ -827,7 +835,23 @@ async fn login(
     .await
     .map_err(internal)?;
     let cookie = auth::build_session_cookie(&token, services.cookie_secure, auth::SESSION_TTL_SECS);
-    let status = status_response(&state, &services, true, Some(csrf.as_str().to_owned())).await?;
+    let mut status =
+        status_response(&state, &services, true, Some(csrf.as_str().to_owned())).await?;
+    if status.github_connected
+        && status.last_sync_at.is_none()
+        && !status.sync_in_progress
+        && status
+            .rate_budget
+            .as_ref()
+            .and_then(|b| b.backoff_until)
+            .is_none_or(|until| until <= Utc::now())
+        && let Some(sync) = &services.sync
+    {
+        if !sync.is_sync_in_progress() {
+            sync.trigger_now();
+        }
+        status.sync_in_progress = true;
+    }
     Ok(([(header::SET_COOKIE, cookie)], Json(status)).into_response())
 }
 
@@ -906,8 +930,8 @@ async fn setup_pat(
         .await
         .map_err(internal)?;
         services.pkce_store.invalidate_all();
+        start_sync(&services).await;
     }
-    start_sync(&services).await;
     let status = status_response(&state, &services, true, session.csrf_token()).await?;
     Ok(Json(status).into_response())
 }
@@ -1042,8 +1066,8 @@ async fn github_callback(
         .await
         .map_err(internal)?;
         services.pkce_store.invalidate_all();
+        start_sync(&services).await;
     }
-    start_sync(&services).await;
     Ok(found("/"))
 }
 

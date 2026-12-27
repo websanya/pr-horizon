@@ -69,7 +69,7 @@ function onRowClick(detail: object): void {
         </button>
         <span class="muted">{{ row.author_login }}{{ row.author_is_bot ? ' (bot)' : '' }}</span>
         <StatusChip v-if="row.is_draft" :meta="DRAFT" />
-        <WlTag v-if="row.labels[0]" size="sm">{{ row.labels[0] }}</WlTag>
+        <WlTag v-if="row.labels[0]" size="sm" density="compact" icon="lucide:tag">{{ row.labels[0] }}</WlTag>
         <StatusChip v-if="row.roles.length > 1" :meta="DUAL" />
       </div>
     </template>

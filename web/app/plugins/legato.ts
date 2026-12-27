@@ -24,6 +24,8 @@ import {
   WlVirtualList,
   wlLocaleEn,
 } from 'legato-ui'
+import { Icon } from '#components'
+import { createLegatoIcons } from '../utils/legatoIcons'
 
 const LEGATO_COMPONENTS = {
   WlButton,
@@ -49,7 +51,7 @@ const LEGATO_COMPONENTS = {
 } as const
 
 export default defineNuxtPlugin((nuxtApp) => {
-  nuxtApp.vueApp.use(WlConfig, { locale: wlLocaleEn })
+  nuxtApp.vueApp.use(WlConfig, { locale: wlLocaleEn, icons: createLegatoIcons(Icon) })
   nuxtApp.vueApp.use(WlToastService)
   nuxtApp.vueApp.use(WlConfirmationService)
   for (const [name, component] of Object.entries(LEGATO_COMPONENTS)) {

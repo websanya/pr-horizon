@@ -2,14 +2,20 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import lucideIcons from '@iconify-json/lucide/icons.json'
+import { addCollection, Icon as OfflineIcon } from '@iconify/vue/dist/offline'
 import { mount } from '@vue/test-utils'
+import { WlConfig, WlTag, wlLocaleEn } from 'legato-ui'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent } from 'vue'
+import { defineComponent, h } from 'vue'
 import AccountDialog from '../app/components/AccountDialog.vue'
 import AnalyticsPanel from '../app/components/AnalyticsPanel.vue'
 import AuthGate from '../app/components/AuthGate.vue'
 import BucketFilterBar from '../app/components/BucketFilterBar.vue'
 import DependencyGraph from '../app/components/DependencyGraph.vue'
+import StatusChip from '../app/components/StatusChip.vue'
+import { BUNDLED_ICONS } from '../app/constants/icons'
+import { createLegatoIcons } from '../app/utils/legatoIcons'
 import { artifactMeta, blockerMeta, checkRunState, safeExternalUrl } from '../app/composables/useFormat'
 import { setCsrfToken, setUnauthorizedHandler, usePrApi } from '../app/composables/usePrApi'
 import type { AnalyticsResponse, ArtifactFreshness, AuthStatusResponse, BucketCounts, DependencyEdgeItem, DependencyKind, PrView } from '../app/types/api'
@@ -324,6 +330,13 @@ describe('static safety', () => {
     })
     expect(hits).toEqual([])
   })
+
+  it('bundles every icon referenced in app sources', () => {
+    const bundled = new Set<string>(BUNDLED_ICONS)
+    const used = sources(appDir).flatMap((file) =>
+      readFileSync(file, 'utf8').match(/\blucide:[a-z0-9-]+/g) ?? [])
+    expect([...new Set(used)].filter((name) => !bundled.has(name))).toEqual([])
+  })
 })
 
 describe('DependencyGraph', () => {
@@ -426,5 +439,53 @@ describe('AnalyticsPanel', () => {
     expect(wrapper.emitted('select-cell')).toEqual([['c/d', 'review_required']])
     expect(getAnalytics).toHaveBeenCalledTimes(1)
     wrapper.unmount()
+  })
+})
+
+describe('StatusChip and Legato icons', () => {
+  addCollection(lucideIcons)
+
+  const OfflineIconByName = defineComponent({
+    inheritAttrs: false,
+    props: {
+      name: { type: String, required: true },
+      mode: { type: String, default: 'svg' },
+    },
+    setup(props, { attrs }) {
+      return () => h(OfflineIcon, { ...attrs, icon: props.name })
+    },
+  })
+  const icons = createLegatoIcons(OfflineIconByName)
+
+  it('renders the StatusChip icon as a sized SVG', () => {
+    const meta = blockerMeta('draft')
+    const wrapper = mount(StatusChip, {
+      props: { meta },
+      global: {
+        plugins: [[WlConfig, { locale: wlLocaleEn, icons }]],
+        components: { WlTag },
+      },
+    })
+    const svg = wrapper.get('.wl-tag__icon svg')
+    expect(svg.element.children.length).toBeGreaterThan(0)
+    expect(svg.attributes('width')).toBe('12px')
+    expect(svg.attributes('height')).toBe('12px')
+    expect(svg.attributes('data-icon')).toBe(meta.icon)
+    wrapper.unmount()
+  })
+
+  it('resolves every bundled icon in WlTag', () => {
+    for (const icon of BUNDLED_ICONS) {
+      const wrapper = mount(WlTag, {
+        props: { icon },
+        slots: { default: 'Label' },
+        global: { plugins: [[WlConfig, { locale: wlLocaleEn, icons }]] },
+      })
+      const svg = wrapper.find('.wl-tag__icon svg')
+      expect(svg.exists(), icon).toBe(true)
+      expect(svg.element.children.length, icon).toBeGreaterThan(0)
+      expect(wrapper.find('.wl-icon--slot').exists(), icon).toBe(false)
+      wrapper.unmount()
+    }
   })
 })

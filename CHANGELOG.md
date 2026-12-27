@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-27
+
+### Fixed
+
+- Legato UI tags now render bundled Lucide icons as inline SVGs (#10)
+- GitHub label tags in the pull request table now show a tag icon and use the compact density (#10)
+
 ## [0.2.1] - 2026-12-27
 
 ### Fixed

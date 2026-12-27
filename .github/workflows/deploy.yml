@@ -74,7 +74,7 @@ jobs:
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
           gh release download "$TAG" --pattern IMAGE_DIGEST.txt
           [[ $(<IMAGE_DIGEST.txt) == "$image@$digest" ]] || { echo "::error::registry tag does not match the released digest"; exit 1; }
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
           [[ $commit =~ ^[0-9a-f]{40}$ ]]
           status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$commit" --jq .status)
           [[ $status == identical || $status == behind ]] || { echo "::error::release commit is not reachable from main ($status)"; exit 1; }

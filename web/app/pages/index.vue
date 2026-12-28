@@ -245,7 +245,7 @@ async function loadPreferences(): Promise<void> {
   }
 }
 
-async function refreshStatus(refreshingLists = false): Promise<void> {
+async function refreshStatus(): Promise<void> {
   const eventAtStart = syncEvent.value
   const started = epoch
   const auth = authEpoch
@@ -254,7 +254,7 @@ async function refreshStatus(refreshingLists = false): Promise<void> {
   try {
     const status = await api.getAuthStatus()
     if (started === epoch && auth === authEpoch && request === statusRequest) {
-      applyStatus(status, eventAtStart === syncEvent.value, refreshingLists)
+      applyStatus(status, eventAtStart === syncEvent.value)
     }
   } catch {
     if (started === epoch && auth === authEpoch && request === statusRequest && active) {
@@ -314,7 +314,7 @@ async function loadTimeline(): Promise<void> {
 function refreshAll(refreshAuth = true): void {
   if (!active) return
   revision.value += 1
-  if (refreshAuth) void refreshStatus(true)
+  if (refreshAuth) void refreshStatus()
   void loadList(true)
   void loadHeader()
   void loadDetail()
@@ -549,7 +549,7 @@ function gateStatus(status: AuthStatusResponse): AuthStatusResponse {
 }
 
 // Callers must have checked that the response is still current.
-function applyStatus(status: AuthStatusResponse, currentEvent = true, refreshingLists = false): void {
+function applyStatus(status: AuthStatusResponse, currentEvent = true): void {
   clearTimeout(initialSyncTimer)
   statusError.value = null
   statusRetryDelay = 6000
@@ -568,7 +568,8 @@ function applyStatus(status: AuthStatusResponse, currentEvent = true, refreshing
     initialSyncTimer = setTimeout(refreshStatus, 3000)
   } else if (wasSyncing || eventWasSyncing) {
     syncEvent.value = null
-    if (!refreshingLists || eventWasSyncing) refreshAll(false)
+    // A concurrent list request may have started before this pass finished.
+    refreshAll(false)
     if (wasPending) void loadRepos()
   }
 }

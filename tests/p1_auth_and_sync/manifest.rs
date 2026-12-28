@@ -17,12 +17,12 @@ static LOGIN_INPUT: std::sync::LazyLock<zeroize::Zeroizing<String>> =
     std::sync::LazyLock::new(|| pr_horizon::auth::mint_token().unwrap());
 
 fn services(server: &MockServer) -> P1Services {
-    let password = hash_password_argon2id(LOGIN_INPUT.as_str()).unwrap();
+    let phc_hash = hash_password_argon2id(LOGIN_INPUT.as_str()).unwrap();
     P1Services {
         master_key: Some(master_key()),
         github_client: Some(client(server)),
         public_origin: Some(ORIGIN.to_owned()),
-        password_verifier: Some(LocalPasswordVerifier::parse(&password).unwrap()),
+        password_verifier: Some(LocalPasswordVerifier::parse(&phc_hash).unwrap()),
         ..P1Services::default()
     }
 }

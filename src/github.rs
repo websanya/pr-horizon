@@ -41,7 +41,11 @@ const REPOS_PER_PAGE: usize = 100;
 const MAX_REPO_PAGES: usize = 50;
 const MAX_OPEN_PAGES: usize = 20;
 const MAX_AUTHORED_OPEN_PAGES: usize = 40;
-const MAX_CLOSED_PAGES: usize = 5;
+const MAX_CLOSED_PAGES: usize = 20;
+const MAX_EXTRA_CONTEXT_PAGES: usize = 10;
+/// Bound the extra requests spent on history so other repositories can still sync.
+const MAX_CLOSED_CONTEXT_REQUESTS: usize = 50;
+const GRAPHQL_BUDGET_RESERVE: i64 = 200;
 const NODE_CHUNK: usize = 25;
 const EXCERPT_CHARS: usize = 280;
 /// Optional artifact pagination stops below this many remaining REST requests.
@@ -49,9 +53,30 @@ const REST_BUDGET_RESERVE: i64 = 200;
 /// Pull request page sizes, tried in order while GitHub cannot serve a page.
 const PAGE_SIZES: [usize; 4] = [25, 10, 5, 1];
 
+macro_rules! check_contexts {
+    ($args:literal) => {
+        concat!(
+            "statusCheckRollup { contexts(",
+            $args,
+            ") { totalCount \
+             pageInfo { hasNextPage endCursor } nodes { __typename \
+               ... on CheckRun { name status conclusion detailsUrl startedAt completedAt \
+                 databaseId checkSuite { app { slug } } } \
+               ... on StatusContext { context state targetUrl createdAt id } } } } "
+        )
+    };
+}
+
+const CHECK_CONTEXTS_QUERY: &str = concat!(
+    "query($id: ID!, $cursor: String!) { node(id: $id) { ... on Commit { oid ",
+    check_contexts!("first: 100, after: $cursor"),
+    "} } rateLimit { cost remaining limit resetAt } }"
+);
+
 macro_rules! pr_fragment {
     () => {
-        "fragment PrFields on PullRequest { \
+        concat!(
+            "fragment PrFields on PullRequest { \
          id number title url state isDraft baseRefName baseRefOid headRefName headRefOid \
          headRepository { nameWithOwner } additions deletions changedFiles mergeable \
          reviewDecision createdAt updatedAt closedAt mergedAt mergeQueueEntry { id } \
@@ -59,11 +84,9 @@ macro_rules! pr_fragment {
            owner { __typename login } } \
          author { __typename ... on User { id login } ... on Bot { login } } \
          labels(first: 10) { pageInfo { hasNextPage } nodes { name } } \
-         commits(last: 1) { totalCount nodes { commit { oid statusCheckRollup { \
-           contexts(first: 30) { pageInfo { hasNextPage endCursor } nodes { __typename \
-             ... on CheckRun { name status conclusion detailsUrl startedAt completedAt \
-               databaseId checkSuite { app { slug } } } \
-             ... on StatusContext { context state targetUrl createdAt id } } } } } } } \
+         commits(last: 1) { totalCount nodes { commit { id oid ",
+            check_contexts!("first: 30"),
+            "} } } \
          latestReviews(first: 15) { pageInfo { hasNextPage } \
            nodes { id author { __typename ... on User { login } \
            ... on Bot { login } } state bodyText submittedAt commit { oid } } } \
@@ -96,6 +119,7 @@ macro_rules! pr_fragment {
              ... on User { login } ... on Bot { login } } } \
            ... on ReviewDismissedEvent { id createdAt actor { __typename \
              ... on User { login } ... on Bot { login } } } } } }"
+        )
     };
 }
 
@@ -209,6 +233,23 @@ pub enum GitHubError {
     BadUrl,
     #[error("transport error: {0}")]
     Transport(String),
+}
+
+/// Errors that make every further request pointless.
+pub(crate) fn is_fatal(error: &GitHubError) -> bool {
+    matches!(
+        error,
+        GitHubError::RateLimited { .. }
+            | GitHubError::Unauthorized
+            | GitHubError::RefreshRevoked
+            | GitHubError::InvalidAppCredentials
+    )
+}
+
+pub(crate) fn graphql_budget_low(budget: &RateBudgetView) -> bool {
+    budget
+        .graphql_remaining
+        .is_some_and(|remaining| remaining < GRAPHQL_BUDGET_RESERVE)
 }
 
 impl From<reqwest::Error> for GitHubError {
@@ -998,6 +1039,7 @@ struct CommitNode {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Commit {
+    id: Option<String>,
     oid: String,
     status_check_rollup: Option<Rollup>,
 }
@@ -1209,14 +1251,17 @@ fn map_checks(
     let Some(rollup) = commit.status_check_rollup else {
         return (Vec::new(), false, false);
     };
+    let expected = rollup.contexts.as_ref().and_then(|c| c.total_count);
     let mut observable = true;
     let nodes = children(rollup.contexts, &mut observable);
     let total = nodes.len();
+    let mut seen = HashSet::new();
     let checks: Vec<_> = nodes
         .into_iter()
         .filter_map(|n| map_check(pr_id, &commit.oid, n))
+        .filter(|check| seen.insert(check.id.clone()))
         .collect();
-    observable &= checks.len() == total;
+    observable &= checks.len() == total && expected.is_none_or(|n| usize::try_from(n) == Ok(total));
     (checks, observable, !observable)
 }
 
@@ -1705,7 +1750,6 @@ struct Scan {
     /// Each node with whether GitHub failed to read its `headRef` and its cross-references.
     nodes: Vec<(PrNode, bool, bool)>,
     complete: bool,
-    budget: RateBudgetView,
     total: Option<i64>,
     default_branch: Option<String>,
 }
@@ -2086,24 +2130,134 @@ impl GitHubClient {
         })
     }
 
-    async fn scan(&self, token: &str, request: ScanRequest<'_>) -> Result<Scan, GitHubError> {
+    /// Keep the last accepted pageInfo on any interruption. Its hasNextPage
+    /// keeps the checks partial until a matching final page has been read.
+    async fn expand_contexts(
+        &self,
+        token: &str,
+        node: &mut PrNode,
+        budget: &mut RateBudgetView,
+        requests_left: &mut usize,
+    ) -> Result<(), GitHubError> {
+        let Some(commit) = node
+            .commits
+            .as_mut()
+            .and_then(|c| c.nodes.as_mut())
+            .and_then(|nodes| nodes.first_mut())
+            .and_then(Option::as_mut)
+            .map(|c| &mut c.commit)
+        else {
+            return Ok(());
+        };
+        if node.head_ref_oid.as_deref() != Some(commit.oid.as_str()) {
+            return Ok(());
+        }
+        let (Some(id), Some(contexts)) = (
+            commit.id.as_deref().filter(|id| !id.is_empty()),
+            commit
+                .status_check_rollup
+                .as_mut()
+                .and_then(|r| r.contexts.as_mut()),
+        ) else {
+            return Ok(());
+        };
+        let (Some(nodes), Some(total)) = (contexts.nodes.as_mut(), contexts.total_count) else {
+            return Ok(());
+        };
+        let mut cursors = HashSet::new();
+        for _ in 0..MAX_EXTRA_CONTEXT_PAGES {
+            let Some(cursor) = contexts
+                .page_info
+                .as_ref()
+                .filter(|info| info.has_next_page)
+                .and_then(|info| info.end_cursor.as_deref())
+            else {
+                break;
+            };
+            if *requests_left == 0
+                || graphql_budget_low(budget)
+                || cursor.is_empty()
+                || !cursors.insert(cursor.to_owned())
+            {
+                break;
+            }
+            *requests_left -= 1;
+            let mut reply = match self
+                .graphql(
+                    token,
+                    CHECK_CONTEXTS_QUERY,
+                    &json!({ "id": id, "cursor": cursor }),
+                )
+                .await
+            {
+                Ok(reply) => reply,
+                Err(error) if is_fatal(&error) => return Err(error),
+                Err(GitHubError::Forbidden | GitHubError::Transport(_)) => {
+                    *requests_left = 0;
+                    break;
+                }
+                Err(_) => break,
+            };
+            merge_budget(budget, &reply.budget);
+            if !reply.errors.is_empty() {
+                break;
+            }
+            let Some(head) = reply
+                .data
+                .get_mut("node")
+                .and_then(|n| serde_json::from_value::<Commit>(n.take()).ok())
+            else {
+                break;
+            };
+            if head.oid != commit.oid {
+                break;
+            }
+            let Some(page) = head.status_check_rollup.and_then(|r| r.contexts) else {
+                break;
+            };
+            let (Some(extra), Some(info)) = (page.nodes, page.page_info) else {
+                break;
+            };
+            if page.total_count != Some(total) || extra.is_empty() {
+                break;
+            }
+            nodes.extend(extra);
+            contexts.page_info = Some(info);
+        }
+        Ok(())
+    }
+
+    async fn scan(
+        &self,
+        token: &str,
+        request: ScanRequest<'_>,
+        budget: &mut RateBudgetView,
+    ) -> Result<Scan, GitHubError> {
         let mut scan = Scan {
             nodes: Vec::new(),
             complete: true,
-            budget: empty_budget(),
             total: None,
             default_branch: None,
         };
         let mut cursor: Option<String> = None;
         let mut size = 0;
+        let mut requests_left = if request.since.is_some() {
+            MAX_CLOSED_CONTEXT_REQUESTS
+        } else {
+            usize::MAX
+        };
         for page in 0..request.max_pages {
+            if graphql_budget_low(budget) {
+                scan.complete = false;
+                break;
+            }
             let mut variables = request.variables.clone();
             variables["states"] = json!(request.states);
             variables["cursor"] = json!(cursor);
             let mut reply = self
                 .graphql_page(token, request.query, &mut variables, &mut size)
                 .await?;
-            merge_budget(&mut scan.budget, &reply.budget);
+            merge_budget(budget, &reply.budget);
             scan.complete &= reply.errors.iter().all(is_timeline_preview_error);
 
             let Some(root) = reply
@@ -2141,13 +2295,15 @@ impl GitHubClient {
             };
             for (index, node) in nodes.into_iter().enumerate() {
                 let parsed = node.and_then(|n| serde_json::from_value::<PrNode>(n).ok());
-                let Some(node) = parsed else {
+                let Some(mut node) = parsed else {
                     scan.complete = false;
                     continue;
                 };
                 if request.since.is_some_and(|since| node.updated_at < since) {
                     reached_old = true;
                 } else {
+                    self.expand_contexts(token, &mut node, budget, &mut requests_left)
+                        .await?;
                     let errored = head_ref_has_error(&reply.errors, index);
                     let xref_errored = xref_timeline_has_error(&reply.errors);
                     scan.nodes.push((node, errored, xref_errored));
@@ -2187,17 +2343,17 @@ impl GitHubClient {
             max_pages,
             since,
         };
+        let mut budget = empty_budget();
         let open = self
-            .scan(token, request(&["OPEN"], MAX_OPEN_PAGES, None))
+            .scan(token, request(&["OPEN"], MAX_OPEN_PAGES, None), &mut budget)
             .await?;
         let closed = self
             .scan(
                 token,
                 request(&["CLOSED", "MERGED"], MAX_CLOSED_PAGES, Some(closed_since)),
+                &mut budget,
             )
             .await?;
-        let mut budget = open.budget;
-        merge_budget(&mut budget, &closed.budget);
         let mut all_children_complete = true;
         let mut cross_refs = HashMap::new();
         let mut invisible = HashSet::new();
@@ -2272,18 +2428,22 @@ impl GitHubClient {
             max_pages,
             since,
         };
+        let mut budget = empty_budget();
         let open = self
-            .scan(token, request(&["OPEN"], MAX_AUTHORED_OPEN_PAGES, None))
+            .scan(
+                token,
+                request(&["OPEN"], MAX_AUTHORED_OPEN_PAGES, None),
+                &mut budget,
+            )
             .await?;
         let closed = self
             .scan(
                 token,
                 request(&["CLOSED", "MERGED"], MAX_CLOSED_PAGES, Some(closed_since)),
+                &mut budget,
             )
             .await?;
         let mut complete = open.complete && closed.complete;
-        let mut budget = open.budget;
-        merge_budget(&mut budget, &closed.budget);
 
         let fetched = i64::try_from(open.nodes.len()).ok();
         complete &= open.total.is_none_or(|total| Some(total) == fetched);
@@ -2342,7 +2502,12 @@ impl GitHubClient {
             complete: true,
             rate_budget: empty_budget(),
         };
+        let mut requests_left = usize::MAX;
         for chunk in node_ids.chunks(NODE_CHUNK) {
+            if graphql_budget_low(&result.rate_budget) {
+                result.complete = false;
+                break;
+            }
             let mut reply = self
                 .graphql(token, NODES_QUERY, &json!({ "ids": chunk }))
                 .await?;
@@ -2377,7 +2542,7 @@ impl GitHubClient {
                     }
                     continue;
                 }
-                let Ok(node) = serde_json::from_value::<PrNode>(node) else {
+                let Ok(mut node) = serde_json::from_value::<PrNode>(node) else {
                     result.complete = false;
                     continue;
                 };
@@ -2389,6 +2554,13 @@ impl GitHubClient {
                     result.complete = false;
                     continue;
                 };
+                self.expand_contexts(
+                    token,
+                    &mut node,
+                    &mut result.rate_budget,
+                    &mut requests_left,
+                )
+                .await?;
                 let errored = head_ref_has_error(&reply.errors, index);
                 let mapped = map_pr(node, &repo.id, viewer_id, false, errored, xref_errored);
                 result.complete &= mapped.fully_read;

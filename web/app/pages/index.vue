@@ -21,6 +21,7 @@ import PrDetailDrawer from '../components/PrDetailDrawer.vue'
 import ScopesDialog from '../components/ScopesDialog.vue'
 import AnalyticsPanel from '../components/AnalyticsPanel.vue'
 import HorizonCommandPalette from '../components/HorizonCommandPalette.vue'
+import CoverageDiagnostics from '../components/CoverageDiagnostics.vue'
 
 const api = usePrApi()
 const route = useRoute()
@@ -44,7 +45,6 @@ const cursorId = ref<string | null>(null)
 const items = ref<PrListItem[]>([])
 const counts = ref<BucketCounts | null>(null)
 const nextCursor = ref<string | null>(null)
-const partial = ref(false)
 const roleCounts = ref<Partial<Record<PrView, { open: number; needs_attention: number }>>>({})
 const me = ref<MeResponse | null>(null)
 const repos = ref<string[]>([])
@@ -55,6 +55,7 @@ const loading = ref(true)
 const loadingMore = ref(false)
 const listError = ref<string | null>(null)
 const actionError = ref<string | null>(null)
+const statusError = ref<string | null>(null)
 const syncRequested = ref(false)
 const syncEvent = ref<SyncStatusEvent | null>(null)
 
@@ -87,10 +88,11 @@ const initialSyncPending = computed(() => {
 const initialSyncError = ref<string | null>(null)
 let initialSyncTimer: ReturnType<typeof setTimeout> | undefined
 let statusRequest = 0
+let statusRetryDelay = 6000
 
 const syncing = computed(() => {
   const event = syncEvent.value
-  return syncRequested.value || initialSyncPending.value || (event !== null && ACTIVE_PHASES.has(event.phase))
+  return syncRequested.value || !!authStatus.value?.sync_in_progress || (event !== null && ACTIVE_PHASES.has(event.phase))
 })
 
 function isGated(status: AuthStatusResponse): boolean {
@@ -172,7 +174,6 @@ async function loadList(keep: boolean): Promise<void> {
     items.value = all
     counts.value = page.bucket_counts
     nextCursor.value = page.next_cursor
-    partial.value = !page.coverage_complete
     listError.value = null
   } catch {
     if (!current.signal.aborted) listError.value = 'Could not refresh pull requests'
@@ -245,17 +246,22 @@ async function loadPreferences(): Promise<void> {
 }
 
 async function refreshStatus(): Promise<void> {
+  const eventAtStart = syncEvent.value
   const started = epoch
   const auth = authEpoch
   const request = ++statusRequest
   clearTimeout(initialSyncTimer)
   try {
     const status = await api.getAuthStatus()
-    if (started === epoch && auth === authEpoch && request === statusRequest) applyStatus(status)
+    if (started === epoch && auth === authEpoch && request === statusRequest) {
+      applyStatus(status, eventAtStart === syncEvent.value)
+    }
   } catch {
-    if (started === epoch && auth === authEpoch && request === statusRequest && initialSyncPending.value) {
-      initialSyncError.value = 'Could not check the initial GitHub sync.'
-      initialSyncTimer = setTimeout(refreshStatus, 6000)
+    if (started === epoch && auth === authEpoch && request === statusRequest && active) {
+      if (initialSyncPending.value) initialSyncError.value = 'Could not check the initial GitHub sync.'
+      else statusError.value = 'Could not refresh coverage status. Showing the last available report.'
+      initialSyncTimer = setTimeout(refreshStatus, statusRetryDelay)
+      statusRetryDelay = Math.min(statusRetryDelay * 2, 60000)
     }
   }
 }
@@ -503,6 +509,8 @@ function stopSession(): void {
   clearTimeout(liveTimer)
   clearTimeout(initialSyncTimer)
   initialSyncError.value = null
+  statusError.value = null
+  statusRetryDelay = 6000
   clearTimeout(filterTimer)
   listController?.abort()
   listController = null
@@ -511,7 +519,6 @@ function stopSession(): void {
   items.value = []
   counts.value = null
   nextCursor.value = null
-  partial.value = false
   detail.value = null
   me.value = null
   repos.value = []
@@ -532,23 +539,38 @@ function stopSession(): void {
   paletteOpen.value = false
 }
 
+function gateStatus(status: AuthStatusResponse): AuthStatusResponse {
+  return {
+    ...status, github_connected: false, auth_mode: 'unconfigured', login: null,
+    csrf_token: status.authenticated ? status.csrf_token : null,
+    sync_in_progress: false, last_sync_at: null, sync_error: null, rate_budget: null,
+    coverage_complete: false, coverage_issues: [], coverage_omitted: 0,
+  }
+}
+
 // Callers must have checked that the response is still current.
-function applyStatus(status: AuthStatusResponse): void {
+function applyStatus(status: AuthStatusResponse, currentEvent = true): void {
+  clearTimeout(initialSyncTimer)
+  statusError.value = null
+  statusRetryDelay = 6000
   const wasPending = initialSyncPending.value
-  setCsrfToken(status.csrf_token ?? null)
-  authStatus.value = status
+  const wasSyncing = authStatus.value?.sync_in_progress ?? false
+  const eventWasSyncing = syncEvent.value !== null && ACTIVE_PHASES.has(syncEvent.value.phase)
+  authStatus.value = isGated(status) ? gateStatus(status) : status
+  setCsrfToken(authStatus.value.csrf_token ?? null)
   initialSyncError.value = null
   if (isGated(status)) {
     if (active) stopSession()
     return
   }
   if (!active) startSession()
-  if (initialSyncPending.value) {
+  if ((status.sync_in_progress || (!currentEvent && eventWasSyncing)) && !status.demo_mode) {
     initialSyncTimer = setTimeout(refreshStatus, 3000)
-  } else if (wasPending) {
+  } else if (wasSyncing || eventWasSyncing) {
     syncEvent.value = null
+    // A concurrent list request may have started before this pass finished.
     refreshAll(false)
-    void loadRepos()
+    if (wasPending) void loadRepos()
   }
 }
 
@@ -573,10 +595,10 @@ function handleUnauthorized(): void {
   stopSession()
   if (status.local_auth_required) {
     setCsrfToken(null)
-    authStatus.value = { ...status, authenticated: false, csrf_token: null }
+    authStatus.value = gateStatus({ ...status, authenticated: false })
     authError.value = 'Your session expired. Sign in again.'
   } else {
-    authStatus.value = { ...status, demo_mode: false, github_connected: false }
+    authStatus.value = gateStatus({ ...status, demo_mode: false })
     authError.value = 'GitHub access was rejected. Connect again.'
   }
 }
@@ -678,10 +700,10 @@ async function endSession(run: () => Promise<unknown>, failure: string, purge: b
         // Storage may be unavailable.
       }
     }
+    authStatus.value = null
     await resetWorkspace()
     authError.value = null
     oauthError.value = null
-    authStatus.value = null
     await loadAuth()
   } catch {
     accountError.value = failure
@@ -805,17 +827,25 @@ onBeforeUnmount(() => {
           <WlButton size="sm" @click="loadList(true)">Retry</WlButton>
         </div>
         <div v-if="actionError" class="banner" role="alert">✕ {{ actionError }}</div>
+        <div v-if="statusError" class="banner" role="alert">
+          {{ statusError }}
+          <WlButton size="sm" @click="refreshStatus()">Retry</WlButton>
+        </div>
         <div v-if="initialSyncError" class="banner" role="alert">
           {{ initialSyncError }}
-          <WlButton size="sm" @click="refreshStatus">Retry</WlButton>
+          <WlButton size="sm" @click="refreshStatus()">Retry</WlButton>
         </div>
         <div v-else-if="initialSyncPending" class="banner" role="status" aria-busy="true">
           Syncing pull requests from GitHub…
         </div>
-        <div v-else-if="authStatus.sync_error && !authStatus.last_sync_at" class="banner" role="alert">
-          {{ authStatus.sync_error }}
+        <div v-if="authStatus.sync_error && authStatus.sync_error !== 'some GitHub data could not be read'" class="banner" role="alert">
+          Last sync: {{ authStatus.sync_error }}
         </div>
-        <div v-else-if="partial" class="banner" role="status">! Coverage is partial. Some repositories may be missing.</div>
+        <CoverageDiagnostics
+          v-if="!initialSyncPending && !authStatus.coverage_complete && (authStatus.last_sync_at || authStatus.coverage_issues?.length || authStatus.coverage_omitted)"
+          :issues="authStatus.coverage_issues ?? []"
+          :omitted="authStatus.coverage_omitted ?? 0"
+        />
 
         <div v-if="loading || (initialSyncPending && !items.length)" class="pad" aria-busy="true" aria-label="Loading pull requests">
           <WlSkeleton v-for="n in 8" :key="n" height="32px" />

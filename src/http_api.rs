@@ -298,6 +298,10 @@ fn routes() -> Router<AppState> {
         .route("/api/v1/auth/disconnect", post(disconnect))
         .route("/api/v1/me", get(me))
         .route("/api/v1/scopes", get(scopes))
+        .route(
+            "/api/v1/scopes/select",
+            get(list_selected_scopes).post(select_scopes),
+        )
         .route("/api/v1/scopes/{repo_id}", patch(update_scope))
         .route("/api/v1/prs", get(list_prs))
         .route("/api/v1/prs/{id}", get(pr_detail))
@@ -381,7 +385,9 @@ fn route_label<B>(request: &axum::http::Request<B>) -> RouteLabel {
         Some("/api/v1/prs/{id}/timeline") => RouteLabel::PrTimeline,
         Some("/api/v1/prs/{id}/checks") => RouteLabel::PrChecks,
         Some("/api/v1/analytics") => RouteLabel::Analytics,
-        Some("/api/v1/scopes" | "/api/v1/scopes/{repo_id}") => RouteLabel::Scopes,
+        Some("/api/v1/scopes" | "/api/v1/scopes/select" | "/api/v1/scopes/{repo_id}") => {
+            RouteLabel::Scopes
+        }
         Some("/api/v1/me") => RouteLabel::Me,
         Some("/api/v1/sync") => RouteLabel::Sync,
         Some("/api/v1/preferences") => RouteLabel::Preferences,
@@ -750,6 +756,8 @@ async fn status_response(
         local_auth_required: local_auth_required(state),
         authenticated,
         github_connected: false,
+        repository_mode: "automatic".to_owned(),
+        selection_generation: 0,
         github_app_configured: services.github_app.is_some(),
         github_manifest_available: false,
         github_manifest_registered: false,
@@ -775,12 +783,21 @@ async fn status_response(
         return Ok(status);
     }
     if !state.demo_mode {
-        let record = storage::load_encrypted_credentials(&state.pool, &state.account_id)
-            .await
-            .map_err(internal)?;
-        if let Some(record) = record {
+        let connection: Option<(String, i64, String)> = sqlx::query_as(
+            "SELECT c.auth_mode, c.generation, a.repository_mode
+             FROM encrypted_credentials c JOIN accounts a ON c.account_id = a.id
+               AND a.connection_generation = c.generation
+             WHERE a.id = ?1",
+        )
+        .bind(&state.account_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?;
+        if let Some((auth_mode, generation, mode)) = connection {
+            status.repository_mode = mode;
+            status.selection_generation = generation;
             status.github_connected = true;
-            status.auth_mode = record.auth_mode;
+            status.auth_mode = auth_mode;
             // Sample before reading last_sync_at so completion cannot look like an idle first login.
             status.sync_in_progress = services
                 .sync
@@ -1203,6 +1220,15 @@ async fn scopes(State(state): State<AppState>) -> Result<Response, ApiError> {
     Ok(Json(scopes).into_response())
 }
 
+/// The stored selection for this account, sorted. The picker treats it as
+/// authoritative; a failed read is a 500, never an empty list.
+async fn list_selected_scopes(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let ids = storage::list_selected_repository_ids(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)?;
+    Ok(Json(ids).into_response())
+}
+
 /// Maps a storage "row was written" flag to the API response.
 fn written(found: bool) -> Result<Json<Value>, ApiError> {
     if found {
@@ -1210,6 +1236,64 @@ fn written(found: bool) -> Result<Json<Value>, ApiError> {
     } else {
         Err(ApiError::NotFound)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectScopesRequest {
+    generation: i64,
+    mode: String,
+    repo_ids: Vec<String>,
+}
+
+async fn select_scopes(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    Extension(hub): Extension<SessionHub>,
+    Extension(session): Extension<SessionContext>,
+    payload: Payload<SelectScopesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let request = body(payload)?;
+    if state.demo_mode
+        || !matches!(request.mode.as_str(), "automatic" | "selected")
+        || (request.mode == "automatic") != request.repo_ids.is_empty()
+    {
+        return Err(ApiError::BadRequest);
+    }
+
+    let _connect = hub.connect_lock.lock().await;
+    let _selection = match &services.sync {
+        Some(sync) => Some(
+            sync.selection_guard(request.generation)
+                .await
+                .ok_or(ApiError::Conflict)?,
+        ),
+        None => None,
+    };
+    if connection_generation(&state).await? != request.generation {
+        return Err(ApiError::Conflict);
+    }
+    // A logout can win the connection lock after middleware validated the cookie.
+    if local_auth_required(&state) {
+        let active = session.0.as_ref().ok_or(ApiError::Unauthorized)?;
+        if hub.mark() != active.revocation_mark || Utc::now() >= active.expires_at {
+            return Err(ApiError::Conflict);
+        }
+    }
+    if !storage::select_repositories(
+        &state.pool,
+        &state.account_id,
+        request.generation,
+        &request.mode,
+        &request.repo_ids,
+    )
+    .await
+    .map_err(internal)?
+    {
+        return Err(ApiError::BadRequest);
+    }
+    start_sync(&services).await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn update_scope(

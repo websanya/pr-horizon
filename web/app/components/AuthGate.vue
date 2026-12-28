@@ -23,12 +23,15 @@ const emit = defineEmits<{
 const password = ref('')
 const token = ref('')
 const confirmingForget = ref(false)
+const manifestStep = ref(false)
+const verificationOpened = ref(false)
 
 const locked = computed(() => props.status.local_auth_required && !props.status.authenticated)
 const onboarding = computed(() => !locked.value && !props.status.github_connected && !props.status.demo_mode)
 const appReady = computed(() => props.status.github_app_configured && props.status.master_key_configured)
 const manifestSaved = computed(() => props.status.local_auth_required && props.status.authenticated && !props.status.demo_mode && !props.status.github_connected && props.status.github_manifest_registered === true)
 const manifestReady = computed(() => props.status.authenticated && props.status.github_manifest_available === true && !props.status.github_app_configured && !props.status.github_manifest_registered)
+watch(manifestReady, (ready) => { if (!ready) { manifestStep.value = false; verificationOpened.value = false } })
 const manifestProblem = computed(() => {
   switch (props.status.github_manifest_problem) {
     case 'missing_key': return 'The master key is missing. Restore the original PR_HORIZON_MASTER_KEY to use this registration.'
@@ -105,6 +108,15 @@ function submitToken(): void {
       </form>
     </section>
 
+    <section v-else-if="onboarding && manifestStep" class="card" aria-labelledby="verify-title">
+      <h2 id="verify-title">Set up GitHub App</h2>
+      <p>1. Verify access on GitHub. Confirm access if prompted, then return here. Do not fill in the manual app form.</p>
+      <a href="https://github.com/settings/apps/new" target="_blank" rel="noopener noreferrer" @click="verificationOpened = true" @auxclick.middle="verificationOpened = true">Verify access on GitHub</a>
+      <p>2. Continue with the manifest to create your private app. If GitHub shows an empty form, return here, verify access and continue again.</p>
+      <WlButton :disabled="busy || !verificationOpened" :loading="busy" @click="verificationOpened && emit('manifest-start')">Continue with manifest</WlButton>
+      <WlButton :disabled="busy" @click="manifestStep = false; verificationOpened = false">Cancel</WlButton>
+    </section>
+
     <template v-else-if="onboarding">
       <p class="lead">Connect GitHub to load your pull requests.</p>
       <div class="cards">
@@ -118,7 +130,7 @@ function submitToken(): void {
           <p v-else-if="installUrl">Install the app on your repositories, then connect your GitHub account.</p>
           <p v-if="!appReady" class="note">Setup requires <code>PR_HORIZON_MASTER_KEY</code>, <code>PR_HORIZON_PUBLIC_ORIGIN</code> and local password login configured on the server.</p>
           <p v-if="manifestSaved && status.github_manifest_problem" role="status">{{ manifestProblem }}</p>
-          <WlButton v-if="manifestReady" class="cta" :loading="busy" :disabled="busy" @click="emit('manifest-start')">
+          <WlButton v-if="manifestReady" class="cta" :loading="busy" :disabled="busy" @click="manifestStep = true">
             Set up GitHub App
           </WlButton>
           <a v-if="installUrl" :href="installUrl">Install or manage GitHub App</a>

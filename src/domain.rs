@@ -593,6 +593,8 @@ pub struct AuthStatusResponse {
     pub local_auth_required: bool,
     pub authenticated: bool,
     pub github_connected: bool,
+    pub repository_mode: String,
+    pub selection_generation: i64,
     pub github_app_configured: bool,
     pub github_manifest_available: bool,
     pub github_manifest_registered: bool,

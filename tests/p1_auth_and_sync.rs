@@ -599,6 +599,8 @@ async fn oauth_pkce_exchange_refresh_and_revocation_purge() {
     assert_eq!(refreshed.refresh_token.as_deref(), Some("ghr_second"));
     assert!(count(&fx.pool, "SELECT COUNT(*) FROM repositories").await > 0);
 
+    opt_in_automatic(&app, &[]).await;
+    sync.run_once().await.unwrap();
     phase.store(REFRESH_REVOKED, Ordering::SeqCst);
     sqlx::query("UPDATE encrypted_credentials SET access_expires_at = ?1")
         .bind(Utc::now() - TimeDelta::hours(1))
@@ -712,7 +714,16 @@ async fn local_login_first_sync_and_no_restart_after_success() {
     assert_eq!(body["sync_in_progress"], true);
     assert!(body["last_sync_at"].is_null());
 
-    // The queued pass runs and records the first sync.
+    // Discovery alone cannot count as a completed sync, even after a fresh login.
+    sync.run_once().await.unwrap();
+    let (_, _, status) = call(&app, "GET", "/api/v1/auth/status", &cookie, None).await;
+    assert_eq!(status["repository_mode"], "pending");
+    assert!(status["last_sync_at"].is_null());
+    let auth = [
+        cookie[0],
+        ("x-csrf-token", status["csrf_token"].as_str().unwrap()),
+    ];
+    opt_in_automatic(&app, &auth).await;
     sync.run_once().await.unwrap();
     let (status, _, body) = call(&app, "GET", "/api/v1/auth/status", &cookie, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -757,6 +768,7 @@ async fn pat_onboarding_full_sync_and_reconciliation() {
         .await
         .unwrap();
     let sync = coordinator(&fx.pool, &server, key, None);
+    opt_in_automatic(&app, &[]).await;
     sync.run_once().await.unwrap();
 
     let maintained = list(&app, "view=maintainer").await;
@@ -967,6 +979,7 @@ async fn sso_partial_discovery_skips_etag_and_purge() {
     let token = Some(json!({ "token": "ghp_test" }));
     let (status, _, _) = call(&app, "POST", "/api/v1/auth/pat", &[], token).await;
     assert_eq!(status, StatusCode::OK);
+    opt_in_automatic(&app, &[]).await;
     sync.run_once().await.unwrap();
     assert_eq!(count(&fx.pool, APP_ROWS).await, 1);
 
@@ -1431,6 +1444,7 @@ async fn missing_default_branch_preserves_dependencies_and_forces_rediscovery() 
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    opt_in_automatic(&app, &[]).await;
     sync.run_once().await.unwrap();
     let before = list(&app, "view=maintainer").await;
     assert_eq!(by_number(&before, 2)["dependency_count"], 1);
@@ -1472,4 +1486,178 @@ async fn missing_default_branch_preserves_dependencies_and_forces_rediscovery() 
             .filter(|r| r.url.path() == "/user/repos")
             .all(|r| !r.headers.contains_key("if-none-match"))
     );
+}
+
+async fn opt_in_automatic(app: &Router, headers: &[(&str, &str)]) {
+    let (_, _, status) = call(app, "GET", "/api/v1/auth/status", headers, None).await;
+    let generation = status["selection_generation"]
+        .as_u64()
+        .expect("selection_generation in auth/status");
+    let (code, _, _) = call(
+        app,
+        "POST",
+        "/api/v1/scopes/select",
+        headers,
+        Some(json!({
+            "generation": generation,
+            "mode": "automatic",
+            "repo_ids": [],
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn scopes_select_validation_scoping_and_stale_generation() {
+    let fx = fixture().await;
+    let server = MockServer::start().await;
+    FakeGitHub::mount(&server).await;
+    let key = master_key();
+    let services = P1Services {
+        master_key: Some(key.clone()),
+        github_client: Some(client(&server)),
+        ..P1Services::default()
+    };
+    let sync = coordinator(&fx.pool, &server, key, None);
+    let app = router(
+        &fx.pool,
+        false,
+        P1Services {
+            sync: Some(sync.clone()),
+            ..services
+        },
+    );
+
+    // Onboarding: PAT account starts in pending repository mode.
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/pat",
+        &[],
+        Some(json!({ "token": "ghp_test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, _, public) = call(&app, "GET", "/api/v1/auth/status", &[], None).await;
+    assert_eq!(public["repository_mode"], "pending");
+    let generation = public["selection_generation"]
+        .as_u64()
+        .expect("selection_generation");
+
+    // First pass while pending: repo discovery only, nothing synced.
+    sync.run_once().await.unwrap();
+    let (_, _, body) = call(&app, "GET", "/api/v1/auth/status", &[], None).await;
+    assert!(body["last_sync_at"].is_null());
+    assert_eq!(list(&app, "view=maintainer").await.len(), 0);
+
+    assert_eq!(
+        count(&fx.pool, "SELECT COUNT(*) FROM pull_requests").await,
+        0
+    );
+    assert_eq!(
+        count(
+            &fx.pool,
+            "SELECT COUNT(*) FROM repo_scopes WHERE included = 1"
+        )
+        .await,
+        0
+    );
+    for req in server.received_requests().await.unwrap() {
+        assert_ne!(req.url.path(), "/search/issues");
+        if req.url.path() == "/graphql" {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(!payload["query"].as_str().unwrap().contains("pullRequests"));
+        }
+    }
+
+    // selected mode rejects empty and unknown repo ids.
+    let (code, _, body) = call(
+        &app,
+        "POST",
+        "/api/v1/scopes/select",
+        &[],
+        Some(json!({ "generation": generation, "mode": "selected", "repo_ids": [] })),
+    )
+    .await;
+    assert!(code.is_client_error(), "empty repo_ids: {body}");
+
+    let (code, _, body) = call(
+        &app,
+        "POST",
+        "/api/v1/scopes/select",
+        &[],
+        Some(json!({ "generation": generation, "mode": "selected", "repo_ids": ["R_nope"] })),
+    )
+    .await;
+    assert!(code.is_client_error(), "unknown repo id: {body}");
+
+    // Opt in to R_app.
+    let (code, _, body) = call(
+        &app,
+        "POST",
+        "/api/v1/scopes/select",
+        &[],
+        Some(json!({ "generation": generation, "mode": "selected", "repo_ids": ["R_app"] })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (_, _, public) = call(&app, "GET", "/api/v1/auth/status", &[], None).await;
+    assert_eq!(public["repository_mode"], "selected");
+
+    let (code, _, ids) = call(&app, "GET", "/api/v1/scopes/select", &[], None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(ids, json!(["R_app"]));
+
+    // Rerun: both queues sync, scoped to R_app only.
+    let before = server.received_requests().await.unwrap().len();
+    sync.run_once().await.unwrap();
+    let (_, _, body) = call(&app, "GET", "/api/v1/auth/status", &[], None).await;
+    assert!(!body["last_sync_at"].is_null());
+
+    let maintained = list(&app, "view=maintainer").await;
+    let authored = list(&app, "view=authored").await;
+    assert_eq!(maintained.len(), 2);
+    assert_eq!(authored.len(), 1);
+    for pr in maintained.iter().chain(authored.iter()) {
+        assert_eq!(pr["repo_id"], "R_app");
+    }
+
+    // The viewer identity probe is allowed, but no global authored query.
+    let requests = server.received_requests().await.unwrap();
+    let mut scoped = 0;
+    for request in &requests[before..] {
+        assert_ne!(request.url.path(), "/search/issues");
+        if request.url.path() != "/graphql" {
+            continue;
+        }
+        let payload: Value = serde_json::from_slice(&request.body).unwrap();
+        let query = payload["query"].as_str().unwrap_or_default();
+        if query.contains("pullRequests") {
+            assert_eq!(payload["variables"]["name"], "app");
+            scoped += 1;
+        }
+    }
+    assert_eq!(scoped, 2);
+
+    // Generation rotated by the select: the old one is stale and rejected.
+    let (code, _, body) = call(
+        &app,
+        "POST",
+        "/api/v1/scopes/select",
+        &[],
+        Some(json!({ "generation": generation, "mode": "automatic", "repo_ids": [] })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    let (code, _, _) = call(&app,"POST","/api/v1/scopes/select",&[],
+        Some(json!({"generation":public["selection_generation"],"mode":"selected","repo_ids":["R_lib"]}))).await;
+    assert_eq!(code, StatusCode::OK);
+    sync.run_once().await.unwrap();
+    assert_eq!(
+        count(&fx.pool, "SELECT COUNT(*) FROM pull_requests").await,
+        0
+    );
+    assert_eq!(list(&app, "view=authored").await.len(), 0);
 }

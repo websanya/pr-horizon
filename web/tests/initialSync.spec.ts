@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AuthGate from '../app/components/AuthGate.vue'
 import AppHeader from '../app/components/AppHeader.vue'
 import CoverageDiagnostics from '../app/components/CoverageDiagnostics.vue'
+import RepositoryOnboarding from '../app/components/RepositoryOnboarding.vue'
 import Index from '../app/pages/index.vue'
 import type { AuthStatusResponse, SyncStatusEvent } from '../app/types/api'
 
@@ -84,6 +85,61 @@ afterEach(() => {
 })
 
 describe('initial GitHub sync', () => {
+  it('waits for repository discovery before starting the dashboard', async () => {
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ repository_mode: 'pending', selection_generation: 1, sync_in_progress: true }))
+      .mockResolvedValue(status({ repository_mode: 'pending', selection_generation: 1, sync_in_progress: false }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.findComponent(RepositoryOnboarding).exists()).toBe(true)
+    expect(wrapper.findComponent(AppHeader).exists()).toBe(false)
+    expect(api.listPrs).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(3000)
+    await settle()
+    expect(wrapper.findComponent(RepositoryOnboarding).props('syncing')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('returns to login when the session expires during repository discovery', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ repository_mode: 'pending', selection_generation: 1, sync_in_progress: true }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.findComponent(RepositoryOnboarding).exists()).toBe(true)
+    api.unauthorized?.()
+    await settle()
+    expect(wrapper.findComponent(RepositoryOnboarding).exists()).toBe(false)
+    expect(wrapper.findComponent(AuthGate).props('status').authenticated).toBe(false)
+    const calls = api.getAuthStatus.mock.calls.length
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(api.getAuthStatus.mock.calls.length).toBe(calls)
+    wrapper.unmount()
+  })
+
+  it('starts the dashboard only after a repository choice is reflected in status', async () => {
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ repository_mode: 'pending', selection_generation: 2, sync_in_progress: false }))
+      .mockResolvedValue(status({ repository_mode: 'selected', selection_generation: 3, sync_in_progress: true }))
+    const wrapper = render()
+    await settle()
+    wrapper.findComponent(RepositoryOnboarding).vm.$emit('saved')
+    await settle()
+    expect(wrapper.findComponent(RepositoryOnboarding).exists()).toBe(false)
+    expect(wrapper.findComponent(AppHeader).exists()).toBe(true)
+    expect(api.listPrs).toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('retries failed discovery through the sync endpoint', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ repository_mode: 'pending', selection_generation: 1, sync_in_progress: false, sync_error: 'Discovery failed' }))
+    const wrapper = render()
+    await settle()
+    wrapper.findComponent(RepositoryOnboarding).vm.$emit('retry')
+    await settle()
+    expect(api.triggerSync).toHaveBeenCalledTimes(1)
+    expect(api.listPrs).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('shows the automatic sync without any SSE event and never posts one', async () => {
     const wrapper = render()
     await settle()

@@ -438,6 +438,7 @@ pub async fn clear_credentials_mark_reauth_if_generation(
 async fn delete_github_data(conn: &mut SqliteConnection, account_id: &str) -> Result<()> {
     for sql in [
         "DELETE FROM repositories WHERE account_id = ?1",
+        "DELETE FROM selected_repositories WHERE account_id = ?1",
         "DELETE FROM sync_cursors WHERE account_id = ?1",
         "DELETE FROM http_etags WHERE account_id = ?1",
         "DELETE FROM rate_budgets WHERE account_id = ?1",
@@ -465,7 +466,7 @@ async fn disconnect_account(
         "UPDATE accounts SET github_node_id = '', login = '', name = NULL, avatar_url = NULL,
            auth_mode = 'unconfigured', coverage_complete = 0, last_sync_at = NULL,
            credential_ref = NULL, connection_generation = connection_generation + 1,
-           bootstrap_suppressed = ?2
+           bootstrap_suppressed = ?2, repository_mode = 'pending'
          WHERE id = ?1",
     )
     .bind(account_id)
@@ -495,6 +496,7 @@ pub async fn connect_github_account(
             .bind(account_id)
             .fetch_optional(&mut *tx)
             .await?;
+    let same_viewer = previous.as_ref().and_then(Option::as_deref) == Some(viewer_id);
     if previous.flatten().is_some_and(|old| old != viewer_id) {
         delete_github_data(&mut tx, account_id).await?;
     }
@@ -506,15 +508,16 @@ pub async fn connect_github_account(
     let generation: i64 = sqlx::query_scalar(
         "INSERT INTO accounts (id, github_node_id, login, name, avatar_url, auth_mode,
            created_at, connection_generation, coverage_complete, last_sync_at,
-           bootstrap_suppressed)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, NULL, ?8)
+           bootstrap_suppressed, repository_mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, NULL, ?8, 'pending')
          ON CONFLICT(id) DO UPDATE SET
            github_node_id = excluded.github_node_id, login = excluded.login,
            name = excluded.name, avatar_url = excluded.avatar_url,
            auth_mode = excluded.auth_mode,
            connection_generation = connection_generation + 1,
            coverage_complete = 0, last_sync_at = NULL,
-           bootstrap_suppressed = ?8
+           bootstrap_suppressed = ?8,
+           repository_mode = CASE WHEN ?9 THEN accounts.repository_mode ELSE 'pending' END
          RETURNING connection_generation",
     )
     .bind(account_id)
@@ -525,6 +528,7 @@ pub async fn connect_github_account(
     .bind(&cred.auth_mode)
     .bind(now)
     .bind(bootstrap_suppressed)
+    .bind(same_viewer)
     .fetch_one(&mut *tx)
     .await?;
     write_credentials(&mut tx, account_id, cred, generation).await?;
@@ -936,6 +940,7 @@ async fn write_repo_and_scope(
     viewer_login: &str,
     repo: &DiscoveredRepoInput,
     choice: ScopeChoice,
+    automatic: bool,
     now: DateTime<Utc>,
 ) -> Result<()> {
     release_full_name(conn, account_id, repo).await?;
@@ -967,13 +972,18 @@ async fn write_repo_and_scope(
 
     let (manual, write_opt_in) = choice;
     let owned = repo.owner.eq_ignore_ascii_case(viewer_login);
-    let (included, reason) = resolve_scope(repo.permission, owned, write_opt_in, manual);
+    let (included, reason) = if automatic || manual == Some(true) {
+        resolve_scope(repo.permission, owned, write_opt_in, manual)
+    } else {
+        (false, crate::domain::ScopeReason::Excluded)
+    };
     sqlx::query(
         "INSERT INTO repo_scopes (account_id, repo_id, included, reason, manual_override,
            write_opt_in, permission_evidence, checked_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(account_id, repo_id) DO UPDATE SET
            included = excluded.included, reason = excluded.reason,
+           manual_override = excluded.manual_override,
            permission_evidence = excluded.permission_evidence,
            checked_at = excluded.checked_at",
     )
@@ -1005,7 +1015,9 @@ async fn purge_missing_repos(
            AND EXISTS (SELECT 1 FROM pull_requests p
              JOIN pr_roles x ON x.account_id = p.account_id AND x.pr_id = p.id
              WHERE p.account_id = r.account_id AND p.base_repo_id = r.id
-               AND x.role = 'authored'))",
+               AND x.role = 'authored')
+           AND NOT EXISTS (SELECT 1 FROM selected_repositories chosen
+             WHERE chosen.account_id = r.account_id AND chosen.repo_id = r.id))",
     )
     .bind(account_id)
     .fetch_all(&mut *conn)
@@ -1019,6 +1031,16 @@ async fn purge_missing_repos(
         sqlx::query(
             "UPDATE repositories SET missing_discovery_count = missing_discovery_count + 1
              WHERE account_id = ?1 AND id = ?2",
+        )
+        .bind(account_id)
+        .bind(&id)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE repo_scopes SET included = 0, reason = 'excluded'
+             WHERE account_id = ?1 AND repo_id = ?2
+               AND EXISTS (SELECT 1 FROM selected_repositories chosen
+                 WHERE chosen.account_id = repo_scopes.account_id AND chosen.repo_id = repo_scopes.repo_id)",
         )
         .bind(account_id)
         .bind(&id)
@@ -1047,6 +1069,11 @@ async fn write_discovered_repos(
     discovery_complete: bool,
     now: DateTime<Utc>,
 ) -> Result<usize> {
+    let automatic: bool =
+        sqlx::query_scalar("SELECT repository_mode = 'automatic' FROM accounts WHERE id = ?1")
+            .bind(account_id)
+            .fetch_one(&mut *conn)
+            .await?;
     let mut existing: HashMap<String, ScopeChoice> = HashMap::new();
     let rows = sqlx::query(
         "SELECT repo_id, manual_override, write_opt_in FROM repo_scopes WHERE account_id = ?1",
@@ -1061,13 +1088,24 @@ async fn write_discovered_repos(
         );
     }
 
+    let selected: HashSet<String> =
+        sqlx::query_scalar("SELECT repo_id FROM selected_repositories WHERE account_id = ?1")
+            .bind(account_id)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+
     // A fresh REST response supersedes branch metadata, including on partial discovery.
     // Repositories absent from this pass must not supply a stale branch to the graph.
     sqlx::query("UPDATE repositories SET default_branch = NULL WHERE account_id = ?1 AND default_branch IS NOT NULL")
         .bind(account_id).execute(&mut *conn).await?;
     for repo in repos {
-        let choice = existing.get(&repo.id).copied().unwrap_or((None, false));
-        write_repo_and_scope(conn, account_id, viewer_login, repo, choice, now).await?;
+        let mut choice = existing.get(&repo.id).copied().unwrap_or((None, false));
+        if !automatic {
+            choice.0 = selected.contains(&repo.id).then_some(true);
+        }
+        write_repo_and_scope(conn, account_id, viewer_login, repo, choice, automatic, now).await?;
     }
 
     if discovery_complete {

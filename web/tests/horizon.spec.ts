@@ -247,6 +247,14 @@ describe('usePrApi auth', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/auth/github/manifest/start', expect.objectContaining({ method: 'POST', headers: { 'X-CSRF-Token': 'abc' } }))
   })
 
+  it('submits repository selection with CSRF protection', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true })
+    vi.stubGlobal('$fetch', fetchMock)
+    setCsrfToken('abc')
+    await usePrApi().selectScopes({ generation: 3, mode: 'selected', repo_ids: ['1'] })
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/scopes/select', expect.objectContaining({ method: 'POST', headers: { 'X-CSRF-Token': 'abc' }, body: { generation: 3, mode: 'selected', repo_ids: ['1'] } }))
+  })
+
   it('forgets the local registration with CSRF protection', async () => {
     const fetchMock = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('$fetch', fetchMock)
@@ -308,6 +316,13 @@ describe('AuthGate', () => {
     expect(wrapper.text()).not.toContain('Actions (optional)')
     expect(wrapper.get('a').attributes('href')).toBe('https://github.com/apps/pr-horizon/installations/new')
     await wrapper.findAll('button').find((b) => b.text() === 'Set up GitHub App')!.trigger('click')
+    expect(wrapper.emitted('manifest-start')).toBeUndefined()
+    const verify = wrapper.get('a[href="https://github.com/settings/apps/new"]')
+    expect(verify.attributes('target')).toBe('_blank')
+    expect(verify.attributes('rel')).toBe('noopener noreferrer')
+    verify.element.addEventListener('click', (event) => event.preventDefault())
+    await verify.trigger('click')
+    await wrapper.findAll('button').find((b) => b.text() === 'Continue with manifest')!.trigger('click')
     expect(wrapper.emitted('manifest-start')).toHaveLength(1)
     await wrapper.setProps({ status: authStatus({ authenticated: false, github_connected: false, github_app_configured: false, github_manifest_available: true, github_app_install_url: 'https://github.com/apps/pr-horizon/installations/new' }) })
     expect(wrapper.text()).not.toContain('Set up GitHub App')
@@ -319,6 +334,27 @@ describe('AuthGate', () => {
     expect(wrapper.text()).toContain('Connect GitHub App')
     expect(wrapper.text()).not.toContain('Set up GitHub App')
     expect(wrapper.find('a').exists()).toBe(false)
+  })
+
+  it('can cancel GitHub access verification without starting registration', async () => {
+    const wrapper = render(authStatus({ github_connected: false, github_app_configured: false, github_manifest_available: true }))
+    await wrapper.findAll('button').find((b) => b.text() === 'Set up GitHub App')!.trigger('click')
+    const next = wrapper.findAll('button').find((b) => b.text() === 'Continue with manifest')!
+    expect(next.attributes('disabled')).toBeDefined()
+    await wrapper.findAll('button').find((b) => b.text() === 'Cancel')!.trigger('click')
+    expect(wrapper.text()).toContain('Set up GitHub App')
+    expect(wrapper.emitted('manifest-start')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('allows continuing after opening the verification link with the middle mouse button', async () => {
+    const wrapper = render(authStatus({ github_connected: false, github_app_configured: false, github_manifest_available: true }))
+    await wrapper.findAll('button').find((b) => b.text() === 'Set up GitHub App')!.trigger('click')
+    const verify = wrapper.get('a[href="https://github.com/settings/apps/new"]')
+    verify.element.addEventListener('auxclick', (event) => event.preventDefault())
+    await verify.trigger('auxclick', { button: 1 })
+    expect(wrapper.findAll('button').find((b) => b.text() === 'Continue with manifest')!.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
   })
 
   it.each([

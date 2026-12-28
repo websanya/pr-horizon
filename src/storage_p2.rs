@@ -57,7 +57,8 @@ pub async fn list_prs_needing_artifact_refresh(
          LEFT JOIN repo_scopes s ON s.account_id = r.account_id AND s.repo_id = r.id
          WHERE p.account_id = ?1 AND p.state = 'open' AND p.head_sha IS NOT NULL
            AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM pr_roles x
-                WHERE x.account_id = p.account_id AND x.pr_id = p.id AND x.role = 'authored'))
+                WHERE x.account_id = p.account_id AND x.pr_id = p.id AND x.role = 'authored'
+                  AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic')))
            AND (p.artifact_checked_at IS NULL
                 OR julianday(p.artifact_checked_at) < julianday(p.updated_at)
                 OR julianday(p.artifact_checked_at) < julianday(?2))

@@ -29,9 +29,10 @@ macro_rules! visible_pr {
     () => {
         "EXISTS (SELECT 1 FROM pr_roles x
            WHERE x.account_id = p.account_id AND x.pr_id = p.id
-             AND (x.role = 'authored' OR EXISTS (SELECT 1 FROM repo_scopes s
+             AND (EXISTS (SELECT 1 FROM repo_scopes s
                WHERE s.account_id = p.account_id AND s.repo_id = p.base_repo_id
-                 AND s.included = 1)))"
+                 AND s.included = 1) OR (x.role = 'authored' AND EXISTS
+                 (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))))"
     };
 }
 
@@ -164,7 +165,9 @@ pub async fn get_me(pool: &SqlitePool, account_id: &str) -> Result<Option<MeResp
                AND p.state = 'open') AS maintainer_open,
            (SELECT COUNT(*) FROM pr_roles x
               JOIN pull_requests p ON p.account_id = x.account_id AND p.id = x.pr_id
-             WHERE x.account_id = a.id AND x.role = 'authored' AND p.state = 'open') AS authored_open
+             WHERE x.account_id = a.id AND x.role = 'authored' AND p.state = 'open'
+               AND (a.repository_mode = 'automatic' OR EXISTS (SELECT 1 FROM repo_scopes s
+                    WHERE s.account_id = p.account_id AND s.repo_id = p.base_repo_id AND s.included = 1))) AS authored_open
          FROM accounts a WHERE a.id = ?1",
     )
     .bind(account_id)
@@ -228,14 +231,14 @@ pub async fn update_scope(
     repo_id: &str,
     req: &UpdateScopeRequest,
 ) -> Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let row = sqlx::query(
         "SELECT r.permission, (r.owner = a.login AND r.owner_type = 'user') AS owned,
                 s.manual_override, s.write_opt_in
          FROM repositories r
          JOIN accounts a ON a.id = r.account_id
          JOIN repo_scopes s ON s.account_id = r.account_id AND s.repo_id = r.id
-         WHERE r.account_id = ?1 AND r.id = ?2",
+         WHERE r.account_id = ?1 AND r.id = ?2 AND a.repository_mode = 'automatic'",
     )
     .bind(account_id)
     .bind(repo_id)
@@ -332,13 +335,13 @@ const BASE_PRS_SQL: &str = concat!(
     base_prs_select!(),
     "WHERE p.account_id = ?1
   AND (?2 IS NULL OR p.state IN (?2, 'open'))
-  AND (?3 IS NULL OR p.id = ?3)"
+  AND (?3 IS NULL OR p.id = ?3) AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))"
 );
 
 /// Full rows of one result page. Binds: `?1` account, `?2` JSON array of ids.
 const BASE_PRS_BY_IDS_SQL: &str = concat!(
     base_prs_select!(),
-    "WHERE p.account_id = ?1 AND p.id IN (SELECT value FROM json_each(?2))"
+    "WHERE p.account_id = ?1 AND p.id IN (SELECT value FROM json_each(?2)) AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))"
 );
 
 /// Only the columns that counting, filtering and ordering need.
@@ -379,13 +382,13 @@ LEFT JOIN local_preferences lp ON lp.account_id = p.account_id AND lp.pr_id = p.
 /// Compact rows when only open pull requests are requested. Binds: `?1` account.
 const BASE_LIST_OPEN_SQL: &str = concat!(
     base_list_select!(),
-    "WHERE p.account_id = ?1 AND p.state = 'open'"
+    "WHERE p.account_id = ?1 AND p.state = 'open' AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))"
 );
 
 /// Compact rows of another state plus open ones. Binds: `?1` account, `?2` state.
 const BASE_LIST_SQL: &str = concat!(
     base_list_select!(),
-    "WHERE p.account_id = ?1 AND p.state IN (?2, 'open')"
+    "WHERE p.account_id = ?1 AND p.state IN (?2, 'open') AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))"
 );
 
 const ROLES_SQL: &str = "
@@ -448,7 +451,7 @@ const EDGE_META_SQL: &str = "
 SELECT p.id, p.state, COALESCE(s.included, 0)
 FROM pull_requests p
 LEFT JOIN repo_scopes s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
-WHERE p.account_id = ?1
+WHERE p.account_id = ?1 AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))
 ";
 
 /// Columns of a full check row.
@@ -2578,3 +2581,7 @@ pub use p1::*;
 #[path = "storage_p2.rs"]
 mod p2;
 pub use p2::*;
+
+#[path = "storage_selection.rs"]
+mod selection;
+pub use selection::*;

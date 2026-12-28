@@ -61,6 +61,8 @@ struct Inner {
     interval: Duration,
     artifacts_enabled: bool,
     running: AtomicBool,
+    /// Serialize selection changes with credential rotation and the complete sync pass.
+    selection: Mutex<()>,
     stopping: AtomicBool,
     pending: AtomicBool,
     notify: Notify,
@@ -127,6 +129,7 @@ struct Pass {
     token: Zeroizing<String>,
     /// Connection generation of the credentials this pass runs with.
     generation: i64,
+    mode: String,
     budget: RateBudgetView,
     complete: bool,
     report: CoverageReport,
@@ -210,6 +213,7 @@ impl SyncCoordinator {
                 interval,
                 artifacts_enabled,
                 running: AtomicBool::new(false),
+                selection: Mutex::new(()),
                 stopping: AtomicBool::new(false),
                 pending: AtomicBool::new(false),
                 notify: Notify::new(),
@@ -219,6 +223,25 @@ impl SyncCoordinator {
                 artifacts_backoff_until: Mutex::new(None),
             }),
         }
+    }
+
+    pub(crate) async fn selection_guard(
+        &self,
+        generation: i64,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.inner.selection.try_lock().ok()?;
+        // Never advance the generation over an unsaved refresh token.
+        if self
+            .inner
+            .pending_rotation
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            return None;
+        }
+        Some(guard)
     }
 
     /// Returns immediately and coalesces concurrent triggers.
@@ -279,6 +302,7 @@ impl SyncCoordinator {
             ));
         }
         let _guard = RunningGuard(&self.inner.running);
+        let _selection = self.inner.selection.lock().await;
         self.inner.pending.store(false, Ordering::Release);
         let inner = &self.inner;
 
@@ -304,7 +328,13 @@ impl SyncCoordinator {
             return Ok(done);
         }
 
+        let Some(mode) =
+            storage::repository_mode(&inner.pool, &inner.account_id, record.generation).await?
+        else {
+            return Ok(event("cancelled", 0, None, false, None));
+        };
         let mut pass = Pass {
+            mode,
             token: Zeroizing::new(String::new()),
             generation: record.generation,
             budget,
@@ -364,6 +394,12 @@ impl SyncCoordinator {
                     return Ok(self.cancelled(&pass));
                 }
                 ("backoff", SyncOutcome::Partial, pass.backoff.take(), false)
+            }
+            Ok(()) if pass.mode == "pending" && pass.complete => {
+                self.clear_error().await;
+                let ready = event("repositories", 0, None, false, None);
+                self.emit(&ready);
+                return Ok(ready);
             }
             Ok(()) if pass.complete => ("done", SyncOutcome::Ok, None, false),
             Ok(()) => (
@@ -469,7 +505,7 @@ impl SyncCoordinator {
         };
         let now = Utc::now();
         // Failed and interrupted passes drop coverage but keep the last sync time.
-        let succeeded = matches!(phase, "done" | "partial");
+        let succeeded = pass.mode != "pending" && matches!(phase, "done" | "partial");
         if !revoked {
             let written = storage::update_account_sync_status_guarded(
                 &inner.pool,
@@ -950,9 +986,41 @@ impl SyncCoordinator {
         self.persist_budget(pass, &budget).await?;
 
         self.discover(pass, &viewer.login).await?;
+        // The worker is also started by login, the timer and manual refresh.
+        // None of those paths may import a PR until the first choice is saved.
+        if pass.mode == "pending" {
+            return Ok(());
+        }
 
         let closed_since = Utc::now() - TimeDelta::days(CLOSED_WINDOW_DAYS);
         let mut repos = self.included_repos().await?;
+        let allowed: Option<HashSet<String>> = match pass.mode.as_str() {
+            "automatic" => None,
+            "selected" => {
+                let unavailable: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM selected_repositories chosen
+                     LEFT JOIN repo_scopes s ON chosen.account_id = s.account_id AND chosen.repo_id = s.repo_id
+                     LEFT JOIN repositories r ON chosen.account_id = r.account_id AND chosen.repo_id = r.id
+                     WHERE chosen.account_id = ?1 AND (coalesce(s.included, 0) = 0
+                        OR r.id IS NULL OR r.missing_discovery_count > 0))",
+                )
+                .bind(&inner.account_id)
+                .fetch_one(&inner.pool)
+                .await?;
+                if repos.is_empty() || unavailable {
+                    pass.complete = false;
+                    pass.report.add(
+                        "Repositories",
+                        None,
+                        None,
+                        None,
+                        "One or more selected repositories are unavailable.",
+                    );
+                }
+                Some(repos.iter().map(|(id, _, _, _)| id.clone()).collect())
+            }
+            _ => return Err(PassError::Config("Unknown repository selection")),
+        };
         let total = u64::try_from(repos.len()).unwrap_or(u64::MAX);
         pass.total = Some(total);
         // Resume where the previous pass stopped, so tail repositories are not starved.
@@ -970,26 +1038,31 @@ impl SyncCoordinator {
             return Ok(());
         }
         self.ensure_current(pass).await?;
-        missing.extend(storage::list_open_authored_pr_ids(&inner.pool, &inner.account_id).await?);
-        let authored = inner
-            .github
-            .fetch_authored_prs(&pass.token, &viewer.id, closed_since)
-            .await;
-        match authored {
-            Ok(result) => {
-                self.persist_budget(pass, &result.rate_budget).await?;
-                self.ensure_current(pass).await?;
-                pass.complete &= result.complete;
-                pass.report.extend(result.report);
-                seen.extend(result.items.iter().map(|item| item.pr.id.clone()));
-                self.store_external(pass, result.items).await?;
-            }
-            Err(error) if is_fatal(&error) => return Err(error.into()),
-            Err(error) => {
-                tracing::warn!(%error, "authored pull request sync failed");
-                pass.report
-                    .add("My PRs", None, None, None, error.coverage_reason());
-                pass.complete = false;
+        // A selected repository scan already records both roles. Never fetch
+        // account-wide authored PRs or search results in that mode.
+        if allowed.is_none() {
+            missing
+                .extend(storage::list_open_authored_pr_ids(&inner.pool, &inner.account_id).await?);
+            let authored = inner
+                .github
+                .fetch_authored_prs(&pass.token, &viewer.id, closed_since)
+                .await;
+            match authored {
+                Ok(result) => {
+                    self.persist_budget(pass, &result.rate_budget).await?;
+                    self.ensure_current(pass).await?;
+                    pass.complete &= result.complete;
+                    pass.report.extend(result.report);
+                    seen.extend(result.items.iter().map(|item| item.pr.id.clone()));
+                    self.store_external(pass, result.items).await?;
+                }
+                Err(error) if is_fatal(&error) => return Err(error.into()),
+                Err(error) => {
+                    tracing::warn!(%error, "authored pull request sync failed");
+                    pass.report
+                        .add("My PRs", None, None, None, error.coverage_reason());
+                    pass.complete = false;
+                }
             }
         }
         let mut consecutive_forbidden: u32 = 0;
@@ -1083,8 +1156,20 @@ impl SyncCoordinator {
                     self.ensure_current(pass).await?;
                     pass.complete &= result.complete;
                     pass.report.extend(result.report);
+                    // A reconciled PR may have moved outside the selection.
+                    let mut items = result.items;
+                    let mut removed = result.revoked_or_missing_ids;
+                    if let Some(ids) = &allowed {
+                        items.retain(|item| {
+                            let keep = ids.contains(&item.repo.id);
+                            if !keep {
+                                removed.push(item.pr.id.clone());
+                            }
+                            keep
+                        });
+                    }
                     // A PR still open here was beyond a scan bound.
-                    for item in &result.items {
+                    for item in &items {
                         if item.pr.state == PrState::Open {
                             pass.complete = false;
                             pass.report.add(
@@ -1096,8 +1181,8 @@ impl SyncCoordinator {
                             );
                         }
                     }
-                    self.store_external(pass, result.items).await?;
-                    for id in &result.revoked_or_missing_ids {
+                    self.store_external(pass, items).await?;
+                    for id in &removed {
                         let written = storage::delete_pr_guarded(
                             &inner.pool,
                             &inner.account_id,

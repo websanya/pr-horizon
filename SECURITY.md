@@ -10,7 +10,7 @@ A useful report includes the affected commit, steps to reproduce, the expected i
 
 ## Supported versions
 
-Security fixes apply to the latest `0.4.x` release and the default branch.
+Security fixes apply to the latest `0.5.x` release and the default branch.
 
 ## Scope and design boundaries
 
@@ -19,6 +19,7 @@ Security fixes apply to the latest `0.4.x` release and the default branch.
 - P0 runs a synthetic demo by default. It needs no GitHub token and contains no real repository data.
 - Secrets must never be committed to the repository, baked into images, written to logs, or exposed to the browser.
 - The server binds to loopback by default. Exposure on any other address requires local authentication and an HTTPS reverse proxy.
+- Discovery can store metadata about repositories outside a saved selection. In selected mode, PR Horizon reads pull requests only for the chosen repositories and skips the account-wide author search.
 - The local database can hold private repository metadata once live access exists. Restrict access to the data volume and its backups.
 
 ## If a secret is exposed

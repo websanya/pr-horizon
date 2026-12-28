@@ -77,7 +77,7 @@ const rate = computed<string | null>(() => {
 
     <div class="status">
       <WlPill v-if="me" tone="neutral">{{ me.login }} · {{ me.auth_mode }}</WlPill>
-      <WlPill v-if="me" tone="neutral">{{ me.coverage_complete ? 'Full coverage' : 'Partial coverage' }}</WlPill>
+      <WlPill v-if="me" tone="neutral">{{ (authStatus?.coverage_complete ?? me.coverage_complete) ? 'Full coverage' : 'Partial coverage' }}</WlPill>
       <WlPill v-if="rate" tone="neutral">{{ rate }}</WlPill>
       <span role="status" aria-live="polite">
         <template v-if="syncing">↻ Syncing<template v-if="syncPhase">: {{ syncPhase }}</template></template>

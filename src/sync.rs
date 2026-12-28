@@ -20,7 +20,7 @@ use tokio::time::MissedTickBehavior;
 use zeroize::Zeroizing;
 
 use crate::auth::{EncryptedBlob, MasterKey, StoredCredentials};
-use crate::domain::{PrState, RateBudgetView, SyncStatusEvent};
+use crate::domain::{CoverageReport, PrState, RateBudgetView, SyncStatusEvent};
 use crate::github::{
     ExternalPr, GitHubAppConfig, GitHubClient, GitHubError, PrArtifactsFetch, RepoDiscoveryResult,
     empty_budget, graphql_budget_low, is_fatal, merge_budget,
@@ -43,6 +43,13 @@ const ARTIFACT_STALE_MINUTES: i64 = 30;
 const ARTIFACT_PR_TIMEOUT: Duration = Duration::from_secs(15);
 const REST_BUDGET_RESERVE: i64 = 200;
 
+#[derive(Clone)]
+struct SyncFailure {
+    generation: i64,
+    message: String,
+    report: CoverageReport,
+}
+
 struct Inner {
     pool: SqlitePool,
     account_id: String,
@@ -58,7 +65,7 @@ struct Inner {
     pending: AtomicBool,
     notify: Notify,
     /// The message of the last pass and the connection generation it belongs to.
-    last_error: Mutex<Option<(i64, String)>>,
+    last_error: Mutex<Option<SyncFailure>>,
     /// Refreshed credentials that could not be saved yet, with their generation.
     pending_rotation: Mutex<Option<(i64, EncryptedCredentialRecord)>>,
     /// Index of the repository the next pass starts with.
@@ -122,6 +129,7 @@ struct Pass {
     generation: i64,
     budget: RateBudgetView,
     complete: bool,
+    report: CoverageReport,
     processed: u64,
     total: Option<u64>,
     /// Set when the pass stopped early to back off; holds the status message.
@@ -231,11 +239,23 @@ impl SyncCoordinator {
     }
 
     pub async fn last_error(&self) -> Option<String> {
-        let (generation, message) = self.inner.last_error.lock().await.clone()?;
-        let current = storage::get_connection_generation(&self.inner.pool, &self.inner.account_id)
+        self.last_diagnostics(&self.inner.account_id)
+            .await
+            .map(|(message, _)| message)
+    }
+
+    pub(crate) async fn last_diagnostics(
+        &self,
+        account_id: &str,
+    ) -> Option<(String, CoverageReport)> {
+        if self.inner.account_id != account_id {
+            return None;
+        }
+        let failure = self.inner.last_error.lock().await.clone()?;
+        let current = storage::get_connection_generation(&self.inner.pool, account_id)
             .await
             .ok()?;
-        (generation == current).then_some(message)
+        (failure.generation == current).then_some((failure.message, failure.report))
     }
 
     pub async fn clear_error(&self) {
@@ -289,6 +309,7 @@ impl SyncCoordinator {
             generation: record.generation,
             budget,
             complete: true,
+            report: CoverageReport::default(),
             processed: 0,
             total: None,
             backoff: None,
@@ -418,9 +439,12 @@ impl SyncCoordinator {
                 Some("GitHub App credentials were rejected; check the app settings".to_owned()),
                 true,
             ),
-            Err(PassError::GitHub(error)) => {
-                ("error", SyncOutcome::Error, Some(error.to_string()), true)
-            }
+            Err(PassError::GitHub(error)) => (
+                "error",
+                SyncOutcome::Error,
+                Some(error.coverage_reason()),
+                true,
+            ),
             Err(PassError::Config(text)) => {
                 ("error", SyncOutcome::Error, Some(text.to_owned()), true)
             }
@@ -478,10 +502,32 @@ impl SyncCoordinator {
             return Ok(self.cancelled(&pass));
         }
 
+        if phase == "backoff" {
+            pass.report.add(
+                "Rate limit",
+                None,
+                None,
+                None,
+                format!(
+                    "Sync paused after {} of {} repositories.",
+                    pass.processed,
+                    pass.total
+                        .map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string())
+                ),
+            );
+        }
         inner.metrics.record_sync(outcome);
         // `generation`, not `pass.generation`: revocation has already advanced it, and that
         // message must stay visible.
-        *inner.last_error.lock().await = message.as_ref().map(|m| (generation, m.clone()));
+        *inner.last_error.lock().await = message.as_ref().map(|message| SyncFailure {
+            generation,
+            message: message.clone(),
+            report: if revoked {
+                CoverageReport::default()
+            } else {
+                pass.report
+            },
+        });
 
         let done = event(phase, pass.processed, pass.total, coverage, message);
         self.emit(&done);
@@ -707,6 +753,7 @@ impl SyncCoordinator {
             }
             RepoDiscoveryResult::Loaded {
                 repos,
+                report,
                 etag,
                 complete,
                 rate_budget,
@@ -727,6 +774,7 @@ impl SyncCoordinator {
                 .await?;
                 still_current(written.is_some())?;
                 pass.complete &= complete;
+                pass.report.extend(report);
             }
         }
         Ok(())
@@ -908,12 +956,15 @@ impl SyncCoordinator {
                 self.persist_budget(pass, &result.rate_budget).await?;
                 self.ensure_current(pass).await?;
                 pass.complete &= result.complete;
+                pass.report.extend(result.report);
                 seen.extend(result.items.iter().map(|item| item.pr.id.clone()));
                 self.store_external(pass, result.items).await?;
             }
             Err(error) if is_fatal(&error) => return Err(error.into()),
             Err(error) => {
                 tracing::warn!(%error, "authored pull request sync failed");
+                pass.report
+                    .add("My PRs", None, None, None, error.coverage_reason());
                 pass.complete = false;
             }
         }
@@ -952,12 +1003,20 @@ impl SyncCoordinator {
                     .await?;
                     still_current(written.is_some())?;
                     pass.complete &= result.complete;
+                    pass.report.extend(result.report);
                     seen.extend(result.prs.into_iter().map(|pr| pr.id));
                     missing.extend(open_before);
                 }
                 Err(error) if is_fatal(&error) => return Err(error.into()),
                 Err(error) => {
                     tracing::warn!(%error, "repository sync failed");
+                    pass.report.add(
+                        "Maintainer",
+                        Some(&format!("{owner}/{name}")),
+                        None,
+                        None,
+                        error.coverage_reason(),
+                    );
                     pass.complete = false;
                     if matches!(error, GitHubError::Forbidden) {
                         consecutive_forbidden = consecutive_forbidden.saturating_add(1);
@@ -998,11 +1057,20 @@ impl SyncCoordinator {
                     self.persist_budget(pass, &result.rate_budget).await?;
                     self.ensure_current(pass).await?;
                     pass.complete &= result.complete;
+                    pass.report.extend(result.report);
                     // A PR still open here was beyond a scan bound.
-                    pass.complete &= result
-                        .items
-                        .iter()
-                        .all(|item| item.pr.state != PrState::Open);
+                    for item in &result.items {
+                        if item.pr.state == PrState::Open {
+                            pass.complete = false;
+                            pass.report.add(
+                                "Reconciliation",
+                                Some(&item.repo.full_name),
+                                Some(item.pr.number),
+                                None,
+                                "An open pull request was missing from the queue scan.",
+                            );
+                        }
+                    }
                     self.store_external(pass, result.items).await?;
                     for id in &result.revoked_or_missing_ids {
                         let written = storage::delete_pr_guarded(
@@ -1018,6 +1086,8 @@ impl SyncCoordinator {
                 Err(error) if is_fatal(&error) => return Err(error.into()),
                 Err(error) => {
                     tracing::warn!(%error, "pull request reconciliation failed");
+                    pass.report
+                        .add("Reconciliation", None, None, None, error.coverage_reason());
                     pass.complete = false;
                 }
             }

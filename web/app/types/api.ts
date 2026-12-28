@@ -398,6 +398,15 @@ export interface RateBudgetView {
   updated_at: string
 }
 
+export interface CoverageIssue {
+  stage: string
+  repository: string | null
+  pr_number: number | null
+  field: string | null
+  reason: string
+  count: number
+}
+
 export interface AuthStatusResponse {
   demo_mode: boolean
   local_auth_required: boolean
@@ -413,6 +422,8 @@ export interface AuthStatusResponse {
   sync_in_progress: boolean
   rate_budget: RateBudgetView | null
   sync_error: string | null
+  coverage_issues?: CoverageIssue[]
+  coverage_omitted?: number
 }
 
 export interface PreferencesPayload {

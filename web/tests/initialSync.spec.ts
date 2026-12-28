@@ -2,7 +2,9 @@
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import AuthGate from '../app/components/AuthGate.vue'
 import AppHeader from '../app/components/AppHeader.vue'
+import CoverageDiagnostics from '../app/components/CoverageDiagnostics.vue'
 import Index from '../app/pages/index.vue'
 import type { AuthStatusResponse, SyncStatusEvent } from '../app/types/api'
 
@@ -177,5 +179,127 @@ describe('initial GitHub sync', () => {
     await settle()
     expect(api.triggerSync).toHaveBeenCalledTimes(1)
     wrapper.unmount()
+  })
+
+  it('refreshes coverage after a later sync even without an SSE completion event', async () => {
+    const issue = { stage: 'Maintainer · Closed', repository: 'octo/widgets', pr_number: 12, field: 'checks', reason: 'Incomplete checks.', count: 1 }
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ sync_in_progress: true, last_sync_at: '2026-12-27T00:00:00Z' }))
+      .mockResolvedValue(status({ sync_in_progress: false, last_sync_at: '2026-12-27T01:00:00Z', coverage_complete: false, coverage_issues: [issue], coverage_omitted: 2 }))
+    const wrapper = render()
+    await settle()
+    await vi.advanceTimersByTimeAsync(3000)
+    await settle()
+    expect(wrapper.findComponent(CoverageDiagnostics).props('issues')).toEqual([issue])
+    expect(wrapper.findComponent(CoverageDiagnostics).props('omitted')).toBe(2)
+    wrapper.unmount()
+  })
+
+  it('retries a failed status refresh and discards the old report after session expiry', async () => {
+    const issue = { stage: 'Repository discovery', repository: null, pr_number: null, field: null, reason: 'Access denied.', count: 1 }
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ sync_in_progress: false, last_sync_at: '2026-12-27T00:00:00Z', coverage_complete: false, coverage_issues: [issue] }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(status({ sync_in_progress: false, last_sync_at: '2026-12-27T00:00:00Z', coverage_complete: false }))
+    const wrapper = render()
+    await settle()
+    wrapper.findComponent(AppHeader).vm.$emit('account')
+    await settle()
+    expect(wrapper.text()).toContain('Could not refresh coverage status')
+    await vi.advanceTimersByTimeAsync(6000)
+    await settle()
+    expect(wrapper.text()).not.toContain('Could not refresh coverage status')
+    expect(wrapper.findComponent(CoverageDiagnostics).props('issues')).toEqual([])
+    api.unauthorized?.()
+    await settle()
+    expect(wrapper.findComponent(CoverageDiagnostics).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows the reason after a failed first pass', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ sync_in_progress: false, last_sync_at: null, coverage_complete: false, sync_error: 'GitHub rejected the token.' }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.text()).toContain('GitHub rejected the token.')
+    expect(wrapper.findComponent(CoverageDiagnostics).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows the reason for backoff after an earlier sync', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ sync_in_progress: false, last_sync_at: '2026-12-27T00:00:00Z', coverage_complete: false, sync_error: 'GitHub rate limit reached; retrying in 60s' }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.text()).toContain('GitHub rate limit reached; retrying in 60s')
+    expect(wrapper.findComponent(CoverageDiagnostics).exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('removes partial coverage after a full sync even if list refresh is delayed', async () => {
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ sync_in_progress: true, last_sync_at: '2026-12-27T00:00:00Z', coverage_complete: false }))
+      .mockResolvedValue(status({ sync_in_progress: false, last_sync_at: '2026-12-27T01:00:00Z', coverage_complete: true }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.findComponent(CoverageDiagnostics).exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(3000)
+    await settle()
+    expect(wrapper.findComponent(CoverageDiagnostics).exists()).toBe(false)
+    expect(wrapper.findComponent(AppHeader).props('authStatus').coverage_complete).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('clears private sync details from the login screen on a 401', async () => {
+    api.getAuthStatus.mockResolvedValue(status({
+      sync_in_progress: false, last_sync_at: '2026-12-27T00:00:00Z', coverage_complete: false,
+      sync_error: 'private error', coverage_omitted: 2,
+      coverage_issues: [{ stage: 'Maintainer', repository: 'octo/private', pr_number: 4, field: null, reason: 'Unreadable', count: 1 }],
+    }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.findComponent(CoverageDiagnostics).exists()).toBe(true)
+    api.unauthorized?.()
+    await settle()
+    expect(wrapper.findComponent(AuthGate).props('status')).toMatchObject({
+      login: null, csrf_token: null, last_sync_at: null,
+      coverage_issues: [], coverage_omitted: 0, sync_error: null,
+    })
+    wrapper.unmount()
+  })
+
+  it('keeps an active event that arrived during a status request', async () => {
+    const idle = status({ sync_in_progress: false, last_sync_at: '2026-12-27T00:00:00Z' })
+    let finish!: (value: AuthStatusResponse) => void
+    api.getAuthStatus.mockResolvedValueOnce(idle).mockReturnValueOnce(
+      new Promise<AuthStatusResponse>((resolve) => { finish = resolve }),
+    )
+    const wrapper = render()
+    await settle()
+    wrapper.findComponent(AppHeader).vm.$emit('account')
+    await settle()
+    FakeEventSource.instances[0]!.onmessage?.(new MessageEvent('message', { data: JSON.stringify(syncEvent()) }))
+    finish(idle)
+    await settle()
+    expect(wrapper.findComponent(AppHeader).props('syncing')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('hides the report until a sync has run', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ sync_in_progress: false, coverage_complete: false }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.findComponent(CoverageDiagnostics).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not expose sync errors or reports before login or GitHub connection', async () => {
+    for (const patch of [{ authenticated: false }, { authenticated: true, github_connected: false }]) {
+      api.getAuthStatus.mockResolvedValue(status({ ...patch, sync_in_progress: false, coverage_complete: false, sync_error: 'private error', coverage_issues: [{ stage: 'private stage', repository: null, pr_number: null, field: null, reason: 'private reason', count: 1 }] }))
+      const wrapper = render()
+      await settle()
+      expect(wrapper.findComponent(CoverageDiagnostics).exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('private error')
+      expect(wrapper.text()).not.toContain('private reason')
+      wrapper.unmount()
+    }
   })
 })

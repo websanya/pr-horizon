@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::domain::{
-    DependencyKind, IssueLinkKind, Mergeability, PrState, RateBudgetView, RepoPermission,
+    CoverageReport, DependencyKind, IssueLinkKind, Mergeability, PrState, RateBudgetView,
+    RepoPermission,
 };
 use crate::storage::{
     DiscoveredRepoInput, SyncedArtifactVersionInput, SyncedCheckInput, SyncedCommentInput,
@@ -235,6 +236,30 @@ pub enum GitHubError {
     Transport(String),
 }
 
+impl GitHubError {
+    pub(crate) fn coverage_reason(&self) -> String {
+        match self {
+            Self::Transport(_) => "GitHub request failed in transit.".to_owned(),
+            Self::GraphqlForbidden | Self::Forbidden => {
+                "GitHub denied access. Check the app permissions or token scope.".to_owned()
+            }
+            Self::NotFound => {
+                "GitHub could not find this resource or it is not visible to the connection."
+                    .to_owned()
+            }
+            Self::Unauthorized
+            | Self::RateLimited { .. }
+            | Self::RefreshRevoked
+            | Self::InvalidAppCredentials
+            | Self::Oversized
+            | Self::Status(_)
+            | Self::Schema
+            | Self::ForeignLink
+            | Self::BadUrl => self.to_string(),
+        }
+    }
+}
+
 /// Errors that make every further request pointless.
 pub(crate) fn is_fatal(error: &GitHubError) -> bool {
     matches!(
@@ -266,6 +291,7 @@ pub enum RepoDiscoveryResult {
     Loaded {
         repos: Vec<DiscoveredRepoInput>,
         etag: Option<String>,
+        report: CoverageReport,
         complete: bool,
         rate_budget: RateBudgetView,
     },
@@ -275,6 +301,7 @@ pub enum RepoDiscoveryResult {
 pub struct PrSyncResult {
     pub prs: Vec<SyncedPrInput>,
     pub complete: bool,
+    pub report: CoverageReport,
     pub rate_budget: RateBudgetView,
 }
 
@@ -289,6 +316,7 @@ pub struct ExternalPr {
 pub struct AuthoredSyncResult {
     pub items: Vec<ExternalPr>,
     pub complete: bool,
+    pub report: CoverageReport,
     pub rate_budget: RateBudgetView,
 }
 
@@ -297,7 +325,14 @@ pub struct ReconcileResult {
     pub items: Vec<ExternalPr>,
     pub revoked_or_missing_ids: Vec<String>,
     pub complete: bool,
+    pub report: CoverageReport,
     pub rate_budget: RateBudgetView,
+}
+
+impl ReconcileResult {
+    fn issue(&mut self, reason: &'static str) {
+        self.report.add("Reconciliation", None, None, None, reason);
+    }
 }
 
 /// Outcome of reading the artifact metadata of one pull request head.
@@ -590,6 +625,79 @@ struct GqlReply {
     data: Value,
     errors: Vec<GqlError>,
     budget: RateBudgetView,
+}
+
+// Never copy an error message or an arbitrary path into the report.
+const REPORT_FIELDS: &[&str] = &[
+    "pullRequests",
+    "repository",
+    "defaultBranchRef",
+    "headRef",
+    "headRepository",
+    "author",
+    "mergeQueueEntry",
+    "labels",
+    "latestReviews",
+    "reviewThreads",
+    "comments",
+    "closingIssuesReferences",
+    "commits",
+    "statusCheckRollup",
+    "contexts",
+    "checkSuite",
+    "reviewDecision",
+    "mergeable",
+    "changedFiles",
+    "additions",
+    "deletions",
+    "headRefOid",
+    "baseRefOid",
+];
+
+impl GqlReply {
+    fn record_errors(
+        &self,
+        report: &mut CoverageReport,
+        stage: &'static str,
+        repository: Option<&str>,
+    ) {
+        for error in self.errors.iter().filter(|e| !is_timeline_preview_error(e)) {
+            let path = error.path.as_deref().unwrap_or_default();
+            let (nodes, index) = match path {
+                [root, prs, nodes, index, ..] if prs == "pullRequests" && nodes == "nodes" => (
+                    root.as_str()
+                        .and_then(|key| self.data.get(key))
+                        .and_then(|v| v.pointer("/pullRequests/nodes")),
+                    index.as_u64(),
+                ),
+                [nodes, index, ..] if nodes == "nodes" => (self.data.get("nodes"), index.as_u64()),
+                _ => (None, None),
+            };
+            let pr = index
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| nodes?.get(i));
+            let repo = repository.or_else(|| pr?.pointer("/repository/nameWithOwner")?.as_str());
+            let number = pr.and_then(|p| p.get("number")).and_then(Value::as_i64);
+            let field = path
+                .iter()
+                .rev()
+                .filter_map(Value::as_str)
+                .find_map(|s| REPORT_FIELDS.iter().copied().find(|f| *f == s));
+            let reason = match error.kind.as_deref() {
+                Some("FORBIDDEN") => {
+                    "GitHub denied access (FORBIDDEN). Check the app permissions or token scope."
+                }
+                Some("NOT_FOUND") => {
+                    "GitHub could not find this resource or it is hidden (NOT_FOUND)."
+                }
+                Some("SERVICE_UNAVAILABLE" | "INTERNAL") => {
+                    "GitHub could not serve the query. Retry the sync later."
+                }
+                _ => "GitHub returned a GraphQL error for this query.",
+            };
+            report.add(stage, repo, number, field, reason);
+        }
+    }
 }
 
 fn gql_failure(errors: &[GqlError]) -> GitHubError {
@@ -1288,9 +1396,23 @@ fn event(
 
 struct MappedPr {
     pr: SyncedPrInput,
-    fully_read: bool,
+    incomplete_fields: Vec<(&'static str, String)>,
     cross_ref_pr_ids: HashSet<String>,
     has_invisible_cross_ref: bool,
+}
+
+impl MappedPr {
+    fn record_incomplete(&self, report: &mut CoverageReport, stage: &'static str, repo: &str) {
+        for (field, reason) in &self.incomplete_fields {
+            report.add(
+                stage,
+                Some(repo),
+                Some(self.pr.number),
+                Some(field),
+                reason.as_str(),
+            );
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1408,6 +1530,11 @@ fn map_pr(
         .into_iter()
         .next()
         .map(|c| c.commit);
+    let expected_checks = head_commit
+        .as_ref()
+        .and_then(|c| c.status_check_rollup.as_ref())
+        .and_then(|r| r.contexts.as_ref())
+        .and_then(|c| c.total_count);
     let (checks, observable, checks_partial) =
         map_checks(&pr_id, node.head_ref_oid.as_deref(), head_commit);
     let checks_observable = observable && commits_complete;
@@ -1547,12 +1674,32 @@ fn map_pr(
     }
 
     let role_authored = author_id == viewer_id;
-    let fully_read = labels_complete
-        && reviews_complete
-        && threads_complete
-        && issues_complete
-        && commits_complete
-        && !checks_partial;
+    let mut incomplete_fields = Vec::new();
+    for (field, complete) in [
+        ("labels", labels_complete),
+        ("latestReviews", reviews_complete),
+        ("reviewThreads", threads_complete),
+        ("closingIssuesReferences", issues_complete),
+        ("commits", commits_complete),
+    ] {
+        if !complete {
+            incomplete_fields.push((
+                field,
+                "Some entries were missing, unreadable or on another page.".to_owned(),
+            ));
+        }
+    }
+    if checks_partial {
+        let read = checks.len();
+        let reason = expected_checks.map_or_else(
+            || format!("Incomplete check results. Read {read} checks."),
+            |total| {
+                format!("Incomplete check results. Read {read} checks, GitHub reported {total}.")
+            },
+        );
+        incomplete_fields.push(("statusCheckRollup.contexts", reason));
+    }
+
     let pr = SyncedPrInput {
         id: pr_id,
         base_repo_id: repo_id.to_owned(),
@@ -1613,7 +1760,7 @@ fn map_pr(
     };
     MappedPr {
         pr,
-        fully_read,
+        incomplete_fields,
         cross_ref_pr_ids: timeline.cross_ref_pr_ids,
         has_invisible_cross_ref: timeline.has_invisible_cross_ref,
     }
@@ -1749,9 +1896,47 @@ fn add_branch_dependencies(
 struct Scan {
     /// Each node with whether GitHub failed to read its `headRef` and its cross-references.
     nodes: Vec<(PrNode, bool, bool)>,
-    complete: bool,
+    report: CoverageReport,
     total: Option<i64>,
     default_branch: Option<String>,
+}
+
+impl Scan {
+    fn connection(
+        &mut self,
+        reply: &mut GqlReply,
+        request: &ScanRequest<'_>,
+    ) -> Result<Conn<Value>, GitHubError> {
+        let Some(root) = reply
+            .data
+            .pointer_mut(request.root)
+            .filter(|r| !r.is_null())
+        else {
+            return Err(gql_failure(&reply.errors));
+        };
+        if let Some(expected) = request.expected_repo_id {
+            // The name may now belong to a different repository.
+            if root.get("id").and_then(Value::as_str) != Some(expected) {
+                return Err(GitHubError::NotFound);
+            }
+            self.default_branch = root
+                .pointer("/defaultBranchRef/name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        let connection = root
+            .get_mut("pullRequests")
+            .map(Value::take)
+            .filter(|c| !c.is_null());
+        let Some(connection) = connection else {
+            return Err(gql_failure(&reply.errors));
+        };
+        let connection: Conn<Value> =
+            serde_json::from_value(connection).map_err(|_| GitHubError::Schema)?;
+        self.total = connection.total_count.or(self.total);
+
+        Ok(connection)
+    }
 }
 
 struct ScanRequest<'a> {
@@ -2068,12 +2253,18 @@ impl GitHubClient {
         let mut repos = Vec::new();
         let mut new_etag = None;
         let mut budget = empty_budget();
-        let mut complete = true;
+        let mut report = CoverageReport::default();
         let mut pages = 0;
 
         while let Some(url) = next.take() {
             if pages >= MAX_REPO_PAGES {
-                complete = false;
+                report.add(
+                    "Repositories",
+                    None,
+                    None,
+                    None,
+                    "Reached the repository page limit.",
+                );
                 break;
             }
             let mut request = self.authorized(self.http.get(url), token)?;
@@ -2096,7 +2287,9 @@ impl GitHubClient {
             if status != StatusCode::OK {
                 return Err(GitHubError::Status(status.as_u16()));
             }
-            complete &= !sso_partial(&headers);
+            if sso_partial(&headers) {
+                report.add("Repositories",None,None,None,"GitHub reported partial SSO results. Authorize access for the affected organizations.");
+            }
             let bytes = read_bounded(response).await?;
             let page: Vec<RestRepo> = parse_json(&bytes)?;
             repos.extend(page.into_iter().map(DiscoveredRepoInput::from));
@@ -2116,15 +2309,23 @@ impl GitHubClient {
                     next = Some(link);
                 }
                 Ok(None) => {}
-                Err(()) => complete = false,
+                Err(()) => report.add(
+                    "Repositories",
+                    None,
+                    None,
+                    None,
+                    "Invalid pagination link in the repository list.",
+                ),
             }
         }
         // A first-page ETag says nothing about later pages. A full page is not cached either,
         // because a second page could appear without changing the first one.
+        let complete = report.is_empty();
         let cacheable = pages == 1 && complete && repos.len() < REPOS_PER_PAGE;
         Ok(RepoDiscoveryResult::Loaded {
             repos,
             etag: new_etag.filter(|_| cacheable),
+            report,
             complete,
             rate_budget: budget,
         })
@@ -2233,9 +2434,26 @@ impl GitHubClient {
         request: ScanRequest<'_>,
         budget: &mut RateBudgetView,
     ) -> Result<Scan, GitHubError> {
+        let stage = match (request.expected_repo_id.is_some(), request.since.is_some()) {
+            (true, false) => "Maintainer · open",
+            (true, true) => "Maintainer · history",
+            (false, false) => "My PRs · open",
+            (false, true) => "My PRs · history",
+        };
+        let full_name = request.expected_repo_id.map(|_| {
+            format!(
+                "{}/{}",
+                request.variables["owner"].as_str().unwrap_or_default(),
+                request.variables["name"].as_str().unwrap_or_default()
+            )
+        });
+        let repo = full_name.as_deref();
+        let issue = |report: &mut CoverageReport, reason: &str| {
+            report.add(stage, repo, None, Some("pullRequests"), reason);
+        };
         let mut scan = Scan {
             nodes: Vec::new(),
-            complete: true,
+            report: CoverageReport::default(),
             total: None,
             default_branch: None,
         };
@@ -2248,7 +2466,7 @@ impl GitHubClient {
         };
         for page in 0..request.max_pages {
             if graphql_budget_low(budget) {
-                scan.complete = false;
+                issue(&mut scan.report, "GraphQL budget reserve reached.");
                 break;
             }
             let mut variables = request.variables.clone();
@@ -2258,45 +2476,18 @@ impl GitHubClient {
                 .graphql_page(token, request.query, &mut variables, &mut size)
                 .await?;
             merge_budget(budget, &reply.budget);
-            scan.complete &= reply.errors.iter().all(is_timeline_preview_error);
+            reply.record_errors(&mut scan.report, stage, repo);
 
-            let Some(root) = reply
-                .data
-                .pointer_mut(request.root)
-                .filter(|r| !r.is_null())
-            else {
-                return Err(gql_failure(&reply.errors));
-            };
-            if let Some(expected) = request.expected_repo_id {
-                // The name may now belong to a different repository.
-                if root.get("id").and_then(Value::as_str) != Some(expected) {
-                    return Err(GitHubError::NotFound);
-                }
-                scan.default_branch = root
-                    .pointer("/defaultBranchRef/name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-            }
-            let connection = root
-                .get_mut("pullRequests")
-                .map(Value::take)
-                .filter(|c| !c.is_null());
-            let Some(connection) = connection else {
-                return Err(gql_failure(&reply.errors));
-            };
-            let connection: Conn<Value> =
-                serde_json::from_value(connection).map_err(|_| GitHubError::Schema)?;
-            scan.total = connection.total_count.or(scan.total);
-
+            let connection = scan.connection(&mut reply, &request)?;
             let mut reached_old = false;
             let Some(nodes) = connection.nodes else {
-                scan.complete = false;
+                issue(&mut scan.report, "Missing pull request list.");
                 break;
             };
             for (index, node) in nodes.into_iter().enumerate() {
                 let parsed = node.and_then(|n| serde_json::from_value::<PrNode>(n).ok());
                 let Some(mut node) = parsed else {
-                    scan.complete = false;
+                    issue(&mut scan.report, "Missing or unreadable pull request.");
                     continue;
                 };
                 if request.since.is_some_and(|since| node.updated_at < since) {
@@ -2310,14 +2501,21 @@ impl GitHubClient {
                 }
             }
             let Some(info) = connection.page_info else {
-                scan.complete = false;
+                issue(&mut scan.report, "GitHub did not return page information.");
                 break;
             };
             if reached_old || !info.has_next_page {
                 break;
             }
             if info.end_cursor.is_none() || page + 1 == request.max_pages {
-                scan.complete = false;
+                issue(
+                    &mut scan.report,
+                    if info.end_cursor.is_none() {
+                        "GitHub did not return the next page cursor."
+                    } else {
+                        "Reached the pull request page limit."
+                    },
+                );
                 break;
             }
             cursor = info.end_cursor;
@@ -2354,7 +2552,10 @@ impl GitHubClient {
                 &mut budget,
             )
             .await?;
-        let mut all_children_complete = true;
+        let open_complete = open.report.is_empty();
+        let mut report = open.report;
+        report.extend(closed.report);
+        let full_name = format!("{owner}/{name}");
         let mut cross_refs = HashMap::new();
         let mut invisible = HashSet::new();
         let mut prs: Vec<SyncedPrInput> = open
@@ -2370,7 +2571,12 @@ impl GitHubClient {
                     head_ref_errored,
                     xref_errored,
                 );
-                all_children_complete &= mapped.fully_read;
+                let stage = if mapped.pr.state == PrState::Open {
+                    "Maintainer · open"
+                } else {
+                    "Maintainer · history"
+                };
+                mapped.record_incomplete(&mut report, stage, &full_name);
                 if mapped.has_invisible_cross_ref {
                     invisible.insert(mapped.pr.id.clone());
                 }
@@ -2379,17 +2585,16 @@ impl GitHubClient {
             })
             .collect();
         if let Some(branch) = open.default_branch.as_deref() {
-            let full_name = format!("{owner}/{name}");
             add_branch_dependencies(
                 &mut prs,
                 &full_name,
                 branch,
                 &cross_refs,
                 &invisible,
-                open.complete,
+                open_complete,
             );
             // Closed history may exceed its bound; only the open scan decides parent edges.
-            if open.complete {
+            if open_complete {
                 for pr in &mut prs {
                     pr.replace_dependencies = true;
                 }
@@ -2397,7 +2602,8 @@ impl GitHubClient {
         }
         Ok(PrSyncResult {
             prs,
-            complete: open.complete && closed.complete && all_children_complete,
+            complete: report.is_empty(),
+            report,
             rate_budget: budget,
         })
     }
@@ -2411,6 +2617,53 @@ impl GitHubClient {
         check_status(response.status(), response.headers())?;
         let bytes = read_bounded(response).await?;
         parse_json(&bytes)
+    }
+
+    async fn compare_authored_counts(
+        &self,
+        token: &str,
+        fetched: usize,
+        expected: Option<i64>,
+        report: &mut CoverageReport,
+    ) -> Result<(), GitHubError> {
+        if let Some(total) = expected
+            && usize::try_from(total) != Ok(fetched)
+        {
+            report.add(
+                "My PRs · open",
+                None,
+                None,
+                Some("totalCount"),
+                format!("GraphQL reported {total} open pull requests, but returned {fetched}."),
+            );
+        }
+        match self.search_open_authored(token).await {
+            Ok(search) => {
+                if search.incomplete_results {
+                    report.add(
+                        "My PRs · open",
+                        None,
+                        None,
+                        Some("search"),
+                        "GitHub Search marked the results as incomplete.",
+                    );
+                }
+                if usize::try_from(search.total_count) != Ok(fetched) {
+                    report.add("My PRs · open",None,None,Some("search"),
+                        format!("GitHub Search reported {} open pull requests, GraphQL returned {fetched}.",search.total_count));
+                }
+            }
+            Err(error) if is_fatal(&error) => return Err(error),
+            Err(error) => report.add(
+                "My PRs · open",
+                None,
+                None,
+                Some("search"),
+                error.coverage_reason(),
+            ),
+        }
+
+        Ok(())
     }
 
     pub async fn fetch_authored_prs(
@@ -2443,22 +2696,10 @@ impl GitHubClient {
                 &mut budget,
             )
             .await?;
-        let mut complete = open.complete && closed.complete;
-
-        let fetched = i64::try_from(open.nodes.len()).ok();
-        complete &= open.total.is_none_or(|total| Some(total) == fetched);
-        match self.search_open_authored(token).await {
-            Ok(search) => {
-                complete &=
-                    !search.incomplete_results && i64::try_from(search.total_count).ok() == fetched;
-            }
-            Err(
-                error @ (GitHubError::Unauthorized
-                | GitHubError::RateLimited { .. }
-                | GitHubError::InvalidAppCredentials),
-            ) => return Err(error),
-            Err(_) => complete = false,
-        }
+        let mut report = open.report;
+        report.extend(closed.report);
+        self.compare_authored_counts(token, open.nodes.len(), open.total, &mut report)
+            .await?;
 
         let mut items = Vec::new();
         for (node, head_ref_errored, xref_errored) in open.nodes.into_iter().chain(closed.nodes) {
@@ -2466,7 +2707,13 @@ impl GitHubClient {
                 continue;
             }
             let Some(repo) = node.repository.as_ref().map(repo_input) else {
-                complete = false;
+                report.add(
+                    "My PRs",
+                    None,
+                    Some(node.number),
+                    Some("repository"),
+                    "Missing base repository.",
+                );
                 continue;
             };
             let mapped = map_pr(
@@ -2477,7 +2724,12 @@ impl GitHubClient {
                 head_ref_errored,
                 xref_errored,
             );
-            complete &= mapped.fully_read;
+            let stage = if mapped.pr.state == PrState::Open {
+                "My PRs · open"
+            } else {
+                "My PRs · history"
+            };
+            mapped.record_incomplete(&mut report, stage, &repo.full_name);
             items.push(ExternalPr {
                 repo,
                 pr: mapped.pr,
@@ -2485,7 +2737,8 @@ impl GitHubClient {
         }
         Ok(AuthoredSyncResult {
             items,
-            complete,
+            complete: report.is_empty(),
+            report,
             rate_budget: budget,
         })
     }
@@ -2499,28 +2752,29 @@ impl GitHubClient {
         let mut result = ReconcileResult {
             items: Vec::new(),
             revoked_or_missing_ids: Vec::new(),
+            report: CoverageReport::default(),
             complete: true,
             rate_budget: empty_budget(),
         };
         let mut requests_left = usize::MAX;
         for chunk in node_ids.chunks(NODE_CHUNK) {
             if graphql_budget_low(&result.rate_budget) {
-                result.complete = false;
+                result.issue("GraphQL budget reserve reached.");
                 break;
             }
             let mut reply = self
                 .graphql(token, NODES_QUERY, &json!({ "ids": chunk }))
                 .await?;
             merge_budget(&mut result.rate_budget, &reply.budget);
-            result.complete &= reply.errors.iter().all(is_timeline_preview_error);
+            reply.record_errors(&mut result.report, "Reconciliation", None);
             let xref_errored = xref_timeline_has_error(&reply.errors);
             let nodes = reply.data.get_mut("nodes").map(Value::take);
             let Some(Value::Array(nodes)) = nodes else {
-                result.complete = false;
+                result.issue("GitHub did not return the requested nodes.");
                 continue;
             };
             if nodes.len() != chunk.len() {
-                result.complete = false;
+                result.issue("GitHub returned an unexpected number of nodes.");
                 continue;
             }
             // Deletion is allowed only if every error is tied to one specific null node.
@@ -2538,20 +2792,20 @@ impl GitHubClient {
                     if unambiguous && has("NOT_FOUND") && !has("FORBIDDEN") {
                         result.revoked_or_missing_ids.push(id.clone());
                     } else {
-                        result.complete = false;
+                        result.issue("GitHub returned a null node without confirming removal.");
                     }
                     continue;
                 }
                 let Ok(mut node) = serde_json::from_value::<PrNode>(node) else {
-                    result.complete = false;
+                    result.issue("Unreadable pull request.");
                     continue;
                 };
                 if node.id != *id {
-                    result.complete = false;
+                    result.issue("GitHub returned a different node.");
                     continue;
                 }
                 let Some(repo) = node.repository.as_ref().map(repo_input) else {
-                    result.complete = false;
+                    result.issue("Missing base repository.");
                     continue;
                 };
                 self.expand_contexts(
@@ -2563,13 +2817,14 @@ impl GitHubClient {
                 .await?;
                 let errored = head_ref_has_error(&reply.errors, index);
                 let mapped = map_pr(node, &repo.id, viewer_id, false, errored, xref_errored);
-                result.complete &= mapped.fully_read;
+                mapped.record_incomplete(&mut result.report, "Reconciliation", &repo.full_name);
                 result.items.push(ExternalPr {
                     repo,
                     pr: mapped.pr,
                 });
             }
         }
+        result.complete = result.report.is_empty();
         Ok(result)
     }
 

@@ -410,6 +410,15 @@ impl Respond for FakeGitHub {
         match request.url.path() {
             "/graphql" => self.graphql(request),
             "/user/repos" => self.repos(request),
+            "/search/issues" => {
+                let total = if self.phase.load(Ordering::SeqCst) >= REPO_REVOKED {
+                    1
+                } else {
+                    2
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"total_count":total,"incomplete_results":false}))
+            }
             "/user" => ResponseTemplate::new(200).set_body_json(json!({
                 "id": 1, "node_id": "U_viewer", "login": "octo", "name": "Octo",
                 "avatar_url": "https://example/a.png"
@@ -933,7 +942,9 @@ async fn sso_partial_discovery_skips_etag_and_purge() {
     let server = MockServer::start().await;
     FakeGitHub::mount(&server).await;
     let key = master_key();
+    let sync = coordinator(&fx.pool, &server, key.clone(), None);
     let services = P1Services {
+        sync: Some(sync.clone()),
         master_key: Some(key.clone()),
         github_client: Some(client(&server)),
         ..P1Services::default()
@@ -943,7 +954,6 @@ async fn sso_partial_discovery_skips_etag_and_purge() {
     let token = Some(json!({ "token": "ghp_test" }));
     let (status, _, _) = call(&app, "POST", "/api/v1/auth/pat", &[], token).await;
     assert_eq!(status, StatusCode::OK);
-    let sync = coordinator(&fx.pool, &server, key, None);
     sync.run_once().await.unwrap();
     assert_eq!(count(&fx.pool, APP_ROWS).await, 1);
 
@@ -975,6 +985,100 @@ async fn sso_partial_discovery_skips_etag_and_purge() {
             .iter()
             .all(|r| !r.headers.contains_key("if-none-match"))
     );
+
+    let (_, _, status) = call(&app, "GET", "/api/v1/auth/status", &[], None).await;
+    assert_eq!(status["coverage_complete"], false);
+    let issue = &status["coverage_issues"][0];
+    assert_eq!(issue["stage"], "Repositories");
+    assert!(issue["reason"].as_str().unwrap().contains("SSO"));
+    assert_eq!(status["coverage_omitted"], 0);
+    let gated = router(
+        &fx.pool,
+        true,
+        P1Services {
+            sync: Some(sync.clone()),
+            ..P1Services::default()
+        },
+    );
+    let (_, _, public) = call(&gated, "GET", "/api/v1/auth/status", &[], None).await;
+    assert_eq!(public["coverage_issues"], json!([]));
+    assert!(public["sync_error"].is_null());
+
+    server.reset().await;
+    FakeGitHub::mount(&server).await;
+    sync.run_once().await.unwrap();
+    let (_, _, status) = call(&app, "GET", "/api/v1/auth/status", &[], None).await;
+    assert_eq!(status["coverage_complete"], true);
+    assert_eq!(status["coverage_issues"], json!([]));
+    assert!(sync.last_error().await.is_none());
+
+    // Disconnect without clearing the in-memory report. Its generation is no longer visible.
+    server.reset().await;
+    Mock::given(any())
+        .respond_with(SsoPartialGitHub(FakeGitHub {
+            base: server.uri(),
+            phase: Arc::new(AtomicU8::new(INITIAL)),
+            now: Utc::now(),
+        }))
+        .mount(&server)
+        .await;
+    sync.run_once().await.unwrap();
+    assert!(sync.last_error().await.is_some());
+    storage::purge_account_github_data(&fx.pool, ACCOUNT)
+        .await
+        .unwrap();
+    assert!(sync.last_error().await.is_none());
+}
+
+#[tokio::test]
+async fn coverage_reports_readable_context_without_raw_graphql_errors() {
+    let server = MockServer::start().await;
+    let fake = FakeGitHub {
+        base: server.uri(),
+        phase: Arc::new(AtomicU8::new(INITIAL)),
+        now: Utc::now(),
+    };
+    let since = fake.now - TimeDelta::days(30);
+    Mock::given(any())
+        .respond_with(move |req: &wiremock::Request| {
+            if req.url.path() == "/search/issues" {
+                return ResponseTemplate::new(200)
+                    .set_body_json(json!({"total_count":2,"incomplete_results":false}));
+            }
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let mut prs = vec![];
+            let mut errors = vec![];
+            if body["variables"]["states"][0] == "OPEN" {
+                let mut pr = fake.pr("PR_7", 7, "feature", "main", true);
+                pr["labels"]["pageInfo"]["hasNextPage"] = json!(true);
+                prs.push(pr);
+                for field in ["headRef", "timelineItems"] {
+                    errors.push(json!({"type":"FORBIDDEN", "message":"private payload",
+                    "path":["viewer","pullRequests","nodes",0,field,"private path"]}));
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({"data":{"viewer":{"pullRequests":{
+            "nodes":prs,"totalCount":prs.len(),"pageInfo":{"hasNextPage":false}
+        }}},"errors":errors}))
+        })
+        .mount(&server)
+        .await;
+    let result = client(&server)
+        .fetch_authored_prs("test", "U_viewer", since)
+        .await
+        .unwrap();
+    assert!(!result.complete);
+    let report = serde_json::to_value(result.report).unwrap();
+    assert!(!report.to_string().contains("private"));
+    let issues = report["coverage_issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 3);
+    assert_eq!(issues[0]["repository"], "other/public");
+    assert_eq!(issues[0]["pr_number"], 7);
+    assert_eq!(issues[0]["field"], "headRef");
+    assert!(issues[0]["reason"].as_str().unwrap().contains("FORBIDDEN"));
+    assert_eq!(issues[1]["field"], "search");
+    assert!(issues[1]["reason"].as_str().unwrap().contains("reported 2"));
+    assert_eq!(issues[2]["field"], "labels");
 }
 
 #[tokio::test]
@@ -1044,6 +1148,20 @@ async fn check_authored_history(page_error: Option<u16>, extra_requests: u64) {
     assert_eq!(res.items.len(), 129);
     assert_eq!(res.items.last().unwrap().pr.id, "PR_128");
     assert_eq!(res.complete, page_error.is_none());
+    if page_error.is_some() {
+        let report = serde_json::to_value(res.report).unwrap();
+        assert_eq!(
+            report["coverage_issues"][0]["field"],
+            "statusCheckRollup.contexts"
+        );
+        assert!(
+            report["coverage_issues"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("30 checks")
+        );
+        assert_eq!(report["coverage_omitted"], 97);
+    }
 }
 
 fn check_runs(ids: std::ops::RangeInclusive<i64>) -> Vec<Value> {

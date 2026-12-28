@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Added
+
+- Expand `Partial coverage` on the dashboard to see where the last GitHub sync fell short, with the repository, PR number and field when available
+
 ## [0.2.3] - 2026-12-28
 
 ### Fixed

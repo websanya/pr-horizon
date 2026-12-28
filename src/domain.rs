@@ -472,7 +472,122 @@ pub struct RateBudgetView {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+/// Upper bound on stored issues; beyond that only `coverage_omitted` grows.
+const COVERAGE_ISSUE_LIMIT: usize = 32;
+
+const REPO_OWNER_MAX: usize = 39;
+const REPO_NAME_MAX: usize = 100;
+
+/// One aggregated coverage problem. Never carries raw GitHub response text.
+#[derive(Clone, Serialize)]
+struct CoverageIssue {
+    pub stage: &'static str,
+    pub repository: Option<String>,
+    pub pr_number: Option<i64>,
+    pub field: Option<&'static str>,
+    pub reason: String,
+    pub count: u32,
+}
+
+/// Deduplicated, capped issues from the last sync pass. Flattens into
+/// `AuthStatusResponse` as `coverage_issues` / `coverage_omitted`.
+#[derive(Clone, Default, Serialize)]
+pub struct CoverageReport {
+    #[serde(rename = "coverage_issues")]
+    issues: Vec<CoverageIssue>,
+    #[serde(rename = "coverage_omitted")]
+    omitted: u32,
+}
+
+/// Redacted on purpose: logs and error paths see counts only.
+impl std::fmt::Debug for CoverageReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoverageReport")
+            .field("issues", &self.issues.len())
+            .field("omitted", &self.omitted)
+            .finish()
+    }
+}
+
+/// Normalizes `owner/repo` to a bounded, charset-checked display value.
+/// Anything else becomes `None`, so raw response text never reaches the report.
+fn normalize_repository(repository: Option<&str>) -> Option<String> {
+    let repository = repository?.trim();
+    let (owner, name) = repository.split_once('/')?;
+    let valid = |part: &str, max: usize| {
+        !part.is_empty()
+            && part.len() <= max
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (valid(owner, REPO_OWNER_MAX) && valid(name, REPO_NAME_MAX)).then(|| format!("{owner}/{name}"))
+}
+
+impl CoverageReport {
+    /// Aggregates one issue; duplicates merge via `count`, overflow counts `omitted`.
+    pub(crate) fn add(
+        &mut self,
+        stage: &'static str,
+        repository: Option<&str>,
+        pr_number: Option<i64>,
+        field: Option<&'static str>,
+        reason: impl Into<String>,
+    ) {
+        self.merge(CoverageIssue {
+            stage,
+            repository: normalize_repository(repository),
+            pr_number,
+            field,
+            reason: reason.into(),
+            count: 1,
+        });
+    }
+
+    /// Merges another report (e.g. from a `github.rs` result) into this one.
+    pub(crate) fn extend(&mut self, other: Self) {
+        for issue in other.issues {
+            self.merge(issue);
+        }
+        self.omitted = self.omitted.saturating_add(other.omitted);
+    }
+
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    fn merge(&mut self, issue: CoverageIssue) {
+        if let Some(stored) = self.issues.iter_mut().find(|stored| {
+            stored.stage == issue.stage
+                && stored.repository == issue.repository
+                && stored.pr_number == issue.pr_number
+                && stored.field == issue.field
+                && stored.reason == issue.reason
+        }) {
+            stored.count = stored.count.saturating_add(issue.count);
+            return;
+        }
+        if self.issues.len() < COVERAGE_ISSUE_LIMIT {
+            self.issues.push(issue);
+            return;
+        }
+        // A large history scan must not hide a later failure in a different stage.
+        let mut omitted = issue;
+        if !self.issues.iter().any(|i| i.stage == omitted.stage)
+            && let Some(index) = (1..self.issues.len()).rev().find(|&index| {
+                self.issues[..index]
+                    .iter()
+                    .any(|i| i.stage == self.issues[index].stage)
+            })
+        {
+            std::mem::swap(&mut self.issues[index], &mut omitted);
+        }
+        self.omitted = self.omitted.saturating_add(omitted.count);
+    }
+}
+
+#[derive(Clone, Serialize)]
 pub struct AuthStatusResponse {
     pub demo_mode: bool,
     pub local_auth_required: bool,
@@ -490,6 +605,8 @@ pub struct AuthStatusResponse {
     /// A sync pass is queued or running for the connected account.
     pub sync_in_progress: bool,
     pub sync_error: Option<String>,
+    #[serde(flatten)]
+    pub coverage: CoverageReport,
 }
 
 impl std::fmt::Debug for AuthStatusResponse {
@@ -536,4 +653,71 @@ impl std::fmt::Debug for PatSetupRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreferencesPayload {
     pub saved_views: serde_json::Value,
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::{COVERAGE_ISSUE_LIMIT, CoverageReport};
+
+    #[test]
+    fn coverage_report_is_bounded_and_deduplicated() {
+        let mut report = CoverageReport::default();
+        // Malformed or oversized repositories are dropped, never stored raw.
+        report.add("repo_prs", Some("owner/repo with spaces"), None, None, "a");
+        report.add(
+            "repo_prs",
+            Some(&format!("acme/{}", "w".repeat(200))),
+            None,
+            None,
+            "b",
+        );
+        report.add("repo_prs", Some("acme/widgets"), None, None, "c");
+        assert_eq!(report.issues.len(), 3);
+        assert_eq!(report.issues[0].repository, None);
+        assert_eq!(report.issues[1].repository, None);
+        assert_eq!(report.issues[2].repository.as_deref(), Some("acme/widgets"));
+
+        // Duplicates aggregate under one issue.
+        for _ in 0..50 {
+            report.add(
+                "repo_prs",
+                Some("acme/widgets"),
+                Some(7),
+                Some("state"),
+                "forbidden",
+            );
+        }
+        assert_eq!(report.issues.len(), 4);
+        assert_eq!(report.issues[3].count, 50);
+
+        // Cap: further issues only grow the omitted count.
+        for i in 0..(COVERAGE_ISSUE_LIMIT + 4) {
+            report.add("discovery", None, None, None, format!("reason-{i}"));
+        }
+        assert_eq!(report.issues.len(), COVERAGE_ISSUE_LIMIT);
+        assert_eq!(report.omitted, 8);
+
+        // extend() keeps the same bound.
+        let mut other = CoverageReport::default();
+        other.add("reconcile", None, None, None, "x-1");
+        other.add("reconcile", None, None, None, "x-1");
+        report.extend(other);
+        assert_eq!(report.issues.len(), COVERAGE_ISSUE_LIMIT);
+        assert_eq!(report.omitted, 9);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.stage == "reconcile" && i.count == 2)
+        );
+        report.add("Rate limit", None, None, None, "paused");
+        assert_eq!(report.omitted, 10);
+        assert!(report.issues.iter().any(|i| i.stage == "reconcile"));
+        assert!(report.issues.iter().any(|i| i.stage == "Rate limit"));
+
+        // Debug is redacted: counts only, never reasons or repos.
+        let debug = format!("{report:?}");
+        assert!(debug.contains("omitted"));
+        assert!(!debug.contains("reason-"));
+    }
 }

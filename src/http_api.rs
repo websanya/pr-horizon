@@ -751,6 +751,7 @@ async fn status_response(
         rate_budget: None,
         sync_in_progress: false,
         sync_error: None,
+        coverage: crate::domain::CoverageReport::default(),
     };
     if !authenticated {
         return Ok(status);
@@ -782,8 +783,13 @@ async fn status_response(
     status.rate_budget = storage::get_rate_budget(&state.pool, &state.account_id)
         .await
         .map_err(internal)?;
-    if let Some(sync) = &services.sync {
-        status.sync_error = sync.last_error().await;
+    if let Some(sync) = &services.sync
+        && let Some((message, report)) = sync.last_diagnostics(&state.account_id).await
+    {
+        status.sync_error = Some(message);
+        if status.github_connected && !status.coverage_complete {
+            status.coverage = report;
+        }
     }
     Ok(status)
 }

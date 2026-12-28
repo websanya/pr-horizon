@@ -10,11 +10,12 @@ A useful report includes the affected commit, steps to reproduce, the expected i
 
 ## Supported versions
 
-Security fixes apply to the latest `0.2.x` release and the default branch.
+Security fixes apply to the latest `0.4.x` release and the default branch.
 
 ## Scope and design boundaries
 
-- The MVP is read-only. It must not approve, comment on, merge, close, or rerun anything on GitHub. Any path that causes a GitHub write is a security defect.
+- Repository access is read-only. PR Horizon must never approve, comment on, merge, close, or rerun anything on GitHub.
+- A signed-in administrator can explicitly initiate registration of a private GitHub App. GitHub handles confirmation and installation. The server exchanges a single-use code and encrypts the OAuth client configuration under the external master key. It discards the app private key and webhook secret. Keep query strings out of proxy logs on all authentication routes.
 - P0 runs a synthetic demo by default. It needs no GitHub token and contains no real repository data.
 - Secrets must never be committed to the repository, baked into images, written to logs, or exposed to the browser.
 - The server binds to loopback by default. Exposure on any other address requires local authentication and an HTTPS reverse proxy.

@@ -11,6 +11,7 @@ import {
 } from '../utils/filters'
 import { loadSavedViews, SAVED_VIEWS_KEY, storeSavedViews } from '../utils/savedViews'
 import { parseSyncEvent } from '../utils/sync'
+import { isManifestRegisterUrl } from '../utils/githubManifest'
 import AccountDialog from '../components/AccountDialog.vue'
 import AppHeader from '../components/AppHeader.vue'
 import AuthGate from '../components/AuthGate.vue'
@@ -103,6 +104,9 @@ function isGated(status: AuthStatusResponse): boolean {
 const gated = computed(() => authStatus.value !== null && isGated(authStatus.value))
 
 const AUTH_ERRORS: Record<string, string> = {
+  manifest_failed: 'GitHub App registration failed. Check GitHub settings/apps for an app that may already have been created before trying again.',
+  manifest_expired: 'GitHub App registration expired. Start again.',
+  manifest_conflict: 'GitHub App registration conflicts with an existing app or connection. Check the current connection and try again.',
   access_denied: 'GitHub authorization was cancelled.',
   oauth_denied: 'GitHub authorization was cancelled.',
   invalid_state: 'The GitHub sign-in request expired. Start it again.',
@@ -545,6 +549,10 @@ function gateStatus(status: AuthStatusResponse): AuthStatusResponse {
     csrf_token: status.authenticated ? status.csrf_token : null,
     sync_in_progress: false, last_sync_at: null, sync_error: null, rate_budget: null,
     coverage_complete: false, coverage_issues: [], coverage_omitted: 0,
+    github_manifest_available: status.authenticated ? status.github_manifest_available : false,
+    github_app_install_url: status.authenticated ? status.github_app_install_url : null,
+    github_manifest_registered: status.authenticated ? status.github_manifest_registered : false,
+    github_manifest_problem: status.authenticated ? status.github_manifest_problem : null,
   }
 }
 
@@ -590,7 +598,7 @@ async function loadAuth(): Promise<void> {
 // Locks the UI locally instead of refetching, so a repeating 401 cannot restart the session in a loop.
 function handleUnauthorized(): void {
   const status = authStatus.value
-  if (!active || !status) return
+  if (!status || (!active && (!status.local_auth_required || !status.authenticated))) return
   authEpoch += 1
   stopSession()
   if (status.local_auth_required) {
@@ -670,6 +678,52 @@ async function handleConnectApp(): Promise<void> {
     if (auth !== authEpoch) return
     authError.value = failure
     await refreshStatus()
+  } finally {
+    authBusy.value = false
+  }
+}
+
+async function handleManifestStart(): Promise<void> {
+  const status = authStatus.value
+  if (authBusy.value || !status?.authenticated || !status.github_manifest_available || status.github_app_configured || status.github_manifest_registered) return
+  authBusy.value = true
+  authError.value = null
+  oauthError.value = null
+  const auth = authEpoch
+  const failure = 'Could not start GitHub App registration. Try again.'
+  try {
+    const response = await api.startGithubManifest()
+    if (auth !== authEpoch) return
+    if (isManifestRegisterUrl(response.registration_url)) window.location.assign(response.registration_url)
+    else authError.value = failure
+  } catch {
+    if (auth !== authEpoch) return
+    authError.value = failure
+    await refreshStatus()
+  } finally {
+    authBusy.value = false
+  }
+}
+
+async function handleForgetManifest(): Promise<void> {
+  const status = authStatus.value
+  if (authBusy.value || !status?.local_auth_required || !status.authenticated || status.demo_mode || status.github_connected || !status.github_manifest_registered) return
+  authBusy.value = true
+  authError.value = null
+  oauthError.value = null
+  const auth = ++authEpoch
+  const request = ++statusRequest
+  let forgotten = false
+  try {
+    await api.forgetGithubManifest()
+    forgotten = true
+    if (auth !== authEpoch) return
+    const updated = await api.getAuthStatus()
+    if (auth === authEpoch && request === statusRequest) applyStatus(updated)
+  } catch {
+    if (auth === authEpoch) authError.value = forgotten
+      ? 'The local registration was forgotten, but the status could not be refreshed. Reload the page.'
+      : 'Could not forget the local registration. Try again.'
   } finally {
     authBusy.value = false
   }
@@ -788,6 +842,8 @@ onBeforeUnmount(() => {
       @login="handleLogin"
       @connect-pat="handleConnectPat"
       @connect-app="handleConnectApp"
+      @manifest-start="handleManifestStart"
+      @forget-manifest="handleForgetManifest"
       @logout="handleLogout"
       @theme="toggleTheme"
     />

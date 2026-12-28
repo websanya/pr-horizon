@@ -4,6 +4,9 @@
 #![recursion_limit = "256"]
 #![allow(clippy::too_many_lines)]
 
+#[path = "p1_auth_and_sync/manifest.rs"]
+mod manifest;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -38,7 +41,7 @@ const REPO_REVOKED: u8 = 2;
 const REFRESH_REVOKED: u8 = 3;
 
 struct Fixture {
-    _dir: TempDir,
+    dir: TempDir,
     pool: SqlitePool,
 }
 
@@ -46,7 +49,7 @@ async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("p1.db").display());
     let pool = storage::init_pool(&url).await.unwrap();
-    Fixture { _dir: dir, pool }
+    Fixture { dir, pool }
 }
 
 fn router(pool: &SqlitePool, has_local_auth: bool, services: P1Services) -> Router {
@@ -98,7 +101,14 @@ async fn call(
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let value = if headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/html"))
+    {
+        Value::String(String::from_utf8(bytes.to_vec()).unwrap())
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
     (status, headers, value)
 }
 
@@ -186,7 +196,7 @@ impl FakeGitHub {
         json!({
             "id": 1, "node_id": id, "name": name, "full_name": format!("octo/{name}"),
             "owner": { "login": "octo", "type": "User" }, "private": true,
-            "visibility": "private", "archived": false, "fork": false,
+            "visibility": "private", "archived": false, "fork": false, "default_branch": "main",
             "permissions": { "admin": true, "maintain": true, "push": true,
                              "triage": true, "pull": true }
         })
@@ -743,6 +753,9 @@ async fn pat_onboarding_full_sync_and_reconciliation() {
     assert_eq!(body["auth_mode"], "pat");
     assert!(!body.to_string().contains("ghp_test"));
 
+    storage::put_etag(&fx.pool, ACCOUNT, "user_repos", "\"v1\"", Utc::now())
+        .await
+        .unwrap();
     let sync = coordinator(&fx.pool, &server, key, None);
     sync.run_once().await.unwrap();
 
@@ -973,6 +986,14 @@ async fn sso_partial_discovery_skips_etag_and_purge() {
 
     assert_eq!(count(&fx.pool, APP_ROWS).await, 1);
     assert_eq!(count(&fx.pool, APP_MISSES).await, 0);
+    assert_eq!(
+        count(
+            &fx.pool,
+            "SELECT COUNT(*) FROM repositories WHERE id = 'R_app' AND default_branch IS NULL"
+        )
+        .await,
+        1
+    );
     assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM http_etags").await, 0);
     let requests = server.received_requests().await.unwrap();
     let discoveries: Vec<_> = requests
@@ -1347,6 +1368,7 @@ async fn coverage_incomplete_resync_keeps_known_failures_on_the_same_head() {
                 "R_app",
                 "U_viewer",
                 now - TimeDelta::days(30),
+                Some("main"),
             )
             .await
             .unwrap();
@@ -1369,4 +1391,85 @@ async fn coverage_incomplete_resync_keeps_known_failures_on_the_same_head() {
             failures
         );
     }
+}
+
+struct MissingDefaultBranch(FakeGitHub);
+
+impl Respond for MissingDefaultBranch {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        if request.url.path() != "/user/repos" {
+            return self.0.respond(request);
+        }
+        let mut repo = FakeGitHub::rest_repo("R_app", "app");
+        repo.as_object_mut().unwrap().remove("default_branch");
+        ResponseTemplate::new(200)
+            .insert_header("etag", "\"missing-branch\"")
+            .set_body_json(json!([repo, FakeGitHub::rest_repo("R_lib", "lib")]))
+    }
+}
+
+#[tokio::test]
+async fn missing_default_branch_preserves_dependencies_and_forces_rediscovery() {
+    let fx = fixture().await;
+    let server = MockServer::start().await;
+    FakeGitHub::mount(&server).await;
+    let key = master_key();
+    let sync = coordinator(&fx.pool, &server, key.clone(), None);
+    let services = P1Services {
+        sync: Some(sync.clone()),
+        master_key: Some(key.clone()),
+        github_client: Some(client(&server)),
+        ..P1Services::default()
+    };
+    let app = router(&fx.pool, false, services);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/pat",
+        &[],
+        Some(json!({"token": "ghp_test"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    sync.run_once().await.unwrap();
+    let before = list(&app, "view=maintainer").await;
+    assert_eq!(by_number(&before, 2)["dependency_count"], 1);
+
+    server.reset().await;
+    Mock::given(any())
+        .respond_with(MissingDefaultBranch(FakeGitHub {
+            base: server.uri(),
+            phase: Arc::new(AtomicU8::new(INITIAL)),
+            now: Utc::now(),
+        }))
+        .mount(&server)
+        .await;
+    sync.run_once().await.unwrap();
+    let branch: Option<String> = sqlx::query_scalar(
+        "SELECT default_branch FROM repositories WHERE account_id = ?1 AND id = 'R_app'",
+    )
+    .bind(ACCOUNT)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(branch, None);
+    let after = list(&app, "view=maintainer").await;
+    assert_eq!(by_number(&after, 2)["dependency_count"], 1);
+    let (_, _, status) = call(&app, "GET", "/api/v1/auth/status", &[], None).await;
+    assert_eq!(status["coverage_complete"], false);
+    assert!(
+        status["coverage_issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["field"] == "default_branch")
+    );
+    sync.run_once().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/user/repos")
+            .all(|r| !r.headers.contains_key("if-none-match"))
+    );
 }

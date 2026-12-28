@@ -134,6 +134,15 @@ impl MasterKey {
         let mut plaintext = Zeroizing::new(Vec::with_capacity(capacity));
         serde_json::to_writer(&mut *plaintext, creds).context("cannot serialize credentials")?;
 
+        self.seal_payload(account_id, auth_mode, &plaintext)
+    }
+
+    pub(crate) fn seal_payload(
+        &self,
+        account_id: &str,
+        auth_mode: &str,
+        plaintext: &[u8],
+    ) -> Result<EncryptedBlob> {
         let mut nonce = [0_u8; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| anyhow!("system RNG unavailable"))?;
         let aad = credential_aad(account_id, auth_mode);
@@ -142,7 +151,7 @@ impl MasterKey {
             .encrypt(
                 &Nonce::from(nonce),
                 Payload {
-                    msg: plaintext.as_slice(),
+                    msg: plaintext,
                     aad: aad.as_bytes(),
                 },
             )
@@ -159,6 +168,17 @@ impl MasterKey {
         auth_mode: &str,
         blob: &EncryptedBlob,
     ) -> Result<StoredCredentials> {
+        let plaintext = self.open_payload(account_id, auth_mode, blob)?;
+        // A serde error could quote plaintext.
+        serde_json::from_slice(&plaintext).map_err(|_| anyhow!("invalid credential payload"))
+    }
+
+    pub(crate) fn open_payload(
+        &self,
+        account_id: &str,
+        auth_mode: &str,
+        blob: &EncryptedBlob,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let nonce: [u8; NONCE_LEN] = STANDARD
             .decode(&blob.nonce_b64)
             .context("invalid credential nonce")?
@@ -179,8 +199,7 @@ impl MasterKey {
                 )
                 .map_err(|_| anyhow!("credential decryption failed"))?,
         );
-        // The serde error is dropped on purpose: it could quote plaintext.
-        serde_json::from_slice(&plaintext).map_err(|_| anyhow!("invalid credential payload"))
+        Ok(plaintext)
     }
 }
 

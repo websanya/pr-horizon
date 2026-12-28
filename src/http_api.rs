@@ -1,7 +1,9 @@
-//! Local HTTP API. No endpoint changes anything on GitHub.
+//! Local HTTP API. Repository access is read-only. App registration is opt-in.
 
 // Handlers must be async for axum even when they do not await.
 #![allow(clippy::unused_async)]
+
+mod manifest;
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -79,6 +81,8 @@ pub struct P1Services {
     pub github_app: Option<crate::github::GitHubAppConfig>,
     pub github_client: Option<crate::github::GitHubClient>,
     pub pkce_store: crate::auth::OAuthPkceStore,
+    pub manifest_tickets: crate::auth::OAuthPkceStore,
+    pub manifest_states: crate::auth::OAuthPkceStore,
     pub sync: Option<crate::sync::SyncCoordinator>,
     pub cookie_secure: bool,
     /// Externally visible origin (`scheme://host[:port]`), e.g. behind a reverse proxy.
@@ -285,6 +289,10 @@ fn routes() -> Router<AppState> {
         .route(LOGIN_PATH, post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/pat", post(setup_pat))
+        .route(manifest::FORGET, post(manifest::forget))
+        .route(manifest::START, post(manifest::start))
+        .route(manifest::REGISTER, get(manifest::register))
+        .route(manifest::CALLBACK, get(manifest::callback))
         .route("/api/v1/auth/github/start", post(github_start))
         .route("/api/v1/auth/github/callback", get(github_callback))
         .route("/api/v1/auth/disconnect", post(disconnect))
@@ -514,6 +522,7 @@ async fn security_headers(
     next: Next,
 ) -> Response {
     let private = is_private_path(request.uri().path());
+    let handoff = request.uri().path() == manifest::REGISTER;
     let safe_method = is_safe_method(request.method());
     let cross_site = request
         .headers()
@@ -540,7 +549,9 @@ async fn security_headers(
             HeaderValue::from_static(value),
         );
     }
-    headers.insert(header::CONTENT_SECURITY_POLICY, policy.csp);
+    if !handoff || !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy.csp);
+    }
     if private {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -621,6 +632,9 @@ async fn session_guard(
     }
 
     if policy.required && guarded && !exempt && session.is_none() {
+        if path == manifest::CALLBACK || path == manifest::REGISTER {
+            return found("/?auth_error=session_required");
+        }
         return ApiError::Unauthorized.into_response();
     }
     if let Some(expected) = csrf_hash
@@ -737,6 +751,10 @@ async fn status_response(
         authenticated,
         github_connected: false,
         github_app_configured: services.github_app.is_some(),
+        github_manifest_available: false,
+        github_manifest_registered: false,
+        github_manifest_problem: None,
+        github_app_install_url: None,
         master_key_configured: services.master_key.is_some(),
         auth_mode: if state.demo_mode {
             "demo"
@@ -769,6 +787,9 @@ async fn status_response(
                 .as_ref()
                 .is_some_and(crate::sync::SyncCoordinator::is_sync_in_progress);
         }
+    }
+    if !state.demo_mode && services.github_app.is_none() {
+        manifest::describe(state, services, &mut status).await?;
     }
     let visible = state.demo_mode || status.github_connected;
     let me = storage::get_me(&state.pool, &state.account_id)
@@ -873,6 +894,8 @@ async fn logout(
             .await
             .map_err(internal)?;
         services.pkce_store.invalidate_session(id);
+        services.manifest_tickets.invalidate_session(id);
+        services.manifest_states.invalidate_session(id);
         hub.revoke();
     }
     let cookie = auth::build_clear_session_cookie(services.cookie_secure);
@@ -956,7 +979,7 @@ async fn github_start(
         return Err(ApiError::Conflict);
     }
     let (Some(app), Some(_), Some(client)) = (
-        &services.github_app,
+        manifest::configured_app(&state, &services).await?,
         &services.master_key,
         &services.github_client,
     ) else {
@@ -968,7 +991,7 @@ async fn github_start(
         .start(session.id(), generation, Utc::now())
         .map_err(|_| ApiError::Conflict)?;
     let url = client
-        .build_authorize_url(app, &flow.state, &flow.code_challenge)
+        .build_authorize_url(&app, &flow.state, &flow.code_challenge)
         .map_err(internal)?;
     Ok(Json(json!({ "authorize_url": url })))
 }
@@ -1021,7 +1044,7 @@ async fn github_callback(
         return Ok(found("/?auth_error=access_denied"));
     }
     let (Some(app), Some(master_key), Some(client)) = (
-        &services.github_app,
+        manifest::configured_app(&state, &services).await?,
         &services.master_key,
         &services.github_client,
     ) else {
@@ -1042,7 +1065,7 @@ async fn github_callback(
     };
     let exchange = async {
         let tokens = client
-            .exchange_oauth_code(app, &code, &verifier)
+            .exchange_oauth_code(&app, &code, &verifier)
             .await
             .ok()?;
         let (viewer, budget) = client.fetch_viewer(&tokens.access_token).await.ok()?;

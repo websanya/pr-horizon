@@ -413,6 +413,10 @@ export interface AuthStatusResponse {
   authenticated: boolean
   github_connected: boolean
   github_app_configured: boolean
+  github_manifest_available?: boolean
+  github_manifest_registered?: boolean
+  github_manifest_problem?: 'missing_key' | 'invalid_key' | 'origin_mismatch' | 'unsupported' | null
+  github_app_install_url?: string | null
   master_key_configured: boolean
   auth_mode: string
   login: string | null

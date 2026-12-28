@@ -16,6 +16,9 @@ const api = vi.hoisted(() => ({
   getScopes: vi.fn(),
   getPreferences: vi.fn(),
   triggerSync: vi.fn(),
+  startGithubManifest: vi.fn(),
+  forgetGithubManifest: vi.fn(),
+  logout: vi.fn(),
 }))
 
 vi.mock('../app/composables/usePrApi', () => ({
@@ -263,6 +266,140 @@ describe('initial GitHub sync', () => {
       login: null, csrf_token: null, last_sync_at: null,
       coverage_issues: [], coverage_omitted: 0, sync_error: null,
     })
+    wrapper.unmount()
+  })
+
+  it('retains manifest setup for an authenticated account without GitHub', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ github_connected: false, github_app_configured: false, github_manifest_available: true, github_app_install_url: 'https://github.com/apps/pr-horizon/installations/new' }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.findComponent(AuthGate).props('status')).toMatchObject({ github_manifest_available: true, github_app_install_url: 'https://github.com/apps/pr-horizon/installations/new' })
+    wrapper.unmount()
+  })
+
+  it('clears manifest details before login', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ authenticated: false, github_connected: false, github_manifest_available: true, github_app_install_url: 'https://github.com/apps/private-app/installations/new', github_manifest_registered: true, github_manifest_problem: 'invalid_key' }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.findComponent(AuthGate).props('status')).toMatchObject({ github_manifest_available: false, github_app_install_url: null, github_manifest_registered: false, github_manifest_problem: null })
+    wrapper.unmount()
+  })
+
+  it('forgets a saved registration and refreshes the status', async () => {
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ github_connected: false, github_app_configured: false, github_manifest_registered: true, github_manifest_problem: 'invalid_key' }))
+      .mockResolvedValue(status({ github_connected: false, github_app_configured: false, github_manifest_registered: false, github_manifest_available: true }))
+    api.forgetGithubManifest.mockResolvedValue(undefined)
+    const wrapper = render()
+    await settle()
+    wrapper.findComponent(AuthGate).vm.$emit('forget-manifest')
+    await settle()
+    expect(api.forgetGithubManifest).toHaveBeenCalledTimes(1)
+    expect(wrapper.findComponent(AuthGate).props('status')).toMatchObject({ github_manifest_registered: false, github_manifest_available: true })
+    wrapper.unmount()
+  })
+
+  it('reports a failed forget and retains the registration', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ github_connected: false, github_manifest_registered: true, github_manifest_problem: 'invalid_key' }))
+    api.forgetGithubManifest.mockRejectedValue(new Error('offline'))
+    const wrapper = render()
+    await settle()
+    wrapper.findComponent(AuthGate).vm.$emit('forget-manifest')
+    await settle()
+    expect(wrapper.findComponent(AuthGate).props('error')).toContain('Could not forget')
+    expect(wrapper.findComponent(AuthGate).props('status').github_manifest_registered).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('reports when forgetting succeeded but status refresh failed', async () => {
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ github_connected: false, github_manifest_registered: true, github_manifest_problem: 'invalid_key' }))
+      .mockRejectedValueOnce(new Error('offline'))
+    api.forgetGithubManifest.mockResolvedValue(undefined)
+    const wrapper = render()
+    await settle()
+    wrapper.findComponent(AuthGate).vm.$emit('forget-manifest')
+    await settle()
+    expect(wrapper.findComponent(AuthGate).props('error')).toContain('was forgotten, but the status could not be refreshed')
+    wrapper.unmount()
+  })
+
+  it('ignores a forget response after sign-out and blocks duplicate requests', async () => {
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ github_connected: false, github_manifest_registered: true, github_manifest_problem: 'invalid_key' }))
+      .mockResolvedValue(status({ authenticated: false, github_connected: false }))
+    api.logout.mockResolvedValue({ ok: true })
+    let finish!: () => void
+    api.forgetGithubManifest.mockReturnValue(new Promise<void>((resolve) => { finish = resolve }))
+    const wrapper = render()
+    await settle()
+    const gate = wrapper.findComponent(AuthGate)
+    gate.vm.$emit('forget-manifest')
+    gate.vm.$emit('forget-manifest')
+    expect(api.forgetGithubManifest).toHaveBeenCalledTimes(1)
+    gate.vm.$emit('logout')
+    await settle()
+    finish()
+    await settle()
+    expect(wrapper.findComponent(AuthGate).props('status')).toMatchObject({ authenticated: false, github_manifest_registered: false, github_manifest_problem: null })
+    wrapper.unmount()
+  })
+
+  it('clears registration details on 401 while onboarding', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ github_connected: false, github_manifest_registered: true, github_manifest_problem: 'invalid_key' }))
+    const wrapper = render()
+    await settle()
+    api.unauthorized?.()
+    await settle()
+    expect(wrapper.findComponent(AuthGate).props('status')).toMatchObject({ authenticated: false, github_manifest_registered: false, github_manifest_problem: null })
+    wrapper.unmount()
+  })
+
+  it('rejects unsafe registration addresses and prevents duplicate starts', async () => {
+    api.getAuthStatus.mockResolvedValue(status({ github_connected: false, github_app_configured: false, github_manifest_available: true }))
+    let finish!: (value: { registration_url: string }) => void
+    api.startGithubManifest.mockReturnValue(new Promise((resolve) => { finish = resolve }))
+    const wrapper = render()
+    await settle()
+    const gate = wrapper.findComponent(AuthGate)
+    gate.vm.$emit('manifest-start')
+    gate.vm.$emit('manifest-start')
+    expect(api.startGithubManifest).toHaveBeenCalledTimes(1)
+    finish({ registration_url: '//evil.example/?state=abc' })
+    await settle()
+    expect(gate.props('error')).toContain('Could not start GitHub App registration')
+    wrapper.unmount()
+  })
+
+  it('discards an outstanding registration response after sign-out', async () => {
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ github_connected: false, github_app_configured: false, github_manifest_available: true }))
+      .mockResolvedValue(status({ authenticated: false, github_connected: false }))
+    api.logout.mockResolvedValue({ ok: true })
+    let finish!: (value: { registration_url: string }) => void
+    api.startGithubManifest.mockReturnValue(new Promise((resolve) => { finish = resolve }))
+    const wrapper = render()
+    await settle()
+    wrapper.findComponent(AuthGate).vm.$emit('manifest-start')
+    wrapper.findComponent(AuthGate).vm.$emit('logout')
+    await settle()
+    finish({ registration_url: '//evil.example/?state=abc' })
+    await settle()
+    expect(wrapper.findComponent(AuthGate).props('status').authenticated).toBe(false)
+    expect(wrapper.findComponent(AuthGate).props('error')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['manifest_failed', 'registration failed'],
+    ['manifest_expired', 'registration expired'],
+    ['manifest_conflict', 'existing app or connection'],
+  ])('explains callback error %s', async (code, message) => {
+    vi.stubGlobal('useRoute', () => ({ path: '/', query: { auth_error: code } }))
+    api.getAuthStatus.mockResolvedValue(status({ github_connected: false }))
+    const wrapper = render()
+    await settle()
+    expect(wrapper.findComponent(AuthGate).props('error')).toContain(message)
     wrapper.unmount()
   })
 

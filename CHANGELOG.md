@@ -8,12 +8,13 @@ Back up SQLite before upgrading. To roll back to an older binary, restore the ma
 
 ### Added
 
-- Register a private GitHub App from the dashboard without copying OAuth credentials into environment variables
+- Register a private GitHub App from the dashboard without copying OAuth credentials into environment variables (#15)
+- Recover from a changed origin or an unreadable registration without deleting the app on GitHub (#15)
 
 ### Fixed
 
-- Read the default branch from the REST repository list so private repositories can sync without granting access to repository contents
-- Keep previous PR dependencies and report partial coverage when GitHub omits the default branch
+- Read the default branch from the REST repository list so private repositories can sync without granting access to repository contents (#15)
+- Keep previous PR dependencies and report partial coverage when GitHub omits the default branch (#15)
 
 ## [0.3.0] - 2026-12-28
 

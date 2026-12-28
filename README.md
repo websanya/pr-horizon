@@ -8,7 +8,7 @@ It keeps two queues apart, pull requests in repositories you are responsible for
 
 ## Status
 
-P0, P1, and P2 are complete (`v0.2.1`). The license is MIT.
+P0, P1, and P2 are complete (`v0.2.3`). The license is MIT.
 
 ## What works now
 
@@ -22,6 +22,7 @@ P0, P1, and P2 are complete (`v0.2.1`). The license is MIT.
 - GitHub onboarding through App OAuth with PKCE or a fine-grained PAT
 - Automatic first sync when you connect GitHub or sign in with a connected account that has never synced
 - Live read-only sync for the `Maintainer` and `My PRs` queues, with `ETag` caching and a GraphQL budget reserve
+- If a sync stops before it can read every page, the dashboard shows `Partial coverage` and keeps previously fetched checks for the same commit
 - Metadata-only PR Artifacts sync on API version `2026-03-10`, with `body` discarded during parsing and a `PR_HORIZON_ARTIFACTS_ENABLED` switch
 - An extended pull request timeline with `head_ref_deleted` detection
 - A dependency graph for stacked pull requests

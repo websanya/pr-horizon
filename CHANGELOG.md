@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-28
+
+### Fixed
+
+- PR Horizon now fetches checks beyond the first 30 on a commit, so failures on later pages appear in the dashboard (#13)
+- An interrupted sync keeps previously fetched checks for the same commit and marks coverage as partial (#13)
+- Sync now reads up to 20 pages of closed and merged pull requests updated in the last 30 days, up from five (#13)
+
 ## [0.2.2] - 2026-12-27
 
 ### Fixed

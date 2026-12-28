@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
-- Expand `Partial coverage` on the dashboard to see where the last GitHub sync fell short, with the repository, PR number and field when available
+- Expand `Partial coverage` on the dashboard to see where the last GitHub sync fell short, with the repository, PR number and field when available (#14)
 
 ## [0.2.3] - 2026-12-28
 

@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
+mod manifest_exchange;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
@@ -130,7 +132,7 @@ const VIEWER_QUERY: &str = "query { viewer { id login name avatarUrl } \
 const REPO_PRS_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $states: [PullRequestState!], $cursor: String, \
        $first: Int!) { \
-     repository(owner: $owner, name: $name) { id defaultBranchRef { name } \
+     repository(owner: $owner, name: $name) { id \
      pullRequests(first: $first, states: $states, \
        orderBy: {field: UPDATED_AT, direction: DESC}, after: $cursor) { \
      pageInfo { hasNextPage endCursor } nodes { ...PrFields } } } \
@@ -631,7 +633,6 @@ struct GqlReply {
 const REPORT_FIELDS: &[&str] = &[
     "pullRequests",
     "repository",
-    "defaultBranchRef",
     "headRef",
     "headRepository",
     "author",
@@ -771,6 +772,7 @@ struct RestRepo {
     #[serde(default)]
     fork: bool,
     permissions: Option<RestPermissions>,
+    default_branch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -826,6 +828,9 @@ impl From<RestRepo> for DiscoveredRepoInput {
             is_fork: repo.fork,
             permission,
             permission_evidence: format!("REST /user/repos permissions: {}", permission.as_str()),
+            default_branch: repo
+                .default_branch
+                .filter(|branch| !branch.trim().is_empty()),
         }
     }
 }
@@ -1285,6 +1290,7 @@ fn repo_input(repo: &RepoNode) -> DiscoveredRepoInput {
         is_fork: repo.is_fork,
         permission: RepoPermission::Unknown,
         permission_evidence: "GraphQL: authored pull request".to_owned(),
+        default_branch: None,
     }
 }
 
@@ -1898,7 +1904,6 @@ struct Scan {
     nodes: Vec<(PrNode, bool, bool)>,
     report: CoverageReport,
     total: Option<i64>,
-    default_branch: Option<String>,
 }
 
 impl Scan {
@@ -1919,10 +1924,6 @@ impl Scan {
             if root.get("id").and_then(Value::as_str) != Some(expected) {
                 return Err(GitHubError::NotFound);
             }
-            self.default_branch = root
-                .pointer("/defaultBranchRef/name")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
         }
         let connection = root
             .get_mut("pullRequests")
@@ -2321,7 +2322,10 @@ impl GitHubClient {
         // A first-page ETag says nothing about later pages. A full page is not cached either,
         // because a second page could appear without changing the first one.
         let complete = report.is_empty();
-        let cacheable = pages == 1 && complete && repos.len() < REPOS_PER_PAGE;
+        let cacheable = pages == 1
+            && complete
+            && repos.len() < REPOS_PER_PAGE
+            && repos.iter().all(|repo| repo.default_branch.is_some());
         Ok(RepoDiscoveryResult::Loaded {
             repos,
             etag: new_etag.filter(|_| cacheable),
@@ -2455,7 +2459,6 @@ impl GitHubClient {
             nodes: Vec::new(),
             report: CoverageReport::default(),
             total: None,
-            default_branch: None,
         };
         let mut cursor: Option<String> = None;
         let mut size = 0;
@@ -2523,6 +2526,7 @@ impl GitHubClient {
         Ok(scan)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_repo_prs(
         &self,
         token: &str,
@@ -2531,6 +2535,7 @@ impl GitHubClient {
         repo_id: &str,
         viewer_id: &str,
         closed_since: DateTime<Utc>,
+        default_branch: Option<&str>,
     ) -> Result<PrSyncResult, GitHubError> {
         let request = |states, max_pages, since| ScanRequest {
             query: REPO_PRS_QUERY,
@@ -2584,7 +2589,7 @@ impl GitHubClient {
                 mapped.pr
             })
             .collect();
-        if let Some(branch) = open.default_branch.as_deref() {
+        if let Some(branch) = default_branch {
             add_branch_dependencies(
                 &mut prs,
                 &full_name,
@@ -2599,6 +2604,14 @@ impl GitHubClient {
                     pr.replace_dependencies = true;
                 }
             }
+        } else {
+            report.add(
+                "Maintainer",
+                Some(&full_name),
+                None,
+                Some("default_branch"),
+                "Default branch is unavailable from repository discovery.",
+            );
         }
         Ok(PrSyncResult {
             prs,

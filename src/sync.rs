@@ -28,7 +28,7 @@ use crate::github::{
 use crate::storage::{self, ArtifactRefreshCandidate, EncryptedCredentialRecord, SyncedPrInput};
 use crate::telemetry::{AppMetrics, SyncOutcome};
 
-const ETAG_KEY: &str = "user_repos";
+const ETAG_KEY: &str = "user_repos_default_branch_v1";
 const CURSOR_SCOPE: &str = "account";
 const CLOSED_WINDOW_DAYS: i64 = 30;
 const REFRESH_MARGIN_MINUTES: i64 = 5;
@@ -651,17 +651,26 @@ impl SyncCoordinator {
             return Ok(());
         }
 
-        let app = inner
-            .github_app
-            .as_ref()
-            .ok_or(PassError::Config("GitHub App is not configured"))?;
+        let app = if let Some(app) = &inner.github_app {
+            app.clone()
+        } else {
+            if !inner.github.supports_manifest() {
+                return Err(PassError::Config(
+                    "GitHub App registration requires GitHub.com",
+                ));
+            }
+            crate::manifest::load(&inner.pool, &inner.account_id, key)
+                .await?
+                .ok_or(PassError::Config("GitHub App is not configured"))?
+                .into_config()
+        };
         let old_refresh = credentials
             .refresh_token
             .as_deref()
             .ok_or(PassError::Config(
                 "GitHub refresh token is missing; connect again",
             ))?;
-        let tokens = inner.github.refresh_user_token(app, old_refresh).await?;
+        let tokens = inner.github.refresh_user_token(&app, old_refresh).await?;
         let next = StoredCredentials {
             access_token: tokens.access_token.as_str().to_owned(),
             refresh_token: tokens
@@ -687,9 +696,11 @@ impl SyncCoordinator {
         Ok(())
     }
 
-    async fn included_repos(&self) -> Result<Vec<(String, String, String)>, PassError> {
+    async fn included_repos(
+        &self,
+    ) -> Result<Vec<(String, String, String, Option<String>)>, PassError> {
         let rows = sqlx::query(
-            "SELECT r.id, r.owner, r.name FROM repositories r
+            "SELECT r.id, r.owner, r.name, r.default_branch FROM repositories r
              JOIN repo_scopes s ON s.account_id = r.account_id AND s.repo_id = r.id
              WHERE r.account_id = ?1 AND s.included = 1 ORDER BY r.id",
         )
@@ -702,6 +713,7 @@ impl SyncCoordinator {
                     row.try_get("id")?,
                     row.try_get("owner")?,
                     row.try_get("name")?,
+                    row.try_get("default_branch")?,
                 ))
             })
             .collect()
@@ -742,7 +754,19 @@ impl SyncCoordinator {
 
     async fn discover(&self, pass: &mut Pass, login: &str) -> Result<(), PassError> {
         let inner = &self.inner;
-        let etag = storage::get_etag(&inner.pool, &inner.account_id, ETAG_KEY).await?;
+        let unknown_branch: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM repositories r JOIN repo_scopes s
+             ON s.account_id = r.account_id AND s.repo_id = r.id
+             WHERE r.account_id = ?1 AND s.included = 1 AND r.default_branch IS NULL)",
+        )
+        .bind(&inner.account_id)
+        .fetch_one(&inner.pool)
+        .await?;
+        let etag = if unknown_branch {
+            None
+        } else {
+            storage::get_etag(&inner.pool, &inner.account_id, ETAG_KEY).await?
+        };
         match inner
             .github
             .discover_repos(&pass.token, etag.as_deref())
@@ -969,7 +993,7 @@ impl SyncCoordinator {
             }
         }
         let mut consecutive_forbidden: u32 = 0;
-        for (repo_id, owner, name) in repos {
+        for (repo_id, owner, name, default_branch) in repos {
             self.ensure_current(pass).await?;
             if reserve_reached(pass) {
                 return Ok(());
@@ -986,6 +1010,7 @@ impl SyncCoordinator {
                     &repo_id,
                     &viewer.id,
                     closed_since,
+                    default_branch.as_deref(),
                 )
                 .await;
             match fetched {

@@ -9,6 +9,7 @@ pub mod domain;
 pub mod github;
 pub mod github_spike;
 pub mod http_api;
+mod manifest;
 pub mod storage;
 pub mod sync;
 pub mod telemetry;

@@ -22,6 +22,7 @@ import type { AnalyticsResponse, ArtifactFreshness, AuthStatusResponse, BucketCo
 import { BLOCKER_KINDS, defaultFilters, fromParams, toParams, type PrFilters } from '../app/utils/filters'
 import { loadSavedViews, SAVED_VIEWS_KEY, storeSavedViews } from '../app/utils/savedViews'
 import { parseSyncEvent } from '../app/utils/sync'
+import { isManifestRegisterUrl, safeInstallUrl } from '../app/utils/githubManifest'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
 const appDir = resolve(testDir, '../app')
@@ -238,6 +239,22 @@ describe('usePrApi auth', () => {
     expect(fetchMock.mock.calls[2]?.[1].headers).toBeUndefined()
   })
 
+  it('starts manifest registration with CSRF protection', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ registration_url: '/api/v1/auth/github/manifest/register?state=abc' })
+    vi.stubGlobal('$fetch', fetchMock)
+    setCsrfToken('abc')
+    await usePrApi().startGithubManifest()
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/auth/github/manifest/start', expect.objectContaining({ method: 'POST', headers: { 'X-CSRF-Token': 'abc' } }))
+  })
+
+  it('forgets the local registration with CSRF protection', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('$fetch', fetchMock)
+    setCsrfToken('abc')
+    await usePrApi().forgetGithubManifest()
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/auth/github/manifest/forget', expect.objectContaining({ method: 'POST', headers: { 'X-CSRF-Token': 'abc' } }))
+  })
+
   it('reports 401 except from login', async () => {
     const unauthorized = Object.assign(new Error('unauthorized'), { statusCode: 401 })
     vi.stubGlobal('$fetch', vi.fn().mockRejectedValue(unauthorized))
@@ -273,7 +290,7 @@ describe('AuthGate', () => {
   it('shows App permissions and all PAT limitations', () => {
     const text = render(authStatus({ github_connected: false })).text()
     for (const part of [
-      'Metadata', 'Pull requests', 'Issues', 'Checks', 'Commit statuses', 'Actions', 'Deployments',
+      'Metadata', 'Pull requests', 'Issues', 'Checks', 'Commit statuses',
       'Single resource owner',
       'Outside collaborator repos may be inaccessible',
       'Organization policy may block or require approval',
@@ -283,9 +300,87 @@ describe('AuthGate', () => {
       expect(text).toContain(part)
     }
   })
+
+  it('offers setup and installation only on an authorized onboarding screen', async () => {
+    const wrapper = render(authStatus({ github_connected: false, github_app_configured: false, github_manifest_available: true, github_app_install_url: 'https://github.com/apps/pr-horizon/installations/new' }))
+    expect(wrapper.text()).toContain('private GitHub App')
+    expect(wrapper.text()).toContain('PR_HORIZON_PUBLIC_ORIGIN')
+    expect(wrapper.text()).not.toContain('Actions (optional)')
+    expect(wrapper.get('a').attributes('href')).toBe('https://github.com/apps/pr-horizon/installations/new')
+    await wrapper.findAll('button').find((b) => b.text() === 'Set up GitHub App')!.trigger('click')
+    expect(wrapper.emitted('manifest-start')).toHaveLength(1)
+    await wrapper.setProps({ status: authStatus({ authenticated: false, github_connected: false, github_app_configured: false, github_manifest_available: true, github_app_install_url: 'https://github.com/apps/pr-horizon/installations/new' }) })
+    expect(wrapper.text()).not.toContain('Set up GitHub App')
+    expect(wrapper.find('a').exists()).toBe(false)
+  })
+
+  it('keeps the existing app connection and hides unsafe installation links', () => {
+    const wrapper = render(authStatus({ github_connected: false, github_app_configured: true, github_manifest_available: true, github_app_install_url: 'https://github.com.evil.test/apps/x/installations/new' }))
+    expect(wrapper.text()).toContain('Connect GitHub App')
+    expect(wrapper.text()).not.toContain('Set up GitHub App')
+    expect(wrapper.find('a').exists()).toBe(false)
+  })
+
+  it.each([
+    ['missing_key', 'master key is missing'],
+    ['invalid_key', 'cannot decrypt'],
+    ['origin_mismatch', 'public origin differs'],
+    ['unsupported', 'not supported'],
+  ] as const)('explains a saved registration problem: %s', (problem, message) => {
+    const wrapper = render(authStatus({ github_connected: false, github_app_configured: false, github_manifest_available: true, github_manifest_registered: true, github_manifest_problem: problem }))
+    expect(wrapper.text()).toContain(message)
+    expect(wrapper.text()).toContain('restore the original key first')
+    expect(wrapper.text()).toContain('does not delete the GitHub App on GitHub')
+    expect(wrapper.text()).not.toContain('Set up GitHub App')
+    expect(wrapper.text()).not.toContain('Create a private GitHub App')
+    wrapper.unmount()
+  })
+
+  it('requires explicit confirmation to forget a local registration', async () => {
+    const wrapper = render(authStatus({ github_connected: false, github_manifest_registered: true, github_manifest_problem: 'invalid_key' }))
+    const button = (label: string) => wrapper.findAll('button').find((b) => b.text() === label)!
+    await button('Forget local registration').trigger('click')
+    expect(wrapper.emitted('forget-manifest')).toBeUndefined()
+    await button('Cancel').trigger('click')
+    expect(wrapper.emitted('forget-manifest')).toBeUndefined()
+    await button('Forget local registration').trigger('click')
+    await button('Confirm forget').trigger('click')
+    expect(wrapper.emitted('forget-manifest')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('does not show recovery before local login or for a connected account', () => {
+    for (const patch of [{ authenticated: false }, { local_auth_required: false }, { github_connected: true }]) {
+      const wrapper = render(authStatus({ github_connected: false, github_manifest_registered: true, github_manifest_problem: 'invalid_key', ...patch }))
+      expect(wrapper.text()).not.toContain('Forget local registration')
+      wrapper.unmount()
+    }
+  })
+})
+
+describe('manifest URL guards', () => {
+  it('accepts only the relative registration route and base64url state', () => {
+    expect(isManifestRegisterUrl('/api/v1/auth/github/manifest/register?state=abc-123_X')).toBe(true)
+    for (const value of ['https://evil.test/api/v1/auth/github/manifest/register?state=x', '//evil.test/?state=x', '/api/v1/auth/github/manifest/register?state=', '/api/v1/auth/github/manifest/register?state=a&next=x', '/api/v1/auth/github/manifest/register?state=a%2f', '/api/v1/auth/github/manifest/register?state=a#x']) expect(isManifestRegisterUrl(value)).toBe(false)
+  })
+
+  it('accepts only the GitHub App installation URL', () => {
+    expect(safeInstallUrl('https://github.com/apps/pr-horizon/installations/new')).toBe('https://github.com/apps/pr-horizon/installations/new')
+    expect(safeInstallUrl('https://github.com/apps/pr--horizon/installations/new')).toBe('https://github.com/apps/pr--horizon/installations/new')
+    for (const value of ['https://github.com.evil.test/apps/x/installations/new', 'https://github.com/apps/x/installations/new?next=x', 'https://github.com/apps/../installations/new', 'http://github.com/apps/x/installations/new', 'https://github.com/apps/x/installations/new#x']) expect(safeInstallUrl(value)).toBeNull()
+  })
 })
 
 describe('AccountDialog', () => {
+  it('offers the validated installation link for a connected account', () => {
+    const wrapper = mount(AccountDialog, {
+      props: { visible: true, status: authStatus({ github_app_install_url: 'https://github.com/apps/pr-horizon/installations/new' }), me: null, busy: false, error: null },
+      global: { components: legatoStubs },
+    })
+    expect(wrapper.get('a').attributes('href')).toBe('https://github.com/apps/pr-horizon/installations/new')
+    wrapper.unmount()
+  })
+
   it('shows budget and limitations and confirms disconnect in two steps', async () => {
     const wrapper = mount(AccountDialog, {
       props: { visible: true, status: authStatus(), me: null, busy: false, error: null },

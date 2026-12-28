@@ -132,6 +132,7 @@ async fn seed_pr(pool: &SqlitePool) -> i64 {
         is_archived: false,
         is_fork: false,
         permission: RepoPermission::Write,
+        default_branch: Some("main".to_owned()),
         permission_evidence: "synthetic".to_owned(),
     };
     let written =
@@ -467,7 +468,7 @@ async fn mount_sync(server: &MockServer) {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "node_id": "R_1", "name": "app", "full_name": "octo/app",
             "owner": { "login": "octo", "type": "Organization" }, "private": false,
-            "permissions": { "push": true, "pull": true }
+            "default_branch": "main", "permissions": { "push": true, "pull": true }
         }])))
         .mount(server)
         .await;
@@ -592,9 +593,46 @@ async fn extended_timeline_deleted_head_and_stacked_dependency_graph() {
 
     let since = Utc::now() - TimeDelta::days(30);
     let result = client(&server)
-        .fetch_repo_prs(&synthetic_token(), "octo", "app", "R_1", "U_1", since)
+        .fetch_repo_prs(
+            &synthetic_token(),
+            "octo",
+            "app",
+            "R_1",
+            "U_1",
+            since,
+            Some("main"),
+        )
         .await
         .expect("scan");
+    let unknown = client(&server)
+        .fetch_repo_prs(&synthetic_token(), "octo", "app", "R_1", "U_1", since, None)
+        .await
+        .expect("scan without default branch");
+    assert!(!unknown.complete);
+    assert!(unknown.prs.iter().all(|pr| !pr.replace_dependencies));
+    assert!(
+        serde_json::to_string(&unknown.report)
+            .unwrap()
+            .contains("default_branch")
+    );
+    let mismatch = client(&server)
+        .fetch_repo_prs(
+            &synthetic_token(),
+            "octo",
+            "app",
+            "R_other",
+            "U_1",
+            since,
+            Some("main"),
+        )
+        .await;
+    assert!(mismatch.is_err());
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| !String::from_utf8_lossy(&request.body).contains("defaultBranchRef"))
+    );
     let pr = |number: i64| {
         result
             .prs

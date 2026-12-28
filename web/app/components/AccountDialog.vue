@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { AuthStatusResponse, MeResponse } from '../types/api'
+import { safeInstallUrl } from '../utils/githubManifest'
 
 const props = defineProps<{
   visible: boolean
@@ -43,6 +44,7 @@ const coverage = computed(() => (props.status?.coverage_complete ?? props.me?.co
   ? 'Full coverage'
   : 'Partial coverage')
 const budget = computed(() => props.status?.rate_budget ?? null)
+const installUrl = computed(() => props.status?.authenticated ? safeInstallUrl(props.status.github_app_install_url) : null)
 const backoff = computed(() => {
   const until = budget.value?.backoff_until
   return props.visible && until && Date.parse(until) > nowMs.value ? until : null
@@ -89,6 +91,7 @@ function when(value: string | null | undefined): string {
       </div>
 
       <p v-if="status?.sync_error" role="status">! {{ status.sync_error }}</p>
+      <a v-if="installUrl" :href="installUrl">Install or manage GitHub App</a>
       <p v-if="error" role="alert">✕ {{ error }}</p>
 
       <div class="row">

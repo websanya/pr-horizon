@@ -18,15 +18,17 @@ P1 supports two modes. All GitHub calls are made by the backend, and no GitHub t
 
 This is the preferred mode. The user authorizes a GitHub App through the OAuth web flow with PKCE and a CSRF `state` value. The backend receives an expiring user access token and a refresh token.
 
-The App requests these read-only permissions:
+Each instance can register its own private app through the GitHub App Manifest flow. A local session, a configured public origin and the external master key are required. The server binds the registration and callback to separate, single-use states for that session and connection generation. An existing app or user connection blocks registration. A complete environment configuration takes precedence over a stored registration.
+
+The manifest requests the following read-only permissions.
 
 - Metadata
 - Pull requests
 - Issues
 - Checks
 - Commit statuses
-- Actions (optional)
-- Deployments (optional)
+
+The sync reads `default_branch` from the REST repository list and scopes the saved value to the account and repository ID. A missing branch keeps the graph incomplete. The app does not request Contents permission.
 
 Tokens are encrypted at rest with `PR_HORIZON_MASTER_KEY`, which is supplied from outside SQLite. The browser receives only a session cookie marked `HttpOnly`, `Secure`, and `SameSite=Lax`. State-changing local requests require CSRF protection.
 

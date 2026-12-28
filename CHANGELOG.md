@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+Back up SQLite before upgrading. To roll back to an older binary, restore the matching pre-upgrade backup as well.
+
+### Added
+
+- Register a private GitHub App from the dashboard without copying OAuth credentials into environment variables (#15)
+- Recover from a changed origin or an unreadable registration without deleting the app on GitHub (#15)
+
+### Fixed
+
+- Read the default branch from the REST repository list so private repositories can sync without granting access to repository contents (#15)
+- Keep previous PR dependencies and report partial coverage when GitHub omits the default branch (#15)
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

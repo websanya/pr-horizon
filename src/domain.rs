@@ -594,6 +594,10 @@ pub struct AuthStatusResponse {
     pub authenticated: bool,
     pub github_connected: bool,
     pub github_app_configured: bool,
+    pub github_manifest_available: bool,
+    pub github_manifest_registered: bool,
+    pub github_manifest_problem: Option<String>,
+    pub github_app_install_url: Option<String>,
     pub master_key_configured: bool,
     /// `demo`, `github_app`, `pat` or `unconfigured`.
     pub auth_mode: String,

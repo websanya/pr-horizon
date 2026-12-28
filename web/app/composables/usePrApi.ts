@@ -91,6 +91,10 @@ export function usePrApi() {
 
     startGithubOAuth: () => request<{ authorize_url: string }>('/auth/github/start', { method: 'POST' }),
 
+    startGithubManifest: () => request<{ registration_url: string }>('/auth/github/manifest/start', { method: 'POST' }),
+
+    forgetGithubManifest: () => request<void>('/auth/github/manifest/forget', { method: 'POST' }),
+
     disconnectGithub: () => authRequest('/auth/disconnect', { method: 'POST' }),
 
     getPreferences: (signal?: AbortSignal) => request<PreferencesPayload>('/preferences', { signal }),

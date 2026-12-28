@@ -73,6 +73,7 @@ pub struct DiscoveredRepoInput {
     pub is_fork: bool,
     pub permission: RepoPermission,
     pub permission_evidence: String,
+    pub default_branch: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -497,6 +498,11 @@ pub async fn connect_github_account(
     if previous.flatten().is_some_and(|old| old != viewer_id) {
         delete_github_data(&mut tx, account_id).await?;
     }
+    // A replacement token can expose a different repository set for the same viewer.
+    sqlx::query("DELETE FROM http_etags WHERE account_id = ?1")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
     let generation: i64 = sqlx::query_scalar(
         "INSERT INTO accounts (id, github_node_id, login, name, avatar_url, auth_mode,
            created_at, connection_generation, coverage_complete, last_sync_at,
@@ -935,14 +941,14 @@ async fn write_repo_and_scope(
     release_full_name(conn, account_id, repo).await?;
     sqlx::query(
         "INSERT INTO repositories (account_id, id, owner, name, full_name, owner_type,
-           visibility, is_archived, is_fork, permission, last_auth_check)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+           visibility, is_archived, is_fork, permission, last_auth_check, default_branch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(account_id, id) DO UPDATE SET
            owner = excluded.owner, name = excluded.name, full_name = excluded.full_name,
            owner_type = excluded.owner_type, visibility = excluded.visibility,
            is_archived = excluded.is_archived, is_fork = excluded.is_fork,
            permission = excluded.permission, last_auth_check = excluded.last_auth_check,
-           missing_discovery_count = 0",
+           missing_discovery_count = 0, default_branch = excluded.default_branch",
     )
     .bind(account_id)
     .bind(&repo.id)
@@ -955,6 +961,7 @@ async fn write_repo_and_scope(
     .bind(repo.is_fork)
     .bind(repo.permission.as_str())
     .bind(now)
+    .bind(&repo.default_branch)
     .execute(&mut *conn)
     .await?;
 
@@ -1054,6 +1061,10 @@ async fn write_discovered_repos(
         );
     }
 
+    // A fresh REST response supersedes branch metadata, including on partial discovery.
+    // Repositories absent from this pass must not supply a stale branch to the graph.
+    sqlx::query("UPDATE repositories SET default_branch = NULL WHERE account_id = ?1 AND default_branch IS NOT NULL")
+        .bind(account_id).execute(&mut *conn).await?;
     for repo in repos {
         let choice = existing.get(&repo.id).copied().unwrap_or((None, false));
         write_repo_and_scope(conn, account_id, viewer_login, repo, choice, now).await?;

@@ -8,7 +8,7 @@ It keeps two queues apart, pull requests in repositories you are responsible for
 
 ## Status
 
-P0, P1, and P2 are complete (`v0.3.0`). The license is MIT.
+P0, P1, and P2 are complete (`v0.4.0`). The license is MIT.
 
 ## What works now
 
@@ -19,7 +19,7 @@ P0, P1, and P2 are complete (`v0.3.0`). The license is MIT.
 - A read-only `spike-github` contract probe, verified against live GitHub, where authored PR reconciliation matched 87 == 87
 - Local session authentication with Argon2id password verification and CSRF checks
 - Encrypted storage for GitHub credentials, keyed by `PR_HORIZON_MASTER_KEY`
-- GitHub onboarding through App OAuth with PKCE or a fine-grained PAT
+- Private GitHub App registration from the dashboard, OAuth with PKCE and optional fine-grained PAT login
 - Automatic first sync when you connect GitHub or sign in with a connected account that has never synced
 - Live read-only sync for the `Maintainer` and `My PRs` queues, with `ETag` caching and a GraphQL budget reserve
 - If a sync stops before it can read every page, the dashboard shows `Partial coverage` and keeps previously fetched checks for the same commit
@@ -88,6 +88,20 @@ make secrets
 make compose-check
 docker compose build
 ```
+
+## Connect a private GitHub App
+
+Set `PR_HORIZON_PUBLIC_ORIGIN` to the origin you use to open the dashboard. Use HTTPS behind a reverse proxy. Keep the master key and local password hash configured. For a new installation, leave the three `PR_HORIZON_GITHUB_APP_*` settings and the bootstrap token empty.
+
+1. Sign in locally and choose **Set up GitHub App**.
+2. Review the [app registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) on GitHub and create the private app. It requests read access to metadata, pull requests, issues, checks and commit statuses.
+3. Install the app on the repositories you want to monitor. Return to the dashboard and choose **Connect GitHub App** to authorize your account. The first sync starts automatically.
+
+The server encrypts the OAuth client configuration in SQLite. Keep the original master key when restoring a backup. Disconnecting GitHub removes the user connection and keeps the app registration for reuse. To use an existing app, set all three OAuth settings together. They take precedence over a saved registration. Disconnect and reconnect when switching app identities so the refresh token belongs to the new client.
+
+If the origin changes or the master key is unavailable, restore the original settings first. To replace a deleted app, disconnect GitHub and forget the saved registration on the connection screen. This removes only the local configuration. Manage the app itself on GitHub.
+
+The dashboard reads the default branch from the REST repository list. If the branch is unknown, the dependency graph keeps the last known links and the coverage report identifies the affected repository.
 
 ## Checks
 

@@ -4,9 +4,10 @@ import type { ScopeItem, ScopeReason, UpdateScopeRequest } from '../types/api'
 import { formatRelativeTime, type UiMeta } from '../composables/useFormat'
 import { usePrApi } from '../composables/usePrApi'
 import StatusChip from './StatusChip.vue'
+import RepositoryPicker from './RepositoryPicker.vue'
 
-const props = defineProps<{ visible: boolean }>()
-const emit = defineEmits<{ 'update:visible': [visible: boolean]; changed: [] }>()
+const props = defineProps<{ visible: boolean, selectedMode?: boolean, generation?: number }>()
+const emit = defineEmits<{ 'update:visible': [visible: boolean]; changed: []; conflict: [] }>()
 
 const api = usePrApi()
 const scopes = ref<ScopeItem[]>([])
@@ -26,7 +27,7 @@ async function load(): Promise<void> {
   }
 }
 
-watch(() => props.visible, (open) => { if (open) void load() }, { immediate: true })
+watch(() => props.visible, (open) => { if (open && !props.selectedMode) void load() }, { immediate: true })
 
 async function update(scope: ScopeItem, change: UpdateScopeRequest): Promise<void> {
   busy.value = scope.repo_id
@@ -84,6 +85,8 @@ const ARCHIVED: UiMeta = { label: 'Archived', icon: 'lucide:archive', tone: 'war
     size="lg"
     @update:visible="(value: boolean) => emit('update:visible', value)"
   >
+    <RepositoryPicker v-if="visible && selectedMode" :initial="false" :generation="generation" @saved="emit('changed'); emit('update:visible', false)" @conflict="emit('conflict')" />
+    <template v-else-if="!selectedMode">
     <p v-if="error" role="alert">✕ {{ error }}</p>
     <div v-if="loading" aria-busy="true"><WlSkeleton :lines="6" /></div>
     <WlEmpty v-else-if="!scopes.length" title="No repositories" description="Run a sync to discover repositories." />
@@ -123,6 +126,7 @@ const ARCHIVED: UiMeta = { label: 'Archived', icon: 'lucide:archive', tone: 'war
         </span>
       </li>
     </ul>
+    </template>
   </WlDialog>
 </template>
 

@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-29
+
+Back up SQLite before upgrading. Migration 5 stores the repository mode. Restore the matching backup if you roll back to an older binary.
+
+### Added
+
+- Choose repositories before the first PR sync. The selection applies to both queues and can be changed in Scopes. Existing connections keep automatic coverage.
+
+### Fixed
+
+- Verify GitHub access before sending the app manifest so an authentication challenge cannot discard the initial form submission.
+- Omit unused webhook settings so GitHub accepts registrations from loopback addresses.
+
 ## [0.4.0] - 2026-12-28
 
 Back up SQLite before upgrading. To roll back to an older binary, restore the matching pre-upgrade backup as well.

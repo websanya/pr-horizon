@@ -20,7 +20,7 @@ This is the preferred mode. The user authorizes a GitHub App through the OAuth w
 
 Each instance can register its own private app through the GitHub App Manifest flow. A local session, a configured public origin and the external master key are required. The server binds the registration and callback to separate, single-use states for that session and connection generation. An existing app or user connection blocks registration. A complete environment configuration takes precedence over a stored registration.
 
-The manifest requests the following read-only permissions.
+The dashboard opens GitHub access verification in a separate tab before issuing the single-use manifest request. The manifest omits webhook settings because synchronization uses polling. It requests the following read-only permissions.
 
 - Metadata
 - Pull requests
@@ -48,6 +48,13 @@ This is the fast-start mode. It has limitations that the interface must state.
 The server fails closed. If the bind address is anything other than `127.0.0.1` or `::1`, startup is refused unless a local UI password hash and session authentication are configured. This also applies to containers that bind to `0.0.0.0`.
 
 ### Scope discovery
+
+New connections begin in `pending`. The worker fetches the viewer and repository metadata only. The timer, local sign-in and manual refresh respect this state. Discovery does not set `last_sync_at`.
+
+The client reads `repository_mode` and `selection_generation` from authenticated status and lists candidates with `GET /api/v1/scopes`. When editing a selection, the client also reads all saved IDs from `GET /api/v1/scopes/select`. It submits `generation`, `mode` and `repo_ids` to `POST /api/v1/scopes/select`. A stale generation or an active sync returns 409. Saving the selection advances the generation and queues a sync.
+
+- `selected` requires a nonempty list. New IDs must belong to accessible repositories. A previously selected ID remains valid if access lapses, even after the local repository data is removed. Omitting that ID from the next selection drops it. Repository scans derive both roles from each PR. The worker skips global author queries and search. Saving a new list removes local PRs outside it in the same transaction.
+- `automatic` accepts an empty list during onboarding and keeps the prior discovery rules. Migration 5 assigns this mode to existing connections.
 
 #### Maintainer view
 

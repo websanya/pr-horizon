@@ -82,7 +82,8 @@ async fn register(app: &Router, auth: &[(&str, &str)]) -> String {
     let manifest: Value = serde_json::from_str(&hidden.replace("&quot;", "\"")).unwrap();
     assert_eq!(manifest["default_permissions"], permissions());
     assert_eq!(manifest["public"], false);
-    assert_eq!(manifest["hook_attributes"]["active"], false);
+    assert!(manifest.get("hook_attributes").is_none());
+    assert_eq!(manifest["default_events"], json!([]));
     assert_eq!(manifest["redirect_url"], format!("{ORIGIN}{CALLBACK}"));
     assert_eq!(
         manifest["callback_urls"],
@@ -247,6 +248,39 @@ async fn manifest_installs_once_and_supports_oauth_and_refresh_after_restart() {
     );
     assert!(sync.is_sync_in_progress());
     sync.run_once().await.unwrap();
+    let (_, _, pending) = call(&restarted, "GET", AUTH, &auth, None).await;
+    assert_eq!(pending["repository_mode"], "pending");
+    assert!(pending["last_sync_at"].is_null());
+    assert_eq!(
+        count(&fx.pool, "SELECT COUNT(*) FROM pull_requests").await,
+        0
+    );
+    let path = "/api/v1/scopes/select";
+    let select = json!({"mode":"selected","repo_ids":["R_app"],"generation":pending["selection_generation"]});
+    assert_eq!(
+        call(&restarted, "POST", path, &auth[..1], Some(select.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&restarted, "POST", path, &auth, Some(select)).await.0,
+        StatusCode::OK
+    );
+    assert!(sync.is_sync_in_progress());
+    sync.run_once().await.unwrap();
+    assert_eq!(
+        count(&fx.pool, "SELECT COUNT(*) FROM pull_requests").await,
+        2
+    );
+    assert_eq!(
+        count(
+            &fx.pool,
+            "SELECT COUNT(*) FROM pull_requests WHERE base_repo_id != 'R_app'"
+        )
+        .await,
+        0
+    );
     assert_eq!(
         stored_credentials(&fx.pool, &key).await.access_token,
         "ghu_second"

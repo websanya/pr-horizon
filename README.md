@@ -8,7 +8,7 @@ It keeps two queues apart, pull requests in repositories you are responsible for
 
 ## Status
 
-P0, P1, and P2 are complete (`v0.4.0`). The license is MIT.
+P0, P1, and P2 are complete (`v0.5.0`). The license is MIT.
 
 ## What works now
 
@@ -20,7 +20,7 @@ P0, P1, and P2 are complete (`v0.4.0`). The license is MIT.
 - Local session authentication with Argon2id password verification and CSRF checks
 - Encrypted storage for GitHub credentials, keyed by `PR_HORIZON_MASTER_KEY`
 - Private GitHub App registration from the dashboard, OAuth with PKCE and optional fine-grained PAT login
-- Automatic first sync when you connect GitHub or sign in with a connected account that has never synced
+- Repository selection before the first PR sync, with one selection for both queues
 - Live read-only sync for the `Maintainer` and `My PRs` queues, with `ETag` caching and a GraphQL budget reserve
 - If a sync stops before it can read every page, the dashboard shows `Partial coverage` and keeps previously fetched checks for the same commit
 - Expand `Partial coverage` after signing in to see which stage, repository, PR or field GitHub could not return. The server keeps up to 32 grouped entries in memory until the next sync, reconnection or restart. Repositories invisible to the connection can go undetected.
@@ -94,14 +94,27 @@ docker compose build
 Set `PR_HORIZON_PUBLIC_ORIGIN` to the origin you use to open the dashboard. Use HTTPS behind a reverse proxy. Keep the master key and local password hash configured. For a new installation, leave the three `PR_HORIZON_GITHUB_APP_*` settings and the bootstrap token empty.
 
 1. Sign in locally and choose **Set up GitHub App**.
-2. Review the [app registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) on GitHub and create the private app. It requests read access to metadata, pull requests, issues, checks and commit statuses.
-3. Install the app on the repositories you want to monitor. Return to the dashboard and choose **Connect GitHub App** to authorize your account. The first sync starts automatically.
+2. Choose **Verify access on GitHub**. Complete any sign-in challenge in the new tab. Leave the manual registration form blank and return to PR Horizon.
+3. Choose **Continue with manifest**. Review the [app registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) on GitHub and create the private app. It requests read access to metadata, pull requests, issues, checks and commit statuses.
+4. Install the app on GitHub. Return to the dashboard and choose **Connect GitHub App** to authorize your account.
+5. Choose the repositories to monitor in PR Horizon and save the selection. The first PR sync starts automatically.
+
+PR Horizon uses polling and omits the webhook configuration. If GitHub asks you to sign in again and shows an empty form, return to **Set up GitHub App** and repeat the verification step before continuing.
 
 The server encrypts the OAuth client configuration in SQLite. Keep the original master key when restoring a backup. Disconnecting GitHub removes the user connection and keeps the app registration for reuse. To use an existing app, set all three OAuth settings together. They take precedence over a saved registration. Disconnect and reconnect when switching app identities so the refresh token belongs to the new client.
 
 If the origin changes or the master key is unavailable, restore the original settings first. To replace a deleted app, disconnect GitHub and forget the saved registration on the connection screen. This removes only the local configuration. Manage the app itself on GitHub.
 
 The dashboard reads the default branch from the REST repository list. If the branch is unknown, the dependency graph keeps the last known links and the coverage report identifies the affected repository.
+
+## Choose repositories
+
+New connections discover repository names, permissions and default branches before importing any pull requests. The list can include public repositories outside your GitHub App installation. The same selection step applies to a personal access token.
+
+- `Select repositories` starts with an empty list. Search by owner or repository name. Your selection limits both Maintainer and My PRs. New repositories stay out until you add them in Scopes. Removing a repository deletes its local pull requests and their local settings.
+- `Use automatic coverage` includes repositories you own, administer or maintain. My PRs can also include contributions to other repositories. Scopes adjusts the Maintainer queue in this mode.
+
+Existing connections keep automatic coverage when upgrading from v0.4. To choose a different mode, disconnect and reconnect. Disconnecting clears the local GitHub data and keeps the registered app.
 
 ## Checks
 

@@ -198,7 +198,6 @@ pub(super) async fn register(
         "callback_urls":[format!("{origin}{}", registration_store::OAUTH_PATH)],
         "setup_url":format!("{origin}/"),
         "public":false, "request_oauth_on_install":false,
-        "hook_attributes":{"active":false,"url":format!("{origin}/api/v1/github/webhook")},
         "default_events":[],
         "default_permissions":registration_store::permissions()
     })

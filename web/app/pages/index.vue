@@ -15,6 +15,7 @@ import { isManifestRegisterUrl } from '../utils/githubManifest'
 import AccountDialog from '../components/AccountDialog.vue'
 import AppHeader from '../components/AppHeader.vue'
 import AuthGate from '../components/AuthGate.vue'
+import RepositoryOnboarding from '../components/RepositoryOnboarding.vue'
 import BucketFilterBar from '../components/BucketFilterBar.vue'
 import PrTableDesktop from '../components/PrTableDesktop.vue'
 import PrCardListMobile from '../components/PrCardListMobile.vue'
@@ -102,6 +103,7 @@ function isGated(status: AuthStatusResponse): boolean {
 }
 
 const gated = computed(() => authStatus.value !== null && isGated(authStatus.value))
+const pendingRepository = computed(() => !!authStatus.value && !isGated(authStatus.value) && !authStatus.value.demo_mode && authStatus.value.repository_mode === 'pending')
 
 const AUTH_ERRORS: Record<string, string> = {
   manifest_failed: 'GitHub App registration failed. Check GitHub settings/apps for an app that may already have been created before trying again.',
@@ -261,9 +263,9 @@ async function refreshStatus(): Promise<void> {
       applyStatus(status, eventAtStart === syncEvent.value)
     }
   } catch {
-    if (started === epoch && auth === authEpoch && request === statusRequest && active) {
+    if (started === epoch && auth === authEpoch && request === statusRequest && (active || pendingRepository.value)) {
       if (initialSyncPending.value) initialSyncError.value = 'Could not check the initial GitHub sync.'
-      else statusError.value = 'Could not refresh coverage status. Showing the last available report.'
+      else statusError.value = pendingRepository.value ? 'Could not check repository discovery.' : 'Could not refresh coverage status. Showing the last available report.'
       initialSyncTimer = setTimeout(refreshStatus, statusRetryDelay)
       statusRetryDelay = Math.min(statusRetryDelay * 2, 60000)
     }
@@ -358,7 +360,7 @@ function setSnooze(until: string | null): void {
 }
 
 async function sync(): Promise<void> {
-  if (!active || syncing.value) return
+  if ((!active && !pendingRepository.value) || syncing.value) return
   const started = epoch
   syncRequested.value = true
   actionError.value = null
@@ -366,7 +368,8 @@ async function sync(): Promise<void> {
     const event = await api.triggerSync()
     if (started !== epoch) return
     syncEvent.value = event
-    refreshAll()
+    if (pendingRepository.value) await refreshStatus()
+    else refreshAll()
   } catch (error) {
     if (started !== epoch) return
     actionError.value = errorStatus(error) === 501
@@ -553,6 +556,7 @@ function gateStatus(status: AuthStatusResponse): AuthStatusResponse {
     github_app_install_url: status.authenticated ? status.github_app_install_url : null,
     github_manifest_registered: status.authenticated ? status.github_manifest_registered : false,
     github_manifest_problem: status.authenticated ? status.github_manifest_problem : null,
+    repository_mode: undefined, selection_generation: undefined,
   }
 }
 
@@ -569,6 +573,12 @@ function applyStatus(status: AuthStatusResponse, currentEvent = true): void {
   initialSyncError.value = null
   if (isGated(status)) {
     if (active) stopSession()
+    return
+  }
+  if (!status.demo_mode && status.repository_mode === 'pending') {
+    if (active) stopSession()
+    if (status.sync_in_progress) initialSyncTimer = setTimeout(refreshStatus, 3000)
+    else if (currentEvent) syncEvent.value = null
     return
   }
   if (!active) startSession()
@@ -598,7 +608,7 @@ async function loadAuth(): Promise<void> {
 // Locks the UI locally instead of refetching, so a repeating 401 cannot restart the session in a loop.
 function handleUnauthorized(): void {
   const status = authStatus.value
-  if (!status || (!active && (!status.local_auth_required || !status.authenticated))) return
+  if (!status || (!active && !pendingRepository.value && (!status.local_auth_required || !status.authenticated))) return
   authEpoch += 1
   stopSession()
   if (status.local_auth_required) {
@@ -848,6 +858,21 @@ onBeforeUnmount(() => {
       @theme="toggleTheme"
     />
 
+    <RepositoryOnboarding
+      v-else-if="pendingRepository"
+      :status="authStatus"
+      :syncing="syncing"
+      :busy="accountBusy || syncRequested"
+      :error="accountError ?? actionError"
+      :status-error="statusError ?? initialSyncError"
+      @retry="sync"
+      @refresh="refreshStatus"
+      @saved="refreshStatus"
+      @conflict="refreshStatus"
+      @logout="handleLogout"
+      @disconnect="handleDisconnect"
+    />
+
     <template v-else>
       <AppHeader
         :view="view"
@@ -935,7 +960,7 @@ onBeforeUnmount(() => {
         @load-timeline="loadTimeline"
         @open-pr="open"
       />
-      <ScopesDialog v-model:visible="scopesOpen" @changed="onScopesChanged" />
+      <ScopesDialog v-model:visible="scopesOpen" :selected-mode="!authStatus.demo_mode && authStatus.repository_mode === 'selected'" :generation="authStatus.selection_generation" @changed="onScopesChanged" @conflict="refreshStatus" />
       <HorizonCommandPalette v-model:visible="paletteOpen" :items="items" @command="onCommand" @jump="open" />
       <AccountDialog
         v-model:visible="accountOpen"

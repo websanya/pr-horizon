@@ -11,6 +11,7 @@ import type {
   PrView,
   SavedView,
   ScopeItem,
+  SelectScopesRequest,
   SyncStatusEvent,
   TimelinePage,
   UpdateScopeRequest,
@@ -120,6 +121,10 @@ export function usePrApi() {
     getMe: (signal?: AbortSignal) => request<MeResponse>('/me', { signal }),
 
     getScopes: (signal?: AbortSignal) => request<ScopeItem[]>('/scopes', { signal }),
+
+    getSelectedScopeIds: (signal?: AbortSignal) => request<string[]>('/scopes/select', { signal }),
+
+    selectScopes: (body: SelectScopesRequest, signal?: AbortSignal) => request<OkResponse>('/scopes/select', { method: 'POST', body, signal }),
 
     updateScope: (repoId: string, body: UpdateScopeRequest) =>
       request<OkResponse>(`/scopes/${encodeURIComponent(repoId)}`, { method: 'PATCH', body }),

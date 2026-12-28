@@ -100,6 +100,13 @@ export interface ScopeItem {
   checked_at: string
 }
 
+export type RepositoryMode = 'pending' | 'selected' | 'automatic'
+export interface SelectScopesRequest {
+  generation: number
+  mode: 'selected' | 'automatic'
+  repo_ids: string[]
+}
+
 export interface PrListItem {
   id: string
   repo_id: string
@@ -412,6 +419,8 @@ export interface AuthStatusResponse {
   local_auth_required: boolean
   authenticated: boolean
   github_connected: boolean
+  repository_mode?: RepositoryMode
+  selection_generation?: number
   github_app_configured: boolean
   github_manifest_available?: boolean
   github_manifest_registered?: boolean

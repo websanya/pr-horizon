@@ -23,7 +23,7 @@ use crate::auth::{EncryptedBlob, MasterKey, StoredCredentials};
 use crate::domain::{PrState, RateBudgetView, SyncStatusEvent};
 use crate::github::{
     ExternalPr, GitHubAppConfig, GitHubClient, GitHubError, PrArtifactsFetch, RepoDiscoveryResult,
-    empty_budget, merge_budget,
+    empty_budget, graphql_budget_low, is_fatal, merge_budget,
 };
 use crate::storage::{self, ArtifactRefreshCandidate, EncryptedCredentialRecord, SyncedPrInput};
 use crate::telemetry::{AppMetrics, SyncOutcome};
@@ -34,7 +34,6 @@ const CLOSED_WINDOW_DAYS: i64 = 30;
 const REFRESH_MARGIN_MINUTES: i64 = 5;
 const DEFAULT_BACKOFF_SECS: u64 = 60;
 const MAX_BACKOFF_SECS: u64 = 24 * 60 * 60;
-const GRAPHQL_BUDGET_RESERVE: i64 = 200;
 const BUDGET_FALLBACK_BACKOFF_MINUTES: i64 = 5;
 const MAX_CONSECUTIVE_FORBIDDEN: u32 = 3;
 const FORBIDDEN_BACKOFF_SECS: i64 = 60;
@@ -129,17 +128,6 @@ struct Pass {
     backoff: Option<String>,
 }
 
-/// Errors that make every further request pointless.
-fn is_fatal(error: &GitHubError) -> bool {
-    matches!(
-        error,
-        GitHubError::RateLimited { .. }
-            | GitHubError::Unauthorized
-            | GitHubError::RefreshRevoked
-            | GitHubError::InvalidAppCredentials
-    )
-}
-
 /// Turns a rejected generation-guarded write into a cancelled pass.
 fn still_current(written: bool) -> Result<(), PassError> {
     if written {
@@ -151,11 +139,7 @@ fn still_current(written: bool) -> Result<(), PassError> {
 
 /// Stops the pass while some GraphQL budget is still left.
 fn reserve_reached(pass: &mut Pass) -> bool {
-    if pass
-        .budget
-        .graphql_remaining
-        .is_none_or(|remaining| remaining >= GRAPHQL_BUDGET_RESERVE)
-    {
+    if !graphql_budget_low(&pass.budget) {
         return false;
     }
     pass.budget.backoff_until = Some(

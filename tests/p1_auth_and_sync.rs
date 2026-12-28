@@ -976,3 +976,279 @@ async fn sso_partial_discovery_skips_etag_and_purge() {
             .all(|r| !r.headers.contains_key("if-none-match"))
     );
 }
+
+#[tokio::test]
+async fn coverage_authored_history_reaches_the_cutoff_on_page_six() {
+    check_authored_history(None, 0).await;
+}
+
+#[tokio::test]
+async fn coverage_bounds_extra_requests_without_dropping_history() {
+    check_authored_history(Some(404), 50).await;
+    check_authored_history(Some(403), 1).await;
+}
+
+async fn check_authored_history(page_error: Option<u16>, extra_requests: u64) {
+    let server = MockServer::start().await;
+    let fake = FakeGitHub {
+        base: server.uri(),
+        phase: Arc::new(AtomicU8::new(INITIAL)),
+        now: Utc::now(),
+    };
+    let since = fake.now - TimeDelta::days(30);
+    Mock::given(any())
+        .respond_with(move |req: &wiremock::Request| {
+            if req.url.path() == "/search/issues" {
+                return ResponseTemplate::new(200)
+                    .set_body_json(json!({"total_count": 0, "incomplete_results": false}));
+            }
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let vars = &body["variables"];
+            if vars["id"].is_string() {
+                return ResponseTemplate::new(page_error.unwrap());
+            }
+            let closed = vars["states"][0] == "CLOSED";
+            let offset = vars["cursor"]
+                .as_str()
+                .map_or(0, |s| s.parse::<i64>().unwrap());
+            let mut nodes = Vec::new();
+            if closed {
+                for n in offset..offset + vars["first"].as_i64().unwrap() {
+                    let mut pr = fake.pr(&format!("PR_{n}"), n + 10, "feat", "main", true);
+                    pr["state"] = json!("CLOSED");
+                    pr["updatedAt"] = json!(fake.ago(if n < 129 { 1 } else { 31 * 24 }));
+                    pr["closedAt"] = pr["updatedAt"].clone();
+                    if page_error.is_some() {
+                        let commit = &mut pr["commits"]["nodes"][0]["commit"];
+                        commit["id"] = json!(format!("C_{n}"));
+                        commit["statusCheckRollup"]["contexts"] = json!({
+                            "totalCount":31, "nodes":check_runs(1..=30),
+                            "pageInfo":{"hasNextPage":true,"endCursor":"after-30"}
+                        });
+                    }
+                    nodes.push(pr);
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({"data":{"viewer":{"pullRequests":{
+                "nodes": nodes, "totalCount": if closed { 200 } else { 0 },
+                "pageInfo":{"hasNextPage":closed,"endCursor":(offset + 25).to_string()}
+            }}}}))
+        })
+        .expect(8 + extra_requests)
+        .mount(&server)
+        .await;
+    let res = client(&server)
+        .fetch_authored_prs("test", "U_viewer", since)
+        .await
+        .unwrap();
+    assert_eq!(res.items.len(), 129);
+    assert_eq!(res.items.last().unwrap().pr.id, "PR_128");
+    assert_eq!(res.complete, page_error.is_none());
+}
+
+fn check_runs(ids: std::ops::RangeInclusive<i64>) -> Vec<Value> {
+    ids.map(|id| {
+        json!({
+            "__typename": "CheckRun", "name": format!("ci-{id}"), "databaseId": id,
+            "status": "COMPLETED", "conclusion": if id == 113 { "FAILURE" } else { "SUCCESS" }
+        })
+    })
+    .collect()
+}
+
+fn last_check_page() -> Value {
+    json!({"data":{
+        "node":{"oid":"sha-10","statusCheckRollup":{"contexts":{
+            "totalCount":113, "nodes":check_runs(31..=113), "pageInfo":{"hasNextPage":false}
+        }}},
+        "rateLimit":{"remaining":4999}
+    }})
+}
+
+async fn checks_server(remaining: i64, continuation: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    let fake = FakeGitHub {
+        base: server.uri(),
+        phase: Arc::new(AtomicU8::new(INITIAL)),
+        now: Utc::now(),
+    };
+    let mut pr = fake.pr("P10", 10, "feat", "main", false);
+    let commit = &mut pr["commits"]["nodes"][0]["commit"];
+    commit["id"] = json!("C10");
+    commit["statusCheckRollup"]["contexts"] = json!({
+        "totalCount":113, "nodes":check_runs(1..=30),
+        "pageInfo":{"hasNextPage":true,"endCursor":"after-30"}
+    });
+    Mock::given(any())
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let vars = &body["variables"];
+            if vars["id"] == "C10" && vars["cursor"] == "after-30" {
+                return continuation.clone();
+            }
+            let rate = json!({"remaining": remaining});
+            let data = if vars["ids"] == json!(["P10"]) {
+                json!({"nodes":[pr],"rateLimit":rate})
+            } else {
+                let nodes = if vars["states"][0] == "OPEN" {
+                    json!([pr])
+                } else {
+                    json!([])
+                };
+                json!({"repository":{"id":"R_app","pullRequests":{
+                    "nodes":nodes, "pageInfo":{"hasNextPage":false}
+                }},"rateLimit":rate})
+            };
+            ResponseTemplate::new(200).set_body_json(json!({"data":data}))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn coverage_reconcile_reads_the_late_failure_and_budget() {
+    let server = checks_server(
+        5000,
+        ResponseTemplate::new(200).set_body_json(last_check_page()),
+    )
+    .await;
+    let result = client(&server)
+        .reconcile_open_nodes("test", "U_viewer", &["P10".into()])
+        .await
+        .unwrap();
+    let pr = &result.items[0].pr;
+    assert_eq!(pr.checks.len(), 113);
+    assert_eq!(pr.checks[112].conclusion.as_deref(), Some("failure"));
+    assert!(pr.checks_observable && result.complete);
+    assert_eq!(result.rate_budget.graphql_remaining, Some(4999));
+}
+
+#[tokio::test]
+async fn coverage_inconsistent_check_pages_leave_the_pr_partial() {
+    let mut wrong_head = last_check_page();
+    wrong_head["data"]["node"]["oid"] = json!("other");
+    let mut different_total = last_check_page();
+    different_total["data"]["node"]["statusCheckRollup"]["contexts"]["totalCount"] = json!(114);
+    let mut repeated_cursor = last_check_page();
+    repeated_cursor["data"]["node"]["statusCheckRollup"]["contexts"]["pageInfo"] =
+        json!({"hasNextPage":true,"endCursor":"after-30"});
+    let mut duplicate = last_check_page();
+    duplicate["data"]["node"]["statusCheckRollup"]["contexts"]["nodes"][0]["databaseId"] = json!(1);
+    for (page, accepted) in [
+        (wrong_head, 30),
+        (different_total, 30),
+        (repeated_cursor, 113),
+        (duplicate, 112),
+    ] {
+        let server = checks_server(5000, ResponseTemplate::new(200).set_body_json(page)).await;
+        let result = client(&server)
+            .reconcile_open_nodes("test", "U_viewer", &["P10".into()])
+            .await
+            .unwrap();
+        assert!(!result.complete);
+        assert!(!result.items[0].pr.checks_observable);
+        assert_eq!(result.items[0].pr.checks.len(), accepted);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn coverage_check_paging_obeys_the_reserve_and_retry_after() {
+    let limited = ResponseTemplate::new(429).insert_header("retry-after", "60");
+    let server = checks_server(199, limited.clone()).await;
+    let result = client(&server)
+        .reconcile_open_nodes("test", "U_viewer", &["P10".into()])
+        .await
+        .unwrap();
+    assert!(!result.complete && !result.items[0].pr.checks_observable);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let server = checks_server(5000, limited).await;
+    let err = client(&server)
+        .reconcile_open_nodes("test", "U_viewer", &["P10".into()])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        pr_horizon::github::GitHubError::RateLimited {
+            retry_after_secs: Some(60)
+        }
+    ));
+}
+
+#[tokio::test]
+async fn coverage_incomplete_resync_keeps_known_failures_on_the_same_head() {
+    let fx = fixture().await;
+    let now = Utc::now();
+    storage::upsert_account(
+        &fx.pool, ACCOUNT, "U_viewer", "octo", None, None, "pat", now,
+    )
+    .await
+    .unwrap();
+    let mut page = last_check_page();
+    let extra = &mut page["data"]["node"]["statusCheckRollup"]["contexts"]["nodes"];
+    extra[81]["name"] = json!("ci-late");
+    extra[81]["checkSuite"] = json!({"app":{"slug":"status"}});
+    extra[82] =
+        json!({"__typename":"StatusContext","id":"S113","context":"ci-late","state":"FAILURE"});
+    let server = checks_server(5000, ResponseTemplate::new(200).set_body_json(&page)).await;
+    let repo = client(&server)
+        .reconcile_open_nodes("test", "U_viewer", &["P10".into()])
+        .await
+        .unwrap()
+        .items
+        .remove(0)
+        .repo;
+    storage::upsert_discovered_repos(&fx.pool, ACCOUNT, "octo", &[repo], true, now)
+        .await
+        .unwrap();
+
+    let mut error = page.clone();
+    error["errors"] = json!([{"type":"FORBIDDEN", "message":"cannot read checks"}]);
+    let broken = checks_server(5000, ResponseTemplate::new(200).set_body_json(error)).await;
+    page["data"]["node"]["statusCheckRollup"]["contexts"]["nodes"][82]["id"] = json!("S114");
+    page["data"]["node"]["statusCheckRollup"]["contexts"]["nodes"][82]["context"] =
+        json!("CI-Late");
+    page["data"]["node"]["statusCheckRollup"]["contexts"]["nodes"][82]["state"] = json!("SUCCESS");
+    let mut partial = page.clone();
+    partial["data"]["node"]["statusCheckRollup"]["contexts"]["nodes"][0] = Value::Null;
+    let replaced = checks_server(5000, ResponseTemplate::new(200).set_body_json(partial)).await;
+    page["data"]["node"]["statusCheckRollup"]["contexts"]["nodes"][82]["id"] = json!("S115");
+    let recovered = checks_server(5000, ResponseTemplate::new(200).set_body_json(page)).await;
+    for (server, received, failures) in [
+        (&server, 113, 1),
+        (&broken, 30, 1),
+        (&replaced, 112, 0),
+        (&recovered, 113, 0),
+    ] {
+        let result = client(server)
+            .fetch_repo_prs(
+                "test",
+                "octo",
+                "app",
+                "R_app",
+                "U_viewer",
+                now - TimeDelta::days(30),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.complete, received == 113);
+        assert_eq!(result.prs[0].checks_observable, received == 113);
+        assert_eq!(result.prs[0].checks.len(), received);
+        storage::upsert_synced_pr_batch(&fx.pool, ACCOUNT, &result.prs, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&fx.pool, "SELECT COUNT(*) FROM check_runs").await,
+            113
+        );
+        assert_eq!(
+            count(
+                &fx.pool,
+                "SELECT COUNT(*) FROM check_runs WHERE conclusion = 'failure'"
+            )
+            .await,
+            failures
+        );
+    }
+}

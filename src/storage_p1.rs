@@ -1482,19 +1482,43 @@ async fn insert_discussion(
     Ok(())
 }
 
-/// Replaces the checks of the current head; checks of other commits are left alone.
-async fn replace_head_checks(
+/// Update the current head's checks. Only a complete snapshot replaces the whole set.
+async fn upsert_head_checks(
     conn: &mut SqliteConnection,
     account_id: &str,
     pr: &SyncedPrInput,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM check_runs WHERE account_id = ?1 AND pr_id = ?2 AND head_sha = ?3")
+    // A partial page cannot prove that a previously observed check disappeared.
+    if pr.replace_checks {
+        sqlx::query(
+            "DELETE FROM check_runs WHERE account_id = ?1 AND pr_id = ?2 AND head_sha = ?3",
+        )
         .bind(account_id)
         .bind(&pr.id)
         .bind(pr.head_sha.as_deref())
         .execute(&mut *conn)
         .await?;
+    }
+    let status_prefix = format!("{}:status:", pr.id);
     for check in &pr.checks {
+        // A commit status can get a new ID for the same context. A CheckRun
+        // with that name is independent, even when its app slug is "status".
+        if !pr.replace_checks && check.id.starts_with(&status_prefix) {
+            sqlx::query(
+                "DELETE FROM check_runs
+                 WHERE account_id = ?1 AND pr_id = ?2 AND head_sha = ?3
+                   AND name = ?4 COLLATE NOCASE
+                   AND instr(id, ?5) = 1 AND id <> ?6",
+            )
+            .bind(account_id)
+            .bind(&pr.id)
+            .bind(&check.head_sha)
+            .bind(&check.name)
+            .bind(&status_prefix)
+            .bind(&check.id)
+            .execute(&mut *conn)
+            .await?;
+        }
         sqlx::query(
             "INSERT INTO check_runs (account_id, id, pr_id, head_sha, name, provider, status,
                conclusion, is_required, attempt, details_url, started_at, completed_at)
@@ -1647,11 +1671,7 @@ async fn write_pr_batch(
         clear_complete_children(conn, account_id, pr).await?;
         insert_discussion(conn, account_id, pr).await?;
         insert_links_and_events(conn, account_id, pr).await?;
-        // A truncated but non-empty page is still newer than what is stored (the row is marked
-        // unobservable); without this, PRs with more checks than one page never get any.
-        if pr.replace_checks || !pr.checks.is_empty() {
-            replace_head_checks(conn, account_id, pr).await?;
-        }
+        upsert_head_checks(conn, account_id, pr).await?;
         if pr.replace_dependencies {
             sqlx::query("DELETE FROM dependency_edges WHERE account_id = ?1 AND pr_id = ?2")
                 .bind(account_id)

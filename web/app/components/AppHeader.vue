@@ -149,13 +149,13 @@ const rate = computed<string | null>(() => {
       <WlButton size="sm" @click="emit('scopes')">Scopes</WlButton>
       <div class="actions-more" :class="{ expanded: showMore }">
         <button ref="moreBtn" type="button" class="actions-summary" :aria-expanded="showMore" @click="showMore = !showMore">More</button>
-        <div class="actions-inner" @click="closeMore">
-          <WlButton size="sm" :aria-pressed="analyticsOpen" @click="emit('analytics')">Analytics</WlButton>
+        <div class="actions-inner">
+          <WlButton size="sm" :aria-pressed="analyticsOpen" @click="closeMore(); emit('analytics')">Analytics</WlButton>
           <WlButton size="sm" @click="emit('palette')">
             <span class="cmd">Commands <WlKbd :keys="['Ctrl/⌘', 'K']" class="kbd-desktop" /></span>
           </WlButton>
           <WlButton size="sm" @click="emit('account')">Account</WlButton>
-          <WlButton size="sm" :aria-label="dark ? 'Switch to light theme' : 'Switch to dark theme'" @click="emit('theme')">
+          <WlButton size="sm" :aria-label="dark ? 'Switch to light theme' : 'Switch to dark theme'" @click="closeMore(); emit('theme')">
             {{ dark ? '☾ Dark' : '☀ Light' }}
           </WlButton>
         </div>

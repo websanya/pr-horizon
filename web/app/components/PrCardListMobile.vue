@@ -12,7 +12,7 @@ const DUAL: UiMeta = { label: 'Both roles', icon: 'lucide:users', tone: 'accent'
 <template>
   <ul v-if="items.length" class="list" aria-label="Pull requests">
     <li v-for="item in items" :key="item.id">
-      <button type="button" class="row" :aria-current="cursorId === item.id ? 'true' : undefined" @focus="emit('cursor', item.id)" @click="emit('select', item.id)">
+      <button type="button" class="row" :data-row-id="item.id" :aria-current="cursorId === item.id ? 'true' : undefined" @focus="emit('cursor', item.id)" @click="emit('select', item.id)">
         <span class="line">
           <span class="mono">{{ item.repo_full_name }} #{{ item.number }}</span>
           <span v-if="item.unread" class="chip">&#9679; Unread</span>

@@ -122,6 +122,10 @@ If a repository disappears from a complete discovery, its data becomes unavailab
 
 Use **Views** to save filters for pull requests or issues. Press `j` or `k` to move between rows, `Enter` to open the focused row and `Escape` to close the details.
 
+The dashboard checks for a new build when it reconnects, when you return to the tab and once a minute while the tab is visible. After a deployment, it waits until you finish editing and close any dialogs, then reloads the page automatically.
+
+The URL keeps your filters. PR Horizon fetches the previously loaded pages again, up to 5,000 rows, and returns to the same pull request or issue. If that row has left the queue, the dashboard uses the previous scroll position. Keyboard navigation resumes from the focused row.
+
 ## Track issues
 
 Choose **Issues** and switch between **Maintainer** and **My Issues**. Search by title, repository, number, author, label or assignee. **Analytics** shows counts for the active queue.

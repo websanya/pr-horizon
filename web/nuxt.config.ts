@@ -37,6 +37,8 @@ export default defineNuxtConfig({
   },
 
   experimental: {
+    // The dashboard checks the build before restoring its queue.
+    checkOutdatedBuildInterval: false,
     // Avoids the inline import map so a strict script-src policy stays possible.
     entryImportMap: false,
   },
@@ -64,6 +66,7 @@ export default defineNuxtConfig({
 
   pwa: {
     registerType: 'autoUpdate',
+    injectRegister: false,
     manifest: {
       id: '/',
       name: 'PR Horizon',
@@ -105,6 +108,7 @@ export default defineNuxtConfig({
       clientsClaim: true,
     },
     client: {
+      registerPlugin: false,
       installPrompt: false,
     },
     devOptions: {

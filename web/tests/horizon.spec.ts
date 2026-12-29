@@ -17,7 +17,7 @@ import StatusChip from '../app/components/StatusChip.vue'
 import { BUNDLED_ICONS } from '../app/constants/icons'
 import { createLegatoIcons } from '../app/utils/legatoIcons'
 import { artifactMeta, blockerMeta, checkRunState, safeExternalUrl } from '../app/composables/useFormat'
-import { setCsrfToken, setUnauthorizedHandler, usePrApi } from '../app/composables/usePrApi'
+import { hasPendingWrites, setCsrfToken, setUnauthorizedHandler, usePrApi } from '../app/composables/usePrApi'
 import type { AnalyticsResponse, ArtifactFreshness, AuthStatusResponse, BucketCounts, DependencyEdgeItem, DependencyKind, PrView } from '../app/types/api'
 import { BLOCKER_KINDS, defaultFilters, fromParams, toParams, type PrFilters } from '../app/utils/filters'
 import { loadSavedViews, SAVED_VIEWS_KEY, storeSavedViews } from '../app/utils/savedViews'
@@ -237,6 +237,18 @@ describe('usePrApi auth', () => {
     expect(fetchMock.mock.calls[0]?.[1].headers).toEqual({ 'X-CSRF-Token': 'abc' })
     expect(fetchMock.mock.calls[1]?.[1].headers).toEqual({ 'X-CSRF-Token': 'abc' })
     expect(fetchMock.mock.calls[2]?.[1].headers).toBeUndefined()
+  })
+
+  it('waits for all writes before a dashboard update, including failed writes', async () => {
+    const call = Promise.withResolvers<void>()
+    vi.stubGlobal('$fetch', vi.fn().mockReturnValueOnce(call.promise).mockRejectedValueOnce(new Error('offline')))
+    const api = usePrApi()
+    const first = api.savePreferences([])
+    await expect(api.triggerSync()).rejects.toThrow('offline')
+    expect(hasPendingWrites()).toBe(true)
+    call.resolve()
+    await first
+    expect(hasPendingWrites()).toBe(false)
   })
 
   it('starts manifest registration with CSRF protection', async () => {

@@ -102,6 +102,7 @@ function onRowClick(detail: object): void {
           <button
             type="button"
             class="title"
+            :data-row-id="row.id"
             :aria-current="cursorId === row.id ? 'true' : undefined"
             :aria-label="`${row.unread ? 'Unread, ' : ''}${row.repo_full_name} #${row.number}: ${row.title}`"
             :title="row.title"

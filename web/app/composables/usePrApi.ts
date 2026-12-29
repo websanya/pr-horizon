@@ -37,6 +37,11 @@ interface ApiOptions {
 // Held in memory only. The session itself lives in an HttpOnly cookie that JS cannot read.
 let csrfToken: string | null = null
 let onUnauthorized: (() => void) | null = null
+let writes = 0
+
+export function hasPendingWrites(): boolean {
+  return writes > 0
+}
 
 export function setCsrfToken(token: string | null): void {
   csrfToken = token
@@ -60,6 +65,7 @@ export function errorStatus(error: unknown): number | null {
 async function request<T>(path: string, options: ApiOptions = {}): Promise<T> {
   const method = options.method ?? 'GET'
   const headers = method !== 'GET' && csrfToken ? { 'X-CSRF-Token': csrfToken } : undefined
+  if (method !== 'GET') writes++
   try {
     const response = await $fetch(`${API_BASE}${path}`, {
       method,
@@ -75,6 +81,8 @@ async function request<T>(path: string, options: ApiOptions = {}): Promise<T> {
   } catch (error) {
     if (errorStatus(error) === 401 && path !== LOGIN_PATH) onUnauthorized?.()
     throw error
+  } finally {
+    if (method !== 'GET') writes--
   }
 }
 

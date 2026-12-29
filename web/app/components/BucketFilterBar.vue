@@ -20,6 +20,7 @@ const emit = defineEmits<{
 }>()
 
 const viewName = ref('')
+defineExpose({ viewName })
 
 const buckets = computed<{ key: BucketKey; label: string; icon: string; count: number | null }[]>(() => [
   { key: 'attention', label: 'Needs attention', icon: '!', count: props.counts?.needs_attention ?? null },

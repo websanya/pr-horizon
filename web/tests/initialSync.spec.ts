@@ -3,6 +3,9 @@ import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AuthGate from '../app/components/AuthGate.vue'
+import PrDetailDrawer from '../app/components/PrDetailDrawer.vue'
+import AnalyticsPanel from '../app/components/AnalyticsPanel.vue'
+import IssuesPanel from '../app/components/IssuesPanel.vue'
 import AppHeader from '../app/components/AppHeader.vue'
 import CoverageDiagnostics from '../app/components/CoverageDiagnostics.vue'
 import RepositoryOnboarding from '../app/components/RepositoryOnboarding.vue'
@@ -13,6 +16,7 @@ const api = vi.hoisted(() => ({
   unauthorized: null as null | (() => void),
   getAuthStatus: vi.fn(),
   listPrs: vi.fn(),
+  getPrDetail: vi.fn(),
   getMe: vi.fn(),
   getScopes: vi.fn(),
   getPreferences: vi.fn(),
@@ -82,6 +86,46 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.resetAllMocks()
+})
+
+describe('scope and kind changes', () => {
+  it('clears open details and analytics when another tab narrows coverage', async () => {
+    vi.stubGlobal('useRoute', () => ({ path: '/', query: { pr: 'old' } }))
+    api.getAuthStatus
+      .mockResolvedValueOnce(status({ sync_in_progress: false, repository_mode: 'automatic', selection_generation: 1 }))
+      .mockResolvedValue(status({ sync_in_progress: false, repository_mode: 'selected', selection_generation: 2 }))
+    let finish!: (data: unknown) => void
+    api.getPrDetail.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = render()
+    await settle()
+    const analytics = wrapper.findComponent(AnalyticsPanel).vm
+    expect(wrapper.findComponent(PrDetailDrawer).props('visible')).toBe(true)
+    wrapper.findComponent(AppHeader).vm.$emit('account')
+    await settle()
+    finish({ pr: { id: 'old' } })
+    await settle()
+    expect(wrapper.findComponent(PrDetailDrawer).props('visible')).toBe(false)
+    expect(wrapper.findComponent(PrDetailDrawer).props('detail')).toBeNull()
+    expect(wrapper.findComponent(AnalyticsPanel).vm).not.toBe(analytics)
+    wrapper.unmount()
+  })
+
+  it('opens a saved issue URL without loading the pull request queues', async () => {
+    vi.stubGlobal('useRoute', () => ({ path: '/', query: { kind: 'issues', issue: 'one', view: 'mine', state: 'closed', label: 'bug' } }))
+    api.getAuthStatus.mockResolvedValue(status({ sync_in_progress: false }))
+    const wrapper = render()
+    await settle()
+    const panel = wrapper.findComponent(IssuesPanel)
+    expect(panel.props('issueId')).toBe('one')
+    expect(panel.props('view')).toBe('mine')
+    expect(panel.props('filters')).toMatchObject({ state: 'closed', label: 'bug' })
+    expect(api.listPrs).not.toHaveBeenCalled()
+    wrapper.findComponent(AppHeader).vm.$emit('update:kind', 'pulls')
+    await settle()
+    expect(api.listPrs).toHaveBeenCalled()
+    expect(wrapper.findComponent(IssuesPanel).exists()).toBe(false)
+    wrapper.unmount()
+  })
 })
 
 describe('initial GitHub sync', () => {

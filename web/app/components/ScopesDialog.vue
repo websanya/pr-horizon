@@ -14,6 +14,7 @@ const scopes = ref<ScopeItem[]>([])
 const loading = ref(false)
 const busy = ref<string | null>(null)
 const error = ref<string | null>(null)
+const picking = ref(false)
 
 async function load(): Promise<void> {
   loading.value = true
@@ -27,7 +28,7 @@ async function load(): Promise<void> {
   }
 }
 
-watch(() => props.visible, (open) => { if (open && !props.selectedMode) void load() }, { immediate: true })
+watch(() => props.visible, (open) => { if (open) { picking.value = false; if (!props.selectedMode) void load() } }, { immediate: true })
 
 async function update(scope: ScopeItem, change: UpdateScopeRequest): Promise<void> {
   busy.value = scope.repo_id
@@ -85,8 +86,12 @@ const ARCHIVED: UiMeta = { label: 'Archived', icon: 'lucide:archive', tone: 'war
     size="lg"
     @update:visible="(value: boolean) => emit('update:visible', value)"
   >
-    <RepositoryPicker v-if="visible && selectedMode" :initial="false" :generation="generation" @saved="emit('changed'); emit('update:visible', false)" @conflict="emit('conflict')" />
+    <RepositoryPicker v-if="visible && (selectedMode || picking)" :initial="false" :generation="generation" :current-mode="selectedMode ? 'selected' : 'automatic'" @saved="emit('changed'); emit('update:visible', false)" @cancel="picking = false" @conflict="emit('conflict')" />
     <template v-else-if="!selectedMode">
+    <div v-if="generation !== undefined" class="mode">
+      <strong>Automatic coverage</strong>
+      <WlButton size="sm" :disabled="busy !== null" @click="picking = true">Choose repositories</WlButton>
+    </div>
     <p v-if="error" role="alert">✕ {{ error }}</p>
     <div v-if="loading" aria-busy="true"><WlSkeleton :lines="6" /></div>
     <WlEmpty v-else-if="!scopes.length" title="No repositories" description="Run a sync to discover repositories." />
@@ -131,6 +136,7 @@ const ARCHIVED: UiMeta = { label: 'Archived', icon: 'lucide:archive', tone: 'war
 </template>
 
 <style scoped>
+.mode { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--wl-space-8); padding-bottom: var(--wl-space-12); }
 ul { list-style: none; margin: 0; padding: 0; }
 li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent); }
 .controls { display: flex; gap: 8px; margin-left: auto; }

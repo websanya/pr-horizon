@@ -57,6 +57,8 @@ macro_rules! label_enum {
 }
 
 label_enum!(RouteLabel {
+    IssuesList => "issues_list",
+    IssueDetail => "issue_detail",
     PrsList => "prs_list",
     PrDetail => "pr_detail",
     PrTimeline => "pr_timeline",

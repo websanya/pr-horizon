@@ -7,7 +7,7 @@ defineProps<{ issues: CoverageIssue[], omitted: number }>()
 <template>
   <details class="coverage">
     <summary>Coverage is partial. View details</summary>
-    <p>Some pull request data or repositories may be missing. This report describes the last sync attempt.</p>
+    <p>Some repositories, pull requests or issues may be missing. This report describes the last sync attempt.</p>
     <ul v-if="issues.length" class="issues" tabindex="0" aria-label="Coverage issues">
       <li v-for="(issue, index) in issues" :key="index">
         <strong>{{ issue.stage }}</strong><template v-if="issue.repository"> · {{ issue.repository }}</template><template v-if="issue.pr_number !== null"> · PR #{{ issue.pr_number }}</template><template v-if="issue.field"> · {{ issue.field }}</template>

@@ -1,4 +1,10 @@
 import type {
+  IssueAction,
+  IssueItem,
+  IssuePage,
+  IssueQuery,
+} from '~/types/issues'
+import type {
   AnalyticsResponse,
   AuthStatusResponse,
   ChecksResponse,
@@ -78,6 +84,19 @@ const prPath = (id: string) => `/prs/${encodeURIComponent(id)}`
 
 export function usePrApi() {
   return {
+    listIssues: (query: IssueQuery, signal?: AbortSignal) =>
+      request<IssuePage>('/issues', { query, signal }),
+
+    getIssue: (id: string, signal?: AbortSignal) =>
+      request<IssueItem>(`/issues/${encodeURIComponent(id)}`, { signal }),
+
+    actOnIssue: (id: string, body: IssueAction, signal?: AbortSignal) =>
+      request<OkResponse>(`/issues/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body,
+        signal,
+      }),
+
     getAuthStatus: (signal?: AbortSignal) => authRequest('/auth/status', { signal }),
 
     login: (password: string) => authRequest(LOGIN_PATH, { method: 'POST', body: { password } }),

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
+mod issues;
 mod manifest_exchange;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -49,7 +50,7 @@ const MAX_EXTRA_CONTEXT_PAGES: usize = 10;
 /// Bound the extra requests spent on history so other repositories can still sync.
 const MAX_CLOSED_CONTEXT_REQUESTS: usize = 50;
 const GRAPHQL_BUDGET_RESERVE: i64 = 200;
-const NODE_CHUNK: usize = 25;
+pub(crate) const NODE_CHUNK: usize = 25;
 const EXCERPT_CHARS: usize = 280;
 /// Optional artifact pagination stops below this many remaining REST requests.
 const REST_BUDGET_RESERVE: i64 = 200;

@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.6.0] - 2026-12-29
+
+Back up SQLite before upgrading. Migrations 6 and 7 store scope settings and issues. Restore that backup before you run an older binary. A fine-grained PAT needs the Issues read permission.
+
+- Change coverage modes in Scopes without reconnecting GitHub or losing local triage.
+- Track open and closed issues in Maintainer and My Issues.
+- Fit the pull request table to laptop screens and collapse mobile filters.
+
 ## [0.5.0] - 2026-12-29
 
 Back up SQLite before upgrading. Migration 5 stores the repository mode. Restore the matching backup if you roll back to an older binary.

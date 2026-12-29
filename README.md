@@ -1,14 +1,10 @@
 # PR Horizon
 
-Personal, self-hosted GitHub pull request dashboard for maintainers and contributors.
-
-Every pull request, in perspective.
-
-It keeps two queues apart, pull requests in repositories you are responsible for and pull requests you sent yourself. GitHub stays the source of truth.
+PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use Maintainer to follow work in repositories you manage. My PRs and My Issues show the work you opened. Pins, read status and snoozes stay local.
 
 ## Status
 
-P0, P1, and P2 are complete (`v0.5.0`). The license is MIT.
+Version `v0.6.0` adds issue tracking and lets you switch repository coverage in Scopes. The license is MIT.
 
 ## What works now
 
@@ -20,7 +16,7 @@ P0, P1, and P2 are complete (`v0.5.0`). The license is MIT.
 - Local session authentication with Argon2id password verification and CSRF checks
 - Encrypted storage for GitHub credentials, keyed by `PR_HORIZON_MASTER_KEY`
 - Private GitHub App registration from the dashboard, OAuth with PKCE and optional fine-grained PAT login
-- Repository selection before the first PR sync, with one selection for both queues
+- Repository selection before the first sync and mode switching in Scopes
 - Live read-only sync for the `Maintainer` and `My PRs` queues, with `ETag` caching and a GraphQL budget reserve
 - If a sync stops before it can read every page, the dashboard shows `Partial coverage` and keeps previously fetched checks for the same commit
 - Expand `Partial coverage` after signing in to see which stage, repository, PR or field GitHub could not return. The server keeps up to 32 grouped entries in memory until the next sync, reconnection or restart. Repositories invisible to the connection can go undetected.
@@ -97,7 +93,7 @@ Set `PR_HORIZON_PUBLIC_ORIGIN` to the origin you use to open the dashboard. Use 
 2. Choose **Verify access on GitHub**. Complete any sign-in challenge in the new tab. Leave the manual registration form blank and return to PR Horizon.
 3. Choose **Continue with manifest**. Review the [app registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) on GitHub and create the private app. It requests read access to metadata, pull requests, issues, checks and commit statuses.
 4. Install the app on GitHub. Return to the dashboard and choose **Connect GitHub App** to authorize your account.
-5. Choose the repositories to monitor in PR Horizon and save the selection. The first PR sync starts automatically.
+5. Choose the repositories to monitor in PR Horizon and save the selection. The first sync starts automatically.
 
 PR Horizon uses polling and omits the webhook configuration. If GitHub asks you to sign in again and shows an empty form, return to **Set up GitHub App** and repeat the verification step before continuing.
 
@@ -109,12 +105,22 @@ The dashboard reads the default branch from the REST repository list. If the bra
 
 ## Choose repositories
 
-New connections discover repository names, permissions and default branches before importing any pull requests. The list can include public repositories outside your GitHub App installation. The same selection step applies to a personal access token.
+New connections discover repository names, permissions and default branches before importing any pull requests or issues. The list can include public repositories outside your GitHub App installation. The same selection step applies to a personal access token.
 
-- `Select repositories` starts with an empty list. Search by owner or repository name. Your selection limits both Maintainer and My PRs. New repositories stay out until you add them in Scopes. Removing a repository deletes its local pull requests and their local settings.
-- `Use automatic coverage` includes repositories you own, administer or maintain. My PRs can also include contributions to other repositories. Scopes adjusts the Maintainer queue in this mode.
+- With **Select repositories**, both queues show only the repositories you choose. New repositories stay out until you add them.
+- With **Use automatic coverage**, Maintainer follows your ownership and permission rules. My PRs and My Issues can include contributions to other repositories.
 
-Existing connections keep automatic coverage when upgrading from v0.4. To choose a different mode, disconnect and reconnect. Disconnecting clears the local GitHub data and keeps the registered app.
+To switch from automatic coverage, open **Scopes**, click **Choose repositories**, then save the list. To return, open **Scopes** and choose **Use automatic coverage**. PR Horizon remembers the last list and your automatic overrides. Changing modes hides out-of-scope work and keeps its history, pins and snoozes. You stay connected to GitHub.
+
+If a repository disappears from a complete discovery, its data becomes unavailable. Two consecutive complete misses remove its local data. Disconnecting GitHub clears local GitHub data and keeps the app registration.
+
+## Track issues
+
+Choose **Issues** and switch between **Maintainer** and **My Issues**. Search by title, repository, number, author, label or assignee. Use **Views** to save filters. **Analytics** shows counts for the active queue.
+
+Open an issue to read its description and recent comments, see the milestone and assignees, or follow the GitHub link. A new update marks the issue unread and wakes it from snooze. An open issue becomes stale after 14 days without an update.
+
+The sync reads up to 20 pages per state and queue and stores up to 30 recent comments per issue. A truncated queue or missing data triggers **Partial coverage**. The GitHub App manifest already requests read access to Issues. If you use a fine-grained token, include that permission.
 
 ## Checks
 

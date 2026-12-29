@@ -1,4 +1,4 @@
-//! PR Horizon: a read-only dashboard for GitHub pull requests.
+//! PR Horizon: a read-only dashboard for GitHub pull requests and issues.
 
 #![forbid(unsafe_code)]
 
@@ -9,6 +9,7 @@ pub mod domain;
 pub mod github;
 pub mod github_spike;
 pub mod http_api;
+pub mod issues;
 mod manifest;
 pub mod storage;
 pub mod sync;

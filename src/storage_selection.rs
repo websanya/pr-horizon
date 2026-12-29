@@ -72,24 +72,12 @@ async fn write_selected_repositories(
         .execute(&mut *conn)
         .await?;
     }
-    sqlx::query(
-        "DELETE FROM pull_requests WHERE account_id = ?1 AND NOT EXISTS
-               (SELECT 1 FROM repo_scopes s WHERE s.account_id = pull_requests.account_id
-                 AND s.repo_id = pull_requests.base_repo_id AND s.manual_override = 1)",
-    )
-    .bind(account_id)
-    .execute(&mut *conn)
-    .await?;
     Ok(())
 }
 
 async fn restore_automatic_scopes(conn: &mut SqliteConnection, account_id: &str) -> Result<()> {
-    sqlx::query("DELETE FROM selected_repositories WHERE account_id = ?1")
-        .bind(account_id)
-        .execute(&mut *conn)
-        .await?;
     let rows = sqlx::query(
-            "SELECT s.repo_id, r.permission, r.owner, a.login, s.write_opt_in
+            "SELECT s.repo_id, r.permission, r.owner, a.login, s.write_opt_in, s.automatic_override, r.missing_discovery_count
              FROM repo_scopes s JOIN repositories r ON r.account_id = s.account_id AND r.id = s.repo_id
              JOIN accounts a ON a.id = s.account_id WHERE s.account_id = ?1",
         )
@@ -101,10 +89,19 @@ async fn restore_automatic_scopes(conn: &mut SqliteConnection, account_id: &str)
         let owned = row
             .try_get::<String, _>("owner")?
             .eq_ignore_ascii_case(&row.try_get::<String, _>("login")?);
-        let (included, reason) =
-            resolve_scope(permission, owned, row.try_get("write_opt_in")?, None);
+        let auto_override: Option<bool> = row.try_get("automatic_override")?;
+        let (included, reason) = if row.try_get::<i64, _>("missing_discovery_count")? > 0 {
+            (false, crate::domain::ScopeReason::Excluded)
+        } else {
+            resolve_scope(
+                permission,
+                owned,
+                row.try_get("write_opt_in")?,
+                auto_override,
+            )
+        };
         sqlx::query(
-            "UPDATE repo_scopes SET included = ?3, reason = ?4, manual_override = NULL
+            "UPDATE repo_scopes SET included = ?3, reason = ?4, manual_override = automatic_override, automatic_override = NULL
                  WHERE account_id = ?1 AND repo_id = ?2",
         )
         .bind(account_id)
@@ -138,11 +135,13 @@ pub async fn select_repositories(
     .bind(generation)
     .fetch_optional(&mut *tx)
     .await?;
-    let allowed = matches!((current.as_deref(), mode), (Some("pending"), "automatic"))
-        && repo_ids.is_empty()
+    let allowed = matches!(
+        (current.as_deref(), mode),
+        (Some("pending" | "selected"), "automatic")
+    ) && repo_ids.is_empty()
         || matches!(
             (current.as_deref(), mode),
-            (Some("pending" | "selected"), "selected")
+            (Some("pending" | "selected" | "automatic"), "selected")
         ) && !repo_ids.is_empty();
     if !allowed {
         return Ok(false);
@@ -186,29 +185,46 @@ pub async fn select_repositories(
         eligibility.push((id, eligible));
     }
     if mode == "selected" {
+        if current.as_deref() == Some("automatic") {
+            sqlx::query(
+                "UPDATE repo_scopes SET automatic_override = manual_override WHERE account_id = ?1",
+            )
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         write_selected_repositories(&mut tx, account_id, repo_ids, &eligibility).await?;
     } else {
         restore_automatic_scopes(&mut tx, account_id).await?;
     }
 
+    invalidate_scope_coverage(&mut tx, account_id, mode).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub(super) async fn invalidate_scope_coverage(
+    conn: &mut SqliteConnection,
+    account_id: &str,
+    mode: &str,
+) -> Result<()> {
     sqlx::query(
         "UPDATE accounts SET repository_mode = ?2, connection_generation = connection_generation + 1,
-         coverage_complete = 0, last_sync_at = NULL WHERE id = ?1",
+         coverage_complete = 0, issues_complete = 0, last_sync_at = NULL WHERE id = ?1",
     )
     .bind(account_id)
     .bind(mode)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     sqlx::query(
         "UPDATE encrypted_credentials SET generation = generation + 1 WHERE account_id = ?1",
     )
     .bind(account_id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     sqlx::query("DELETE FROM http_etags WHERE account_id = ?1")
         .bind(account_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    tx.commit().await?;
-    Ok(true)
+    Ok(())
 }

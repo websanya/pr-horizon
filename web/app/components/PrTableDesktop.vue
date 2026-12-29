@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { PrListItem } from '../types/api'
-import {
-  artifactMeta, blockerMeta, checkMeta, formatRelativeTime, type UiMeta,
-} from '../composables/useFormat'
+import { artifactMeta, blockerMeta, checkMeta, formatRelativeTime, type UiMeta } from '../composables/useFormat'
 import { TABLE_COLUMNS } from '../utils/filters'
+import { ROW_HEIGHT, fitColumns, responsiveColumns } from '../utils/tableLayout'
 import StatusChip from './StatusChip.vue'
 
 defineProps<{
@@ -17,21 +16,56 @@ const emit = defineEmits<{ select: [id: string] }>()
 const hiddenColumns = defineModel<string[]>('hiddenColumns', { required: true })
 const sort = ref()
 
-const columns = TABLE_COLUMNS.map((column) => ({
-  key: column.key,
-  label: column.label,
-  kind: 'virtual' as const,
-  width: column.width,
-}))
-
 const DUAL: UiMeta = { label: 'Both', icon: 'lucide:users', tone: 'accent' }
 const UNREAD: UiMeta = { label: 'Unread', icon: 'lucide:circle-alert', tone: 'accent' }
 const DRAFT = blockerMeta('draft')
+
+const shell = ref<HTMLElement | null>(null)
+const measured = ref(1260)
+let observer: ResizeObserver | undefined
+
+onMounted(() => {
+  const node = shell.value
+  if (!node) return
+  measured.value = Math.round(node.getBoundingClientRect().width)
+  if (typeof ResizeObserver === 'undefined') return
+  observer = new ResizeObserver((entries) => {
+    const width = entries[0]?.contentRect.width ?? 0
+    if (width > 0) measured.value = Math.round(width)
+  })
+  observer.observe(node)
+})
+
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = undefined
+})
+
+const columns = computed(() => fitColumns(responsiveColumns(measured.value, TABLE_COLUMNS, hiddenColumns.value), measured.value)
+  .map(column => ({ ...column, kind: 'virtual' as const })))
+const virtual = { rowHeight: ROW_HEIGHT, overscan: 8 }
+// Optional meta only when the measured table fits it without starving repo and author.
+const roomy = computed(() => measured.value >= 1400)
 
 function reviewMeta(pr: PrListItem): UiMeta {
   if (pr.changes_requested > 0) return blockerMeta('changes_requested')
   if (pr.approvals > 0) return { label: `${pr.approvals} approved`, icon: 'lucide:circle-check', tone: 'success' }
   return { label: 'No decision', icon: 'lucide:eye', tone: 'neutral' }
+}
+
+function detailText(row: PrListItem): string {
+  return [
+    row.title,
+    `${row.repo_full_name} #${row.number}`,
+    row.author_login + (row.author_is_bot ? ' (bot)' : ''),
+    `+${row.additions}/-${row.deletions} · ${row.changed_files} files`,
+    `${reviewMeta(row).label} · ${row.unresolved_threads} open threads`,
+    checkMeta(row.check_state).label,
+    artifactMeta(row.artifact_freshness).label,
+    row.triage.action_label || 'No action suggested',
+    formatRelativeTime(row.last_human_activity_at),
+    row.is_draft ? 'Draft' : '',
+  ].filter(Boolean).join(' · ')
 }
 
 function onRowClick(detail: object): void {
@@ -44,76 +78,118 @@ function onRowClick(detail: object): void {
 </script>
 
 <template>
-  <WlDataTable
-    v-model:hidden-columns="hiddenColumns"
-    v-model:sort="sort"
-    :value="items"
-    :columns="columns"
-    row-key="id"
-    :virtual="{ rowHeight: 40, overscan: 12 }"
-    density="compact"
-    sticky-header
-    resizable-columns
-    height="calc(100dvh - 260px)"
-    aria-label="Pull requests"
-    :loading="loading"
-    empty-message="No pull requests match these filters"
-    @row-click="onRowClick"
-  >
-    <template #cell-repo_pr="{ row }">
-      <div class="cell" :aria-current="cursorId === row.id ? 'true' : undefined">
-        <span v-if="cursorId === row.id" aria-hidden="true">▸</span>
-        <StatusChip v-if="row.unread" :meta="UNREAD" />
-        <button type="button" class="title" :title="row.title" @click.stop="emit('select', row.id)">
-          <span class="mono">{{ row.repo_full_name }} #{{ row.number }}</span> {{ row.title }}
-        </button>
-        <span class="muted">{{ row.author_login }}{{ row.author_is_bot ? ' (bot)' : '' }}</span>
-        <StatusChip v-if="row.is_draft" :meta="DRAFT" />
-        <WlTag v-if="row.labels[0]" size="sm" density="compact" icon="lucide:tag">{{ row.labels[0] }}</WlTag>
-        <StatusChip v-if="row.roles.length > 1" :meta="DUAL" />
-      </div>
-    </template>
-    <template #cell-size="{ row }">
-      <span class="mono">+{{ row.additions }}/-{{ row.deletions }} · {{ row.changed_files }}f</span>
-    </template>
-    <template #cell-review="{ row }">
-      <div class="cell">
-        <StatusChip :meta="reviewMeta(row)" />
-        <span class="muted">{{ row.unresolved_threads }} open</span>
-      </div>
-    </template>
-    <template #cell-ci="{ row }">
-      <StatusChip :meta="checkMeta(row.check_state)" />
-    </template>
-    <template #cell-evidence="{ row }">
-      <StatusChip :meta="artifactMeta(row.artifact_freshness)" />
-    </template>
-    <template #cell-issue="{ row }">
-      <span v-if="row.issue_count" class="mono">{{ row.issue_count }} linked</span>
-      <span v-else class="muted">No links</span>
-    </template>
-    <template #cell-dependency="{ row }">
-      <span v-if="row.dependency_count" class="mono">{{ row.dependency_count }} linked</span>
-      <span v-else class="muted">None found</span>
-    </template>
-    <template #cell-activity="{ row }">
-      <span class="muted">
-        Human {{ formatRelativeTime(row.last_human_activity_at) }}, any {{ formatRelativeTime(row.last_activity_at ?? row.updated_at) }}
-      </span>
-    </template>
-    <template #cell-next="{ row }">
-      <div class="cell">
-        <StatusChip :meta="blockerMeta(row.triage.primary_blocker)" />
-        <span>{{ row.triage.action_label || 'No action suggested' }}</span>
-      </div>
-    </template>
-  </WlDataTable>
+  <div ref="shell" class="pr-shell">
+    <WlDataTable
+      v-model:hidden-columns="hiddenColumns"
+      v-model:sort="sort"
+      :value="items"
+      :columns="columns"
+      row-key="id"
+      :virtual="virtual"
+      density="compact"
+      sticky-header
+      height="max(320px, calc(100dvh - 260px))"
+      aria-label="Pull requests"
+      :loading="loading"
+      empty-message="No pull requests match these filters"
+      @row-click="onRowClick"
+    >
+      <template #cell-repo_pr="{ row }">
+        <div
+          class="cell"
+          :title="detailText(row)"
+          :aria-current="cursorId === row.id ? 'true' : undefined"
+        >
+          <button
+            type="button"
+            class="title"
+            :aria-label="`${row.repo_full_name} #${row.number}: ${row.title}`"
+            :title="row.title"
+            @click.stop="emit('select', row.id)"
+          >
+            <span v-if="cursorId === row.id" class="cursor" aria-hidden="true">▸</span>
+            <span v-if="row.unread" class="dot" role="img" :aria-label="UNREAD.label"></span>
+            <span class="truncate"><strong>{{ row.title }}</strong></span>
+          </button>
+          <div class="meta">
+            <span class="mono repo truncate" :title="row.repo_full_name">{{ row.repo_full_name }}</span>
+            <span class="mono num">#{{ row.number }}</span>
+            <span v-if="row.pinned" title="Pinned">★</span>
+            <span class="muted author truncate">{{ row.author_login }}{{ row.author_is_bot ? ' (bot)' : '' }}</span>
+            <StatusChip v-if="row.is_draft" :meta="DRAFT" />
+            <span v-if="roomy && row.labels[0]" class="muted truncate">{{ row.labels[0] }}</span>
+            <StatusChip v-if="roomy && row.roles.length > 1" :meta="DUAL" />
+          </div>
+        </div>
+      </template>
+
+      <template #cell-size="{ row }">
+        <div class="cell">
+          <span class="mono truncate">+{{ row.additions }}/-{{ row.deletions }}</span>
+          <span class="muted">{{ row.changed_files }} files</span>
+        </div>
+      </template>
+
+      <template #cell-review="{ row }">
+        <div class="cell">
+          <StatusChip :meta="reviewMeta(row)" />
+          <span class="muted">{{ row.unresolved_threads }} open</span>
+        </div>
+      </template>
+
+      <template #cell-ci="{ row }">
+        <StatusChip :meta="checkMeta(row.check_state)" />
+      </template>
+
+      <template #cell-evidence="{ row }">
+        <StatusChip :meta="artifactMeta(row.artifact_freshness)" />
+      </template>
+
+      <template #cell-issue="{ row }">
+        <span v-if="row.issue_count" class="mono">{{ row.issue_count }} linked</span>
+        <span v-else class="muted">No links</span>
+      </template>
+
+      <template #cell-dependency="{ row }">
+        <span v-if="row.dependency_count" class="mono">{{ row.dependency_count }} linked</span>
+        <span v-else class="muted">None found</span>
+      </template>
+
+      <template #cell-activity="{ row }">
+        <span class="muted">{{ formatRelativeTime(row.last_human_activity_at ?? row.updated_at) }}</span>
+      </template>
+
+      <template #cell-next="{ row }">
+        <div class="cell">
+          <StatusChip :meta="blockerMeta(row.triage.primary_blocker)" />
+          <span class="truncate">{{ row.triage.action_label || 'No action suggested' }}</span>
+        </div>
+      </template>
+    </WlDataTable>
+  </div>
 </template>
 
 <style scoped>
-.cell { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
-.cell > :not(.title) { flex-shrink: 0; }
-.title { flex: 1 1 160px; min-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
-.mono { font-family: var(--prh-mono, ui-monospace, monospace); font-size: 12px; }
-.muted { opacity: 0.72; font-size: 12px; }
+.pr-shell { min-width: 0; width: 100%; }
+.cell {
+  display: grid; grid-template-columns: minmax(0, 1fr); align-content: center;
+  justify-items: start; gap: var(--wl-space-4); min-width: 0; white-space: nowrap;
+}
+.cell > * { max-width: 100%; }
+.meta { display: flex; align-items: center; gap: var(--wl-space-4); min-width: 0; overflow: hidden; }
+.meta > .repo { flex: 1 1 auto; }
+.meta > .num { flex: 0 0 auto; }
+.meta > .author { flex: 0 1 auto; }
+.title {
+  display: flex; align-items: center; gap: var(--wl-space-4);
+  min-width: 0; flex: 1 1 auto;
+  background: none; border: 0; padding: 0;
+  color: inherit; font: inherit; cursor: pointer; text-align: left;
+}
+.title:focus-visible { outline: 2px solid currentColor; outline-offset: -1px; }
+.truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cursor { flex-shrink: 0; }
+.dot { flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--prh-incoming, currentColor); }
+.mono { font-family: var(--prh-mono, ui-monospace, monospace); font-size: var(--wl-text-xs, 0.75rem); }
+.muted { opacity: 0.72; font-size: var(--wl-text-xs, 0.75rem); overflow: hidden; text-overflow: ellipsis; }
 </style>

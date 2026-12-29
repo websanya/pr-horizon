@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import type { AuthStatusResponse, MeResponse, PrView } from '../types/api'
 
 interface RoleCount { open: number; needs_attention: number }
 
+const showMore = ref(false)
 const props = withDefaults(defineProps<{
+  kind: 'pulls' | 'issues'
   view: PrView
   counts: Partial<Record<PrView, RoleCount>>
+  issueCounts?: { maintainer?: number; mine?: number }
   me: MeResponse | null
   syncing: boolean
   analyticsOpen: boolean
@@ -16,6 +19,7 @@ const props = withDefaults(defineProps<{
 }>(), { authStatus: null, syncPhase: null })
 
 const emit = defineEmits<{
+  'update:kind': [kind: 'pulls' | 'issues']
   'update:view': [view: PrView]
   sync: []
   scopes: []
@@ -25,10 +29,25 @@ const emit = defineEmits<{
   account: []
 }>()
 
+const kinds: readonly { key: 'pulls' | 'issues'; label: string }[] = [
+  { key: 'pulls', label: 'Pull requests' },
+  { key: 'issues', label: 'Issues' },
+]
+
 const tabs: readonly { key: PrView; label: string }[] = [
   { key: 'maintainer', label: 'Maintainer' },
   { key: 'mine', label: 'My PRs' },
 ]
+
+function roleLabel(key: PrView): string {
+  if (props.kind !== 'issues') return tabs.find((t) => t.key === key)?.label ?? key
+  return key === 'mine' ? 'My Issues' : 'Maintainer'
+}
+
+function issueCount(key: PrView): number | string {
+  if (props.kind !== 'issues') return ''
+  return props.issueCounts?.[key] ?? '?'
+}
 
 function openCount(key: PrView): number | string {
   const fallback = key === 'maintainer' ? props.me?.maintainer_open : props.me?.authored_open
@@ -60,6 +79,20 @@ const rate = computed<string | null>(() => {
       <h1>PR Horizon</h1>
     </div>
 
+    <nav class="tabs tabs-kind" aria-label="Kind">
+      <button
+        v-for="item in kinds"
+        :key="item.key"
+        type="button"
+        class="tab"
+        :class="[`tab-${item.key}`, { active: kind === item.key }]"
+        :aria-pressed="kind === item.key"
+        @click="emit('update:kind', item.key)"
+      >
+        <span>{{ item.label }}</span>
+      </button>
+    </nav>
+
     <nav class="tabs" aria-label="Role">
       <button
         v-for="tab in tabs"
@@ -70,13 +103,14 @@ const rate = computed<string | null>(() => {
         :aria-pressed="view === tab.key"
         @click="emit('update:view', tab.key)"
       >
-        <span>{{ tab.label }}</span>
-        <small>{{ openCount(tab.key) }} open, {{ counts[tab.key]?.needs_attention ?? '?' }} need attention</small>
+        <span>{{ roleLabel(tab.key) }}</span>
+        <small v-if="kind === 'issues'">{{ issueCount(tab.key) }} open</small>
+        <small v-else>{{ openCount(tab.key) }} open, {{ counts[tab.key]?.needs_attention ?? '?' }} need attention</small>
       </button>
     </nav>
 
     <div class="status">
-      <WlPill v-if="me" tone="neutral">{{ me.login }} · {{ me.auth_mode }}</WlPill>
+      <WlPill v-if="me" tone="neutral" class="pill-desktop">{{ me.login }} · {{ me.auth_mode }}</WlPill>
       <WlPill v-if="me" tone="neutral">{{ (authStatus?.coverage_complete ?? me.coverage_complete) ? 'Full coverage' : 'Partial coverage' }}</WlPill>
       <WlPill v-if="rate" tone="neutral">{{ rate }}</WlPill>
       <span role="status" aria-live="polite">
@@ -89,14 +123,19 @@ const rate = computed<string | null>(() => {
 
     <div class="actions">
       <WlButton size="sm" @click="emit('scopes')">Scopes</WlButton>
-      <WlButton size="sm" :aria-pressed="analyticsOpen" @click="emit('analytics')">Analytics</WlButton>
-      <WlButton size="sm" @click="emit('palette')">
-        <span class="cmd">Commands <WlKbd :keys="['Ctrl/⌘', 'K']" /></span>
-      </WlButton>
-      <WlButton size="sm" @click="emit('account')">Account</WlButton>
-      <WlButton size="sm" :aria-label="dark ? 'Switch to light theme' : 'Switch to dark theme'" @click="emit('theme')">
-        {{ dark ? '☾ Dark' : '☀ Light' }}
-      </WlButton>
+      <div class="actions-more" :class="{ expanded: showMore }">
+        <button type="button" class="actions-summary" :aria-expanded="showMore" @click="showMore = !showMore">More</button>
+        <div class="actions-inner">
+          <WlButton size="sm" :aria-pressed="analyticsOpen" @click="emit('analytics')">Analytics</WlButton>
+          <WlButton size="sm" @click="emit('palette')">
+            <span class="cmd">Commands <WlKbd :keys="['Ctrl/⌘', 'K']" class="kbd-desktop" /></span>
+          </WlButton>
+          <WlButton size="sm" @click="emit('account')">Account</WlButton>
+          <WlButton size="sm" :aria-label="dark ? 'Switch to light theme' : 'Switch to dark theme'" @click="emit('theme')">
+            {{ dark ? '☾ Dark' : '☀ Light' }}
+          </WlButton>
+        </div>
+      </div>
     </div>
   </header>
 </template>
@@ -111,7 +150,35 @@ h1 { margin: 0; font-size: 16px; }
 .tab.active { font-weight: 700; }
 .tab-maintainer.active { border-bottom-color: var(--prh-incoming, currentColor); }
 .tab-mine.active { border-bottom-color: var(--prh-outgoing, currentColor); }
+.tabs-kind .tab { flex-direction: row; border-bottom-width: 2px; }
+.tabs-kind .tab-pulls.active { border-bottom-color: var(--prh-incoming, currentColor); }
+.tabs-kind .tab-issues.active { border-bottom-color: var(--prh-outgoing, currentColor); }
 .status, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
 .actions { margin-left: auto; }
 .cmd { display: inline-flex; align-items: center; gap: 6px; }
+.actions-more { display: contents; }
+.actions-summary { display: none; }
+.actions-inner { display: contents; }
+
+@media (max-width: 640px) {
+  .hdr { gap: 8px; padding: 8px 12px; }
+  h1 { font-size: 14px; }
+  .tab { padding: 4px 8px; }
+  .tabs { width: 100%; }
+  .tabs-kind { width: auto; margin-left: auto; }
+  .tabs-kind .tab { flex: 0 0 auto; }
+  .tab { flex: 1; }
+  .pill-desktop { display: none; }
+  .actions-summary {
+    display: inline-flex; align-items: center; padding: 4px 10px;
+    font-size: 12px; cursor: pointer; list-style: none;
+    background: none; color: inherit;
+    border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+    border-radius: 8px;
+  }
+  .actions-more > .actions-inner { display: none; }
+  .actions-more.expanded > .actions-inner { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; }
+  .kbd-desktop { display: none; }
+  .cmd { gap: 0; }
+}
 </style>

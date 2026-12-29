@@ -28,11 +28,9 @@ use crate::triage::{
 macro_rules! visible_pr {
     () => {
         "EXISTS (SELECT 1 FROM pr_roles x
+           JOIN visible_repo_scope s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
            WHERE x.account_id = p.account_id AND x.pr_id = p.id
-             AND (EXISTS (SELECT 1 FROM repo_scopes s
-               WHERE s.account_id = p.account_id AND s.repo_id = p.base_repo_id
-                 AND s.included = 1) OR (x.role = 'authored' AND EXISTS
-                 (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))))"
+             AND (s.included OR (x.role = 'authored' AND s.allow_authored)))"
     };
 }
 
@@ -160,14 +158,13 @@ pub async fn get_me(pool: &SqlitePool, account_id: &str) -> Result<Option<MeResp
         "SELECT a.id, a.login, a.name, a.avatar_url, a.auth_mode, a.last_sync_at, a.coverage_complete,
            (SELECT COUNT(*) FROM pr_roles x
               JOIN pull_requests p ON p.account_id = x.account_id AND p.id = x.pr_id
-              JOIN repo_scopes s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
+              JOIN visible_repo_scope s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
              WHERE x.account_id = a.id AND x.role = 'maintainer' AND s.included = 1
                AND p.state = 'open') AS maintainer_open,
            (SELECT COUNT(*) FROM pr_roles x
               JOIN pull_requests p ON p.account_id = x.account_id AND p.id = x.pr_id
-             WHERE x.account_id = a.id AND x.role = 'authored' AND p.state = 'open'
-               AND (a.repository_mode = 'automatic' OR EXISTS (SELECT 1 FROM repo_scopes s
-                    WHERE s.account_id = p.account_id AND s.repo_id = p.base_repo_id AND s.included = 1))) AS authored_open
+             JOIN visible_repo_scope s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
+             WHERE x.account_id = a.id AND x.role = 'authored' AND p.state = 'open' AND s.allow_authored) AS authored_open
          FROM accounts a WHERE a.id = ?1",
     )
     .bind(account_id)
@@ -194,7 +191,7 @@ pub async fn list_scopes(pool: &SqlitePool, account_id: &str) -> Result<Vec<Scop
         "SELECT r.id, r.full_name, r.owner, r.name, r.visibility, r.is_archived, r.is_fork,
            r.permission, s.reason, s.included, s.manual_override, s.write_opt_in, s.checked_at,
            (SELECT COUNT(*) FROM pull_requests p WHERE p.account_id = r.account_id
-              AND p.base_repo_id = r.id AND p.state = 'open') AS open_pr_count
+              AND p.base_repo_id = r.id AND p.state = 'open' AND s.included AND r.missing_discovery_count = 0) AS open_pr_count
          FROM repositories r
          JOIN repo_scopes s ON s.account_id = r.account_id AND s.repo_id = r.id
          WHERE r.account_id = ?1 ORDER BY r.full_name",
@@ -234,11 +231,12 @@ pub async fn update_scope(
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let row = sqlx::query(
         "SELECT r.permission, (r.owner = a.login AND r.owner_type = 'user') AS owned,
-                s.manual_override, s.write_opt_in
+                s.included, s.manual_override, s.write_opt_in,
+                EXISTS(SELECT 1 FROM encrypted_credentials c WHERE c.account_id = r.account_id) AS connected
          FROM repositories r
          JOIN accounts a ON a.id = r.account_id
          JOIN repo_scopes s ON s.account_id = r.account_id AND s.repo_id = r.id
-         WHERE r.account_id = ?1 AND r.id = ?2 AND a.repository_mode = 'automatic'",
+         WHERE r.account_id = ?1 AND r.id = ?2 AND r.missing_discovery_count = 0 AND a.repository_mode = 'automatic'",
     )
     .bind(account_id)
     .bind(repo_id)
@@ -271,6 +269,9 @@ pub async fn update_scope(
     .bind(opt_in)
     .execute(&mut *tx)
     .await?;
+    if included && !row.try_get::<bool, _>("included")? && row.try_get::<bool, _>("connected")? {
+        selection::invalidate_scope_coverage(&mut tx, account_id, "automatic").await?;
+    }
     tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
@@ -323,7 +324,7 @@ SELECT
   lp.snoozed_at_version -- 40
 FROM pull_requests p
 JOIN repositories r ON r.account_id = p.account_id AND r.id = p.base_repo_id
-LEFT JOIN repo_scopes s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
+JOIN visible_repo_scope s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
 LEFT JOIN local_preferences lp ON lp.account_id = p.account_id AND lp.pr_id = p.id
 "
     };
@@ -335,13 +336,13 @@ const BASE_PRS_SQL: &str = concat!(
     base_prs_select!(),
     "WHERE p.account_id = ?1
   AND (?2 IS NULL OR p.state IN (?2, 'open'))
-  AND (?3 IS NULL OR p.id = ?3) AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))"
+  AND (?3 IS NULL OR p.id = ?3)"
 );
 
 /// Full rows of one result page. Binds: `?1` account, `?2` JSON array of ids.
 const BASE_PRS_BY_IDS_SQL: &str = concat!(
     base_prs_select!(),
-    "WHERE p.account_id = ?1 AND p.id IN (SELECT value FROM json_each(?2)) AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))"
+    "WHERE p.account_id = ?1 AND p.id IN (SELECT value FROM json_each(?2))"
 );
 
 /// Only the columns that counting, filtering and ordering need.
@@ -373,7 +374,7 @@ SELECT
   p.last_human_activity_at, -- 21
   p.last_activity_at -- 22
 FROM pull_requests p
-LEFT JOIN repo_scopes s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
+JOIN visible_repo_scope s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
 LEFT JOIN local_preferences lp ON lp.account_id = p.account_id AND lp.pr_id = p.id
 "
     };
@@ -382,13 +383,13 @@ LEFT JOIN local_preferences lp ON lp.account_id = p.account_id AND lp.pr_id = p.
 /// Compact rows when only open pull requests are requested. Binds: `?1` account.
 const BASE_LIST_OPEN_SQL: &str = concat!(
     base_list_select!(),
-    "WHERE p.account_id = ?1 AND p.state = 'open' AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))"
+    "WHERE p.account_id = ?1 AND p.state = 'open'"
 );
 
 /// Compact rows of another state plus open ones. Binds: `?1` account, `?2` state.
 const BASE_LIST_SQL: &str = concat!(
     base_list_select!(),
-    "WHERE p.account_id = ?1 AND p.state IN (?2, 'open') AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))"
+    "WHERE p.account_id = ?1 AND p.state IN (?2, 'open')"
 );
 
 const ROLES_SQL: &str = "
@@ -450,8 +451,8 @@ WHERE account_id = ?1 AND (?2 IS NULL OR pr_id = ?2 OR parent_pr_id = ?2)
 const EDGE_META_SQL: &str = "
 SELECT p.id, p.state, COALESCE(s.included, 0)
 FROM pull_requests p
-LEFT JOIN repo_scopes s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
-WHERE p.account_id = ?1 AND (COALESCE(s.included, 0) = 1 OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = p.account_id AND a.repository_mode = 'automatic'))
+JOIN visible_repo_scope s ON s.account_id = p.account_id AND s.repo_id = p.base_repo_id
+WHERE p.account_id = ?1
 ";
 
 /// Columns of a full check row.
@@ -2585,3 +2586,7 @@ pub use p2::*;
 #[path = "storage_selection.rs"]
 mod selection;
 pub use selection::*;
+
+#[path = "storage_issues.rs"]
+mod issue_storage;
+pub use issue_storage::*;

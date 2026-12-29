@@ -24,7 +24,7 @@ watch(() => [props.syncing, props.statusError], () => {
 <template>
   <main class="onboarding">
     <h1>Choose repositories</h1>
-    <p>Select repositories before PR Horizon syncs pull requests.</p>
+    <p>Choose which repositories to sync for pull requests and issues.</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <div v-if="statusError" role="alert">{{ statusError }} <WlButton size="sm" @click="emit('refresh')">Retry status</WlButton></div>
     <div v-if="syncing" role="status" aria-busy="true">Discovering repositories…</div>

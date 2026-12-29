@@ -6,7 +6,7 @@ Proposed on 26 December 2026. It applies to P1. API behavior described here must
 
 ## Context
 
-PR Horizon is a self-hosted, single-user dashboard. It shows incoming pull requests for repositories the user maintains and outgoing pull requests the user authored. It only reads from GitHub. It may hold private repository metadata, so authentication, scope discovery, and data handling need fixed rules.
+PR Horizon is a self-hosted, single-user dashboard. It shows pull requests and issues in maintained repositories and work opened by the signed-in user. It only reads from GitHub. It may hold private repository metadata, so authentication, scope discovery, and data handling need fixed rules.
 
 ## Decision
 
@@ -53,8 +53,18 @@ New connections begin in `pending`. The worker fetches the viewer and repository
 
 The client reads `repository_mode` and `selection_generation` from authenticated status and lists candidates with `GET /api/v1/scopes`. When editing a selection, the client also reads all saved IDs from `GET /api/v1/scopes/select`. It submits `generation`, `mode` and `repo_ids` to `POST /api/v1/scopes/select`. A stale generation or an active sync returns 409. Saving the selection advances the generation and queues a sync.
 
-- `selected` requires a nonempty list. New IDs must belong to accessible repositories. A previously selected ID remains valid if access lapses, even after the local repository data is removed. Omitting that ID from the next selection drops it. Repository scans derive both roles from each PR. The worker skips global author queries and search. Saving a new list removes local PRs outside it in the same transaction.
-- `automatic` accepts an empty list during onboarding and keeps the prior discovery rules. Migration 5 assigns this mode to existing connections.
+- `selected` requires a nonempty list. New IDs must belong to accessible repositories. A previously selected ID remains valid if access lapses, even after the local repository data is removed. Omitting that ID from the next selection drops it. Repository scans derive both roles from each PR or issue. The worker skips global author queries and search. Saving a new list hides work outside the selection. Local history and preferences survive the change.
+- `automatic` requires an empty request list. Returning to this mode restores automatic overrides and keeps the last manual selection. Migration 5 assigns this mode to existing connections.
+
+Migration 6 stores the automatic override separately. The visibility rule rejects pending connections and repositories missing from a complete discovery. Mode changes invalidate ETags and outstanding sync writes. A second consecutive complete miss removes the repository and its local data. External public and internal placeholders with authored work are exempt.
+
+#### Issue tracking
+
+Migration 7 stores issues and local triage by account, with a cascading repository foreign key. The server separates discussion text from list data. Issue synchronization follows pull request synchronization and shares the GraphQL reserve. The viewer query runs only in automatic mode and checks author IDs. Repository queries verify repository IDs. If a previously open issue disappears from a scan, reconciliation checks its node. An ambiguous response preserves the snapshot and marks the scan incomplete.
+
+- `GET /api/v1/issues` accepts `view`, `state`, `bucket`, `repo`, `label`, `q`, `limit` and `cursor`. The response includes role totals, filter counts, the next offset and a completeness flag.
+- `GET /api/v1/issues/{id}` adds the description and recent comments. Out-of-scope issues return 404.
+- `PATCH /api/v1/issues/{id}` accepts `version` and a local action of `seen`, `pin`, `unpin`, `day`, `week` or `unsnooze`. A stale version returns 409. This endpoint never writes to GitHub.
 
 #### Maintainer view
 

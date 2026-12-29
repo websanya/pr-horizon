@@ -2,14 +2,16 @@
 import { computed } from 'vue'
 import type { PrListItem } from '../types/api'
 
-const props = defineProps<{ visible: boolean; items: readonly PrListItem[] }>()
+const props = defineProps<{ visible: boolean; kind: 'pulls' | 'issues'; items: readonly PrListItem[] }>()
 const emit = defineEmits<{
   'update:visible': [visible: boolean]
-  command: [command: 'maintainer' | 'mine' | 'theme' | 'scopes' | 'analytics' | 'sync']
+  command: [command: 'maintainer' | 'mine' | 'theme' | 'scopes' | 'analytics' | 'sync' | 'kind-pulls' | 'kind-issues']
   jump: [id: string]
 }>()
 
 const COMMANDS = [
+  { id: 'kind-pulls', label: 'Show Pull requests' },
+  { id: 'kind-issues', label: 'Show Issues' },
   { id: 'maintainer', label: 'Switch to Maintainer' },
   { id: 'mine', label: 'Switch to My PRs' },
   { id: 'theme', label: 'Toggle theme' },
@@ -23,11 +25,11 @@ function entry(id: string, label: string) {
 }
 
 const groups = computed(() => [
-  { id: 'commands', key: 'commands', label: 'Commands', items: COMMANDS.map((c) => entry(c.id, c.label)) },
-  {
+  { id: 'commands', key: 'commands', label: 'Commands', items: COMMANDS.map((c) => entry(c.id, c.id === 'mine' && props.kind === 'issues' ? 'Switch to My Issues' : c.label)) },
+  ...(props.kind === 'pulls' ? [{
     id: 'prs', key: 'prs', label: 'Jump to pull request',
     items: props.items.map((pr) => entry(`pr:${pr.id}`, `${pr.repo_full_name} #${pr.number} ${pr.title}`)),
-  },
+  }] : []),
 ])
 
 function labelOf(item: object): string {
@@ -39,7 +41,8 @@ function onSelect(item: object): void {
   const id = item.id
   emit('update:visible', false)
   if (id.startsWith('pr:')) {
-    emit('jump', id.slice(3))
+    // Stale PR ids must not jump while Issues is the active kind.
+    if (props.kind === 'pulls') emit('jump', id.slice(3))
     return
   }
   const command = COMMANDS.find((c) => c.id === id)
@@ -51,7 +54,7 @@ function onSelect(item: object): void {
   <WlCommandPalette
     :visible="visible"
     :groups="groups"
-    placeholder="Type a command or pull request"
+    :placeholder="kind === 'pulls' ? 'Type a command or pull request' : 'Type a command'"
     empty-text="No matches"
     aria-label="Command palette"
     @update:visible="(value: boolean) => emit('update:visible', value)"

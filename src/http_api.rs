@@ -303,6 +303,8 @@ fn routes() -> Router<AppState> {
             get(list_selected_scopes).post(select_scopes),
         )
         .route("/api/v1/scopes/{repo_id}", patch(update_scope))
+        .route("/api/v1/issues", get(list_issues))
+        .route("/api/v1/issues/{id}", get(issue_detail).patch(act_on_issue))
         .route("/api/v1/prs", get(list_prs))
         .route("/api/v1/prs/{id}", get(pr_detail))
         .route("/api/v1/prs/{id}/timeline", get(pr_timeline))
@@ -380,6 +382,8 @@ fn route_label<B>(request: &axum::http::Request<B>) -> RouteLabel {
         .get::<MatchedPath>()
         .map(MatchedPath::as_str)
     {
+        Some("/api/v1/issues") => RouteLabel::IssuesList,
+        Some("/api/v1/issues/{id}") => RouteLabel::IssueDetail,
         Some("/api/v1/prs") => RouteLabel::PrsList,
         Some("/api/v1/prs/{id}") => RouteLabel::PrDetail,
         Some("/api/v1/prs/{id}/timeline") => RouteLabel::PrTimeline,
@@ -1261,25 +1265,7 @@ async fn select_scopes(
         return Err(ApiError::BadRequest);
     }
 
-    let _connect = hub.connect_lock.lock().await;
-    let _selection = match &services.sync {
-        Some(sync) => Some(
-            sync.selection_guard(request.generation)
-                .await
-                .ok_or(ApiError::Conflict)?,
-        ),
-        None => None,
-    };
-    if connection_generation(&state).await? != request.generation {
-        return Err(ApiError::Conflict);
-    }
-    // A logout can win the connection lock after middleware validated the cookie.
-    if local_auth_required(&state) {
-        let active = session.0.as_ref().ok_or(ApiError::Unauthorized)?;
-        if hub.mark() != active.revocation_mark || Utc::now() >= active.expires_at {
-            return Err(ApiError::Conflict);
-        }
-    }
+    let _guards = guard_scope_change(&state, &services, &hub, &session, request.generation).await?;
     if !storage::select_repositories(
         &state.pool,
         &state.account_id,
@@ -1296,16 +1282,103 @@ async fn select_scopes(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn guard_scope_change<'a>(
+    state: &AppState,
+    services: &'a P1Services,
+    hub: &'a SessionHub,
+    session: &SessionContext,
+    generation: i64,
+) -> Result<
+    (
+        tokio::sync::MutexGuard<'a, ()>,
+        Option<tokio::sync::MutexGuard<'a, ()>>,
+    ),
+    ApiError,
+> {
+    let connect = hub.connect_lock.lock().await;
+    let selection = match &services.sync {
+        Some(sync) => Some(
+            sync.selection_guard(generation)
+                .await
+                .ok_or(ApiError::Conflict)?,
+        ),
+        None => None,
+    };
+    if connection_generation(state).await? != generation {
+        return Err(ApiError::Conflict);
+    }
+    // A logout can win the connection lock after middleware validated the cookie.
+    if local_auth_required(state) {
+        let active = session.0.as_ref().ok_or(ApiError::Unauthorized)?;
+        if hub.mark() != active.revocation_mark || Utc::now() >= active.expires_at {
+            return Err(ApiError::Conflict);
+        }
+    }
+    Ok((connect, selection))
+}
+
 async fn update_scope(
     State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    Extension(hub): Extension<SessionHub>,
+    Extension(session): Extension<SessionContext>,
     Path(repo_id): Path<String>,
     payload: Payload<UpdateScopeRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let request = body(payload)?;
-    // Revoked repositories are purged, so presence in this account proves known access.
+    let generation = connection_generation(&state).await?;
+
+    let _guards = guard_scope_change(&state, &services, &hub, &session, generation).await?;
     let found = storage::update_scope(&state.pool, &state.account_id, &repo_id, &request)
         .await
         .map_err(internal)?;
+    if found && connection_generation(&state).await? != generation {
+        start_sync(&services).await;
+    }
+    written(found)
+}
+
+async fn list_issues(
+    State(state): State<AppState>,
+    params: Params<crate::issues::IssueQuery>,
+) -> Result<Response, ApiError> {
+    let params = query(params)?;
+    params.validate().map_err(|_| ApiError::BadRequest)?;
+    let page = storage::list_issues(&state.pool, &state.account_id, &params, Utc::now())
+        .await
+        .map_err(internal)?;
+    Ok(Json(page).into_response())
+}
+
+async fn issue_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let detail = storage::issue_detail(&state.pool, &state.account_id, &id, Utc::now())
+        .await
+        .map_err(internal)?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(detail).into_response())
+}
+
+async fn act_on_issue(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    payload: Payload<crate::issues::IssueAction>,
+) -> Result<Json<Value>, ApiError> {
+    let request = body(payload)?;
+    request.validate().map_err(|_| ApiError::BadRequest)?;
+    let found = storage::act_on_issue(&state.pool, &state.account_id, &id, &request, Utc::now())
+        .await
+        .map_err(internal)?;
+    if !found
+        && storage::issue_detail(&state.pool, &state.account_id, &id, Utc::now())
+            .await
+            .map_err(internal)?
+            .is_some()
+    {
+        return Err(ApiError::Conflict);
+    }
     written(found)
 }
 

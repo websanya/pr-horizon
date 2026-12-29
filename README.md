@@ -21,7 +21,7 @@ Version `v0.6.0` adds issue tracking and lets you switch repository coverage in 
 - Encrypted storage for GitHub credentials, keyed by `PR_HORIZON_MASTER_KEY`
 - Private GitHub App registration from the dashboard, OAuth with PKCE and optional fine-grained PAT login
 - Repository selection before the first sync and mode switching in Scopes
-- Live read-only sync for the `Maintainer` and `My PRs` queues, with `ETag` caching and a GraphQL budget reserve
+- Live read-only sync for the `Maintainer`, `My PRs`, and `My Issues` queues, with `ETag` caching on supported REST requests and a GraphQL budget reserve
 - If a sync stops before it can read every page, the dashboard shows `Partial coverage` and keeps previously fetched checks for the same commit
 - Expand `Partial coverage` after signing in to see which stage, repository, PR or field GitHub could not return. The server keeps up to 32 grouped entries in memory until the next sync, reconnection or restart. Repositories invisible to the connection can go undetected.
 - Metadata-only PR Artifacts sync on API version `2026-03-10`, with `body` discarded during parsing and a `PR_HORIZON_ARTIFACTS_ENABLED` switch
@@ -111,12 +111,12 @@ The dashboard reads the default branch from the REST repository list. If the bra
 
 New connections discover repository names, permissions and default branches before importing any pull requests or issues. The list can include public repositories outside your GitHub App installation. The same selection step applies to a personal access token.
 
-- With **Select repositories**, both queues show only the repositories you choose. New repositories stay out until you add them.
+- With **Select repositories**, all queues show only the repositories you choose. New repositories stay out until you add them.
 - With **Use automatic coverage**, Maintainer follows your ownership and permission rules. My PRs and My Issues can include contributions to other repositories.
 
 To switch from automatic coverage, open **Scopes**, click **Choose repositories**, then save the list. To return, open **Scopes** and choose **Use automatic coverage**. PR Horizon remembers the last list and your automatic overrides. Changing modes hides out-of-scope work and keeps its history, pins and snoozes. You stay connected to GitHub.
 
-If a repository disappears from a complete discovery, its data becomes unavailable. Two consecutive complete misses remove its local data. Disconnecting GitHub clears local GitHub data and keeps the app registration.
+If a repository disappears from a complete discovery, its data becomes unavailable. Two consecutive complete misses remove its local data. In automatic mode, PR Horizon keeps entries for external public and internal repositories where you opened a pull request or issue, even if they only appear in the author search. Disconnecting GitHub clears local GitHub data and keeps the app registration.
 
 ## Track issues
 

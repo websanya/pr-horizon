@@ -388,6 +388,7 @@ export interface OkResponse {
 }
 
 export interface SavedView {
+  issueFilters?: import('./issues').IssueFilters
   id: string
   name: string
   params: ViewQueryParams

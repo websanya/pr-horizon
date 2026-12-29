@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
+mod issues;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -967,6 +969,11 @@ impl SyncCoordinator {
         pass: &mut Pass,
     ) -> Result<(), PassError> {
         let inner = &self.inner;
+        still_current(
+            storage::set_issues_complete(&inner.pool, &inner.account_id, pass.generation, false)
+                .await?,
+        )?;
+
         self.access_token(record, pass).await?;
 
         let (viewer, budget) = inner.github.fetch_viewer(&pass.token).await?;
@@ -986,6 +993,7 @@ impl SyncCoordinator {
         self.persist_budget(pass, &budget).await?;
 
         self.discover(pass, &viewer.login).await?;
+        let discovery_complete = pass.complete;
         // The worker is also started by login, the timer and manual refresh.
         // None of those paths may import a PR until the first choice is saved.
         if pass.mode == "pending" {
@@ -1201,6 +1209,11 @@ impl SyncCoordinator {
                     pass.complete = false;
                 }
             }
+        }
+        self.sync_issues(pass, &viewer.id, discovery_complete)
+            .await?;
+        if pass.backoff.is_some() {
+            return Ok(());
         }
         // Artifacts are optional: an error or timeout never fails the completed core sync.
         match tokio::time::timeout(Duration::from_secs(60), self.refresh_artifacts(pass)).await {

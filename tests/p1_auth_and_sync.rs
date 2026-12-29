@@ -382,14 +382,15 @@ impl FakeGitHub {
             let nodes: &[Value] = if is_app && is_open { &app } else { &[] };
             json!({ "repository": { "id": if is_app { "R_app" } else { "R_lib" },
                                     "defaultBranchRef": { "name": "main" },
+                                    "issues": connection(&[]),
                                     "pullRequests": connection(nodes) },
                     "rateLimit": rate })
         } else {
             json!({
                 "viewer": { "id": "U_viewer", "login": "octo", "name": "Octo",
                             "avatarUrl": "https://example/a.png",
-                            "pullRequests": connection(&authored) },
-                "node": { "id": "U_viewer", "pullRequests": connection(&authored) },
+                            "issues": connection(&[]), "pullRequests": connection(&authored) },
+                "node": { "id": "U_viewer", "issues": connection(&[]), "pullRequests": connection(&authored) },
                 "search": connection(&authored),
                 "rateLimit": rate
             })
@@ -507,7 +508,11 @@ async fn local_auth_login_csrf_and_logout_flow() {
     assert_eq!(body["authenticated"], true);
     assert_eq!(body["csrf_token"], csrf.as_str());
 
-    let views = json!({ "saved_views": [{ "name": "mine" }] });
+    let views = json!({ "saved_views": [
+        { "name": "mine" },
+        { "id": "bugs", "name": "Bugs", "params": {"view":"mine"},
+          "issueFilters": {"state":"open","bucket":"assigned","label":"bug","q":"","repo":"octo/app"} }
+    ] });
     for headers in [
         vec![("cookie", cookie.as_str())],
         vec![("cookie", cookie.as_str()), ("x-csrf-token", "wrong")],
@@ -999,6 +1004,8 @@ async fn sso_partial_discovery_skips_etag_and_purge() {
 
     assert_eq!(count(&fx.pool, APP_ROWS).await, 1);
     assert_eq!(count(&fx.pool, APP_MISSES).await, 0);
+    let (_, _, issue_page) = call(&app, "GET", "/api/v1/issues", &[], None).await;
+    assert_eq!(issue_page["complete"], false);
     assert_eq!(
         count(
             &fx.pool,
@@ -1569,6 +1576,7 @@ async fn scopes_select_validation_scoping_and_stale_generation() {
         if req.url.path() == "/graphql" {
             let payload: Value = serde_json::from_slice(&req.body).unwrap();
             assert!(!payload["query"].as_str().unwrap().contains("pullRequests"));
+            assert!(!payload["query"].as_str().unwrap().contains("issues(first:"));
         }
     }
 
@@ -1627,6 +1635,7 @@ async fn scopes_select_validation_scoping_and_stale_generation() {
     // The viewer identity probe is allowed, but no global authored query.
     let requests = server.received_requests().await.unwrap();
     let mut scoped = 0;
+    let mut scoped_issues = 0;
     for request in &requests[before..] {
         assert_ne!(request.url.path(), "/search/issues");
         if request.url.path() != "/graphql" {
@@ -1638,8 +1647,13 @@ async fn scopes_select_validation_scoping_and_stale_generation() {
             assert_eq!(payload["variables"]["name"], "app");
             scoped += 1;
         }
+        if query.contains("issues(first:") {
+            assert_eq!(payload["variables"]["name"], "app");
+            scoped_issues += 1;
+        }
     }
     assert_eq!(scoped, 2);
+    assert_eq!(scoped_issues, 2);
 
     // Generation rotated by the select: the old one is stale and rejected.
     let (code, _, body) = call(
@@ -1657,7 +1671,145 @@ async fn scopes_select_validation_scoping_and_stale_generation() {
     sync.run_once().await.unwrap();
     assert_eq!(
         count(&fx.pool, "SELECT COUNT(*) FROM pull_requests").await,
-        0
+        2
     );
     assert_eq!(list(&app, "view=authored").await.len(), 0);
+}
+
+#[tokio::test]
+async fn issue_sync_respects_modes_and_preserves_partial_data() {
+    let fx = fixture().await;
+    let server = MockServer::start().await;
+    FakeGitHub::mount(&server).await;
+    let partial = Arc::new(AtomicU8::new(0));
+    let issue_partial = Arc::clone(&partial);
+    let node_partial = Arc::clone(&partial);
+    Mock::given(wiremock::matchers::path("/graphql"))
+        .and(wiremock::matchers::body_string_contains("... on Issue { ...IssueFields }"))
+        .respond_with(move |request: &wiremock::Request| {
+            let payload: Value = serde_json::from_slice(&request.body).unwrap();
+            let ids = payload["variables"]["ids"].as_array().unwrap();
+            if node_partial.load(Ordering::SeqCst) == 6 {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "data": {"nodes": [null, null]},
+                    "errors": [
+                        {"type": "NOT_FOUND", "path": ["nodes", 0]},
+                        {"type": "INTERNAL", "path": ["nodes", 1, "comments"]}
+                    ]
+                }));
+            }
+            let errors: Vec<Value> = ids.iter().enumerate().map(|(index, _)| json!({
+                "type": if node_partial.load(Ordering::SeqCst) == 2 { "NOT_FOUND" } else { "FORBIDDEN" },
+                "path": ["nodes", index]
+            })).collect();
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"nodes": vec![Value::Null; ids.len()]}, "errors": errors}))
+        }).with_priority(1).mount(&server).await;
+    Mock::given(wiremock::matchers::path("/graphql"))
+        .and(wiremock::matchers::body_string_contains("issues(first:"))
+        .respond_with(move |request: &wiremock::Request| {
+            if matches!(issue_partial.load(Ordering::SeqCst), 1 | 6) {
+                return ResponseTemplate::new(200).set_body_json(json!({"data": {}, "errors": [{"type": "FORBIDDEN"}]}));
+            }
+            let payload: Value = serde_json::from_slice(&request.body).unwrap();
+            let query = payload["query"].as_str().unwrap();
+            let repository = query.contains("repository(owner:");
+            let is_app = payload["variables"]["name"] == "app";
+            let is_open = payload["variables"]["states"][0] == "OPEN" && issue_partial.load(Ordering::SeqCst) != 2;
+            let node = |id: &str, repo_id: &str, name: &str| json!({
+                "id": id, "number": 19, "title": "Example issue", "state": "OPEN", "stateReason": null,
+                "author": {"id": "U_viewer", "login": "octo"}, "body": "Details", "locked": false,
+                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z", "closedAt": null,
+                "repository": {"id": repo_id, "name": name, "nameWithOwner": format!("octo/{name}"), "visibility": "PUBLIC", "isArchived": false, "isFork": false, "owner": {"__typename": "User", "login": "octo"}},
+                "labels": {"nodes": [{"name": "bug"}], "pageInfo": {"hasNextPage": false}},
+                "assignees": {"nodes": [{"login": "octo"}], "pageInfo": {"hasNextPage": false}},
+                "milestone": null, "comments": {"totalCount": 1, "nodes": [{"id": "C_1", "author": {"login": "octo"}, "body": "Comment", "createdAt": "2026-01-01T00:00:00Z"}]}
+            });
+            let phase = issue_partial.load(Ordering::SeqCst);
+            if phase == 4 && !is_open {
+                return ResponseTemplate::new(500);
+            }
+            let mut nodes = if !is_open { vec![] } else if repository && is_app { vec![node("I_app", "R_app", "app")] } else if repository { vec![] } else { vec![node("I_external", "R_external", "external")] };
+            if phase == 5 && !nodes.is_empty() {
+                nodes.push(nodes[0].clone());
+            }
+            let connection = json!({"nodes": nodes, "totalCount": nodes.len(), "pageInfo": {"hasNextPage": issue_partial.load(Ordering::SeqCst) == 3, "endCursor": null}});
+            let data = if repository { json!({"repository": {"id": if is_app { "R_app" } else { "R_lib" }, "issues": connection}}) } else { json!({"viewer": {"issues": connection}}) };
+            ResponseTemplate::new(200).set_body_json(json!({"data": data}))
+        })
+        .with_priority(1).mount(&server).await;
+    let key = master_key();
+    let app = router(
+        &fx.pool,
+        false,
+        P1Services {
+            master_key: Some(key.clone()),
+            github_client: Some(client(&server)),
+            ..P1Services::default()
+        },
+    );
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/pat",
+        &[],
+        Some(json!({"token": "ghp_test"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sync = coordinator(&fx.pool, &server, key, None);
+    sync.run_once().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("issues(first:"))
+    );
+    opt_in_automatic(&app, &[]).await;
+    assert_eq!(sync.run_once().await.unwrap().phase, "done");
+    assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM issues").await, 2);
+    let detail: String = sqlx::query_scalar("SELECT detail_json FROM issues WHERE id = 'I_app'")
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["description"], "Details");
+    assert_eq!(detail["comments"][0]["text"], "Comment");
+    partial.store(3, Ordering::SeqCst);
+    assert_eq!(sync.run_once().await.unwrap().phase, "partial");
+    assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM issues").await, 2);
+    partial.store(1, Ordering::SeqCst);
+    assert_eq!(sync.run_once().await.unwrap().phase, "partial");
+    assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM issues").await, 2);
+    assert_eq!(
+        count(&fx.pool, "SELECT COUNT(*) FROM visible_issues").await,
+        0
+    );
+    partial.store(0, Ordering::SeqCst);
+    assert_eq!(sync.run_once().await.unwrap().phase, "done");
+    assert_eq!(
+        count(&fx.pool, "SELECT COUNT(*) FROM visible_issues").await,
+        2
+    );
+    partial.store(6, Ordering::SeqCst);
+    assert_eq!(sync.run_once().await.unwrap().phase, "partial");
+    assert_eq!(
+        count(&fx.pool, "SELECT COUNT(*) FROM visible_issues").await,
+        1
+    );
+    assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM issues").await, 2);
+    partial.store(5, Ordering::SeqCst);
+    assert_eq!(sync.run_once().await.unwrap().phase, "partial");
+    sqlx::query("UPDATE issues SET state = 'closed'")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    partial.store(2, Ordering::SeqCst);
+    assert_eq!(sync.run_once().await.unwrap().phase, "done");
+    assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM issues").await, 0);
+    partial.store(4, Ordering::SeqCst);
+    assert_eq!(sync.run_once().await.unwrap().phase, "partial");
+    assert_eq!(
+        count(&fx.pool, "SELECT COUNT(*) FROM visible_issues").await,
+        2
+    );
 }

@@ -746,3 +746,41 @@ fn pat_debug_output_is_redacted() {
     let token = AuthToken::new("ghp_fake_api_test_token".to_owned());
     assert_eq!(format!("{token:?}"), "[REDACTED]");
 }
+
+#[tokio::test]
+async fn issue_routes_filter_by_role_and_reject_stale_or_invalid_actions() {
+    let app = setup().await;
+    let page = get_json(&app.router, "/api/v1/issues?view=mine&state=open&limit=1").await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    let issue = &page["items"][0];
+    assert_eq!(issue["authored"], true);
+    assert_eq!(issue["description"], "");
+    let url = format!("/api/v1/issues/{}", issue["id"].as_str().unwrap());
+    let detail = get_json(&app.router, &url).await;
+    assert_ne!(detail["description"].as_str().unwrap(), "");
+    let data = json!({"version":detail["version"],"action":"pin"});
+    let patch = |body| send(&app.router, Method::PATCH, &url, Some(body));
+    assert_eq!(patch(&data).await.0, StatusCode::OK);
+    assert_eq!(patch(&data).await.0, StatusCode::CONFLICT);
+    let pinned = get_json(&app.router, &url).await;
+    assert_eq!(pinned["pinned"], true);
+    let bad = json!({"version":pinned["version"],"action":"close"});
+    assert_eq!(patch(&bad).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        send(
+            &app.router,
+            Method::GET,
+            "/api/v1/issues?state=merged",
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(&app.router, Method::GET, "/api/v1/issues/missing", None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}

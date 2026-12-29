@@ -887,6 +887,155 @@ async fn insert_account(
     Ok(())
 }
 
+const ISSUE_TOPICS: [(&str, &str, &str, &str); 11] = [
+    (
+        "CI cache misses after a clean checkout",
+        "ci",
+        "The cache key includes the temporary build directory. Two runs of the same commit download every dependency again.",
+        "I can reproduce this on a fresh runner. I will try a relative path.",
+    ),
+    (
+        "Export filtered results as CSV",
+        "enhancement",
+        "Keep the current column order when exporting a filtered list.",
+        "Including a header row would help with imports.",
+    ),
+    (
+        "Document the first deployment",
+        "documentation",
+        "The quick start skips the initial configuration step.",
+        "The example now includes the config file.",
+    ),
+    (
+        "Worker memory keeps growing after retries",
+        "bug",
+        "Memory stays high after the retry queue drains.",
+        "I narrowed it down to the response buffer.",
+    ),
+    (
+        "Use native path separators on Windows",
+        "bug",
+        "A mixed path breaks the file picker when the home directory contains spaces.",
+        "The fixture now uses a directory name with spaces.",
+    ),
+    (
+        "Support keyboard navigation in search",
+        "accessibility",
+        "Tab skips the first result after typing a query.",
+        "Focus should stay in the search box until the first arrow key.",
+    ),
+    (
+        "Avoid duplicate notifications on reconnect",
+        "bug",
+        "Restoring the connection delivers the same event twice.",
+        "I added a reproduction with a delayed acknowledgement.",
+    ),
+    (
+        "Refresh the dependency policy",
+        "maintenance",
+        "List the supported runtime versions and the upgrade window.",
+        "The current release still supports both versions.",
+    ),
+    (
+        "Time out stalled downloads",
+        "enhancement",
+        "A stalled transfer blocks the next job in the queue.",
+        "An idle timeout should be enough.",
+    ),
+    (
+        "Add dark mode to the dashboard",
+        "design",
+        "Respect the system theme on first use.",
+        "Can we also save a manual preference?",
+    ),
+    (
+        "Quick start refers to an old flag",
+        "documentation",
+        "The example command exits with an unknown option.",
+        "The new command is in the installation guide.",
+    ),
+];
+
+fn demo_issues(repos: &[Repo], now: DateTime<Utc>) -> Vec<crate::issues::IssueInput> {
+    use crate::issues::{IssueComment, IssueRecord};
+    use crate::storage::DiscoveredRepoInput;
+
+    let mut out = Vec::new();
+    for (n, repo) in repos.iter().cycle().take(100).enumerate() {
+        let i = i64::try_from(n).unwrap_or_default();
+        let owned = repo.owner == VIEWER;
+        let disc = DiscoveredRepoInput {
+            id: repo.id(),
+            owner: repo.owner.clone(),
+            name: repo.name.clone(),
+            full_name: repo.full_name(),
+            owner_type: if owned { "user" } else { "organization" }.to_string(),
+            visibility: if owned { "private" } else { "public" }.into(),
+            is_archived: repo.archived,
+            is_fork: false,
+            permission: repo.permission,
+            permission_evidence: "demo fixture".to_string(),
+            default_branch: Some("main".to_string()),
+        };
+
+        let (title, label, description, comment) = ISSUE_TOPICS[n % ISSUE_TOPICS.len()];
+        let authored = n % 3 == 1;
+        let author = if authored {
+            VIEWER
+        } else {
+            AUTHORS[n % AUTHORS.len()]
+        };
+        let updated_at = now - Duration::minutes(11 + i * (i + 1) * 5);
+        let closed = n % 5 == 2;
+        let comments = if n % 4 == 2 {
+            Vec::new()
+        } else {
+            vec![IssueComment {
+                id: format!("IC_{n}"),
+                author: Some(AUTHORS[(n + 2) % AUTHORS.len()].into()),
+                text: comment.into(),
+                created_at: updated_at,
+            }]
+        };
+        let issue = IssueRecord {
+            id: format!("I_demo_{n}"),
+            number: if n == 3 && repo.full_name() == "orbit-rs/orbit-core" {
+                122
+            } else {
+                9001 + i
+            },
+            title: title.into(),
+            state: if closed { "closed" } else { "open" }.into(),
+            reason: closed.then(|| {
+                if n % 2 == 0 {
+                    "completed"
+                } else {
+                    "not_planned"
+                }
+                .into()
+            }),
+            author: Some(author.into()),
+            authored,
+            labels: vec![label.into()],
+            assignees: match n % 4 {
+                0 => vec![VIEWER.into()],
+                2 => vec![AUTHORS[(n + 1) % AUTHORS.len()].into()],
+                _ => vec![],
+            },
+            milestone: (n % 3 == 0).then(|| "v2.0".into()),
+            created_at: updated_at - Duration::days(3),
+            updated_at,
+            closed_at: closed.then_some(updated_at),
+            comments_count: i64::from(!comments.is_empty()),
+            description: description.into(),
+            comments,
+            locked: closed && n % 2 == 0,
+        };
+        out.push(crate::issues::IssueInput { repo: disc, issue });
+    }
+    out
+}
+
 /// Replaces all data of `account_id` with demo data in one transaction.
 pub async fn seed_demo_data(
     pool: &SqlitePool,
@@ -924,6 +1073,16 @@ pub async fn seed_demo_data(
     insert_account(&mut tx, account_id, VIEWER, now).await?;
     batch.flush(&mut tx, account_id).await?;
     tx.commit().await?;
+    let generation = crate::storage::get_connection_generation(pool, account_id).await?;
+    crate::storage::save_issues_guarded(
+        pool,
+        account_id,
+        generation,
+        &demo_issues(&repos, now),
+        &[],
+    )
+    .await?;
+    crate::storage::set_issues_complete(pool, account_id, generation, true).await?;
 
     Ok(DemoStats {
         repositories: batch.repos.len(),

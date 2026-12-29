@@ -4,6 +4,7 @@ import type {
   AuthStatusResponse, BlockerKind, BucketCounts, MeResponse, PrDetailResponse, PrListItem, PrListResponse,
   PrState, PrView, SavedView, SyncStatusEvent,
 } from '../types/api'
+import { issueFilters, type IssueFilters } from '../types/issues'
 import { errorStatus, setCsrfToken, setUnauthorizedHandler, usePrApi } from '../composables/usePrApi'
 import { useTheme } from '../composables/useTheme'
 import {
@@ -23,6 +24,7 @@ import PrDetailDrawer from '../components/PrDetailDrawer.vue'
 import ScopesDialog from '../components/ScopesDialog.vue'
 import AnalyticsPanel from '../components/AnalyticsPanel.vue'
 import HorizonCommandPalette from '../components/HorizonCommandPalette.vue'
+import IssuesPanel from '../components/IssuesPanel.vue'
 import CoverageDiagnostics from '../components/CoverageDiagnostics.vue'
 
 const api = usePrApi()
@@ -40,6 +42,12 @@ const accountBusy = ref(false)
 const accountError = ref<string | null>(null)
 
 const view = ref<PrView>('maintainer')
+const kind = ref<'pulls' | 'issues'>('pulls')
+const selectedIssueId = ref<string | null>(null)
+const issueCounts = ref<{ maintainer?: number; mine?: number }>()
+const scopeRevision = ref(0)
+const issuesBlocked = computed(() => accountOpen.value || paletteOpen.value || scopesOpen.value)
+const issueFilter = ref(issueFilters())
 const filters = ref<PrFilters>(defaultFilters())
 const selectedId = ref<string | null>(null)
 const cursorId = ref<string | null>(null)
@@ -124,7 +132,12 @@ function queryString(key: string): string {
 }
 
 function readQuery(): void {
+  kind.value = queryString('kind') === 'issues' ? 'issues' : 'pulls'
   view.value = queryString('view') === 'mine' ? 'mine' : 'maintainer'
+  if (kind.value === 'issues') {
+    const nextIssue = issueFilters(route.query)
+    if (JSON.stringify(nextIssue) !== JSON.stringify(issueFilter.value)) issueFilter.value = nextIssue
+  }
   const state = queryString('state')
   const next: PrFilters = {
     bucket: BUCKET_KEYS.find((k) => k === queryString('bucket')) ?? null,
@@ -134,15 +147,26 @@ function readQuery(): void {
     blocker: BLOCKER_KINDS.find((k) => k === queryString('blocker')) ?? null,
     snoozed: queryString('snoozed') === '1',
   }
-  if (JSON.stringify(next) !== JSON.stringify(filters.value)) filters.value = next
-  selectedId.value = queryString('pr') || null
+  if (kind.value === 'pulls' && JSON.stringify(next) !== JSON.stringify(filters.value)) filters.value = next
+  selectedId.value = kind.value === 'pulls' ? (queryString('pr') || null) : null
+  selectedIssueId.value = kind.value === 'issues' ? (queryString('issue') || null) : null
 }
 
 function writeQuery(): void {
   // Outside a session the URL is left alone, so a sign-out keeps it empty.
   if (!active) return
   const f = filters.value
-  const query: Record<string, string> = { view: view.value, state: f.state }
+  const query: Record<string, string> = { view: view.value }
+  if (kind.value === 'issues') {
+    query.kind = 'issues'
+    for (const [key, value] of Object.entries(issueFilter.value)) {
+      if (value) query[key] = value
+    }
+    if (selectedIssueId.value) query.issue = selectedIssueId.value
+    void router.replace({ query })
+    return
+  }
+  query.state = f.state
   if (f.bucket) query.bucket = f.bucket
   if (f.q) query.q = f.q
   if (f.repo) query.repo = f.repo
@@ -157,6 +181,8 @@ readQuery()
 let listController: AbortController | null = null
 
 async function loadList(keep: boolean): Promise<void> {
+  // PR list fetches are skipped while Issues is active; onKind refetches on return.
+  if (kind.value === 'issues') return
   if (!active) return
   listController?.abort()
   const current = new AbortController()
@@ -212,6 +238,11 @@ async function loadHeader(): Promise<void> {
   if (!active) return
   const started = epoch
   try {
+    if (kind.value === 'issues') {
+      const user = await api.getMe()
+      if (started === epoch) me.value = user
+      return
+    }
     const [user, maintainer, mine] = await Promise.all([
       api.getMe(),
       api.listPrs({ view: 'maintainer', limit: 1 }),
@@ -293,7 +324,10 @@ async function loadDetail(): Promise<void> {
     if (current.signal.aborted) return
     detail.value = response
   } catch {
-    if (!current.signal.aborted) detailError.value = 'Could not load this pull request'
+    if (!current.signal.aborted) {
+      detail.value = null
+      detailError.value = 'Could not load this pull request'
+    }
   } finally {
     if (!current.signal.aborted) detailLoading.value = false
   }
@@ -380,10 +414,12 @@ async function sync(): Promise<void> {
   }
 }
 
-function saveView(name: string): void {
+function saveView(name: string, issueView?: IssueFilters): void {
   const next: SavedView[] = [
     ...savedViews.value,
-    { id: crypto.randomUUID(), name, params: toParams(view.value, filters.value) },
+    issueView
+      ? { id: crypto.randomUUID(), name, params: { view: view.value }, issueFilters: issueView }
+      : { id: crypto.randomUUID(), name, params: toParams(view.value, filters.value) },
   ]
   const started = epoch
   const stored = storeSavedViews(next)
@@ -397,7 +433,8 @@ function saveView(name: string): void {
 
 function applyView(saved: SavedView): void {
   view.value = saved.params.view
-  filters.value = fromParams(saved.params)
+  if (saved.issueFilters) issueFilter.value = issueFilters(saved.issueFilters)
+  else filters.value = fromParams(saved.params)
 }
 
 function applyAnalyticsFilter(repoFullName: string, blocker: BlockerKind): void {
@@ -410,17 +447,75 @@ function open(id: string): void {
   selectedId.value = id
 }
 
-function onCommand(command: 'maintainer' | 'mine' | 'theme' | 'scopes' | 'analytics' | 'sync'): void {
-  if (command === 'maintainer' || command === 'mine') view.value = command
+function onKind(next: 'pulls' | 'issues'): void {
+  if (kind.value === next) return
+  kind.value = next
+  selectedId.value = null
+  cursorId.value = null
+  detail.value = null
+  listError.value = null
+  selectedIssueId.value = null
+  listController?.abort()
+  detailController?.abort()
+  issueCounts.value = undefined
+}
+
+function onIssueSelect(id: string | null): void {
+  selectedIssueId.value = id
+}
+
+function onIssueCounts(value: { maintainer?: number; mine?: number }): void {
+  issueCounts.value = value
+}
+
+function onCommand(command: 'maintainer' | 'mine' | 'theme' | 'scopes' | 'analytics' | 'sync' | 'kind-pulls' | 'kind-issues'): void {
+  if (command === 'kind-pulls' || command === 'kind-issues') onKind(command === 'kind-pulls' ? 'pulls' : 'issues')
+  else if (command === 'maintainer' || command === 'mine') view.value = command
   else if (command === 'theme') toggleTheme()
   else if (command === 'scopes') scopesOpen.value = true
   else if (command === 'analytics') analyticsOpen.value = !analyticsOpen.value
   else void sync()
 }
 
-function onScopesChanged(): void {
+function clearScopeData(): void {
+  epoch += 1
+  scopeRevision.value += 1
+  clearTimeout(filterTimer)
+  listController?.abort()
+  listController = null
+  detailController?.abort()
+  detailController = null
+  syncRequested.value = false
+  loadingMore.value = false
+  repos.value = []
+  roleCounts.value = {}
+  me.value = null
+  items.value = []
+  counts.value = null
+  nextCursor.value = null
+  filters.value = { ...filters.value, repo: '' }
+  issueFilter.value = issueFilters()
+  cursorId.value = null
+  detail.value = null
+  selectedId.value = null
+  selectedIssueId.value = null
+  issueCounts.value = undefined
+  timelineLoading.value = false
+  detailError.value = null
+}
+
+let scopeChannel: BroadcastChannel | null = null
+
+function reloadScope(): void {
+  if (!active) return
+  clearScopeData()
   void loadRepos()
   refreshAll()
+}
+
+function onScopesChanged(): void {
+  scopeChannel?.postMessage('changed')
+  reloadScope()
 }
 
 function moveCursor(step: number): void {
@@ -442,7 +537,7 @@ function onKey(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
   if (paletteOpen.value || scopesOpen.value) return
   if (event.key === 'Escape') {
-    selectedId.value = null
+    if (kind.value === 'pulls') selectedId.value = null
     return
   }
   const element = event.target instanceof HTMLElement ? event.target : null
@@ -450,7 +545,11 @@ function onKey(event: KeyboardEvent): void {
   if (event.key === '?') {
     event.preventDefault()
     paletteOpen.value = true
-  } else if (event.key === 'j') moveCursor(1)
+    return
+  }
+  // PR cursor/selection shortcuts are inert while Issues is shown.
+  if (kind.value === 'issues') return
+  if (event.key === 'j') moveCursor(1)
   else if (event.key === 'k') moveCursor(-1)
   else if (event.key === 'Enter' && cursorId.value && !element?.closest('button, a, summary')) open(cursorId.value)
   else if (event.key === 'p') {
@@ -565,6 +664,7 @@ function applyStatus(status: AuthStatusResponse, currentEvent = true): void {
   clearTimeout(initialSyncTimer)
   statusError.value = null
   statusRetryDelay = 6000
+  const previousGeneration = authStatus.value?.selection_generation
   const wasPending = initialSyncPending.value
   const wasSyncing = authStatus.value?.sync_in_progress ?? false
   const eventWasSyncing = syncEvent.value !== null && ACTIVE_PHASES.has(syncEvent.value.phase)
@@ -580,6 +680,12 @@ function applyStatus(status: AuthStatusResponse, currentEvent = true): void {
     if (status.sync_in_progress) initialSyncTimer = setTimeout(refreshStatus, 3000)
     else if (currentEvent) syncEvent.value = null
     return
+  }
+  if (active && previousGeneration !== status.selection_generation) {
+    clearScopeData()
+    scopesOpen.value = false
+    void loadRepos()
+    refreshAll(false)
   }
   if (!active) startSession()
   if ((status.sync_in_progress || (!currentEvent && eventWasSyncing)) && !status.demo_mode) {
@@ -741,7 +847,11 @@ async function handleForgetManifest(): Promise<void> {
 
 // Filters, selection and the URL belong to the identity that just left.
 async function resetWorkspace(): Promise<void> {
+  kind.value = 'pulls'
+  selectedIssueId.value = null
+  issueCounts.value = undefined
   view.value = 'maintainer'
+  issueFilter.value = issueFilters()
   filters.value = defaultFilters()
   selectedId.value = null
   cursorId.value = null
@@ -797,18 +907,32 @@ function onMedia(): void {
 const listKey = computed(() => JSON.stringify(toParams(view.value, filters.value)))
 
 watch(listKey, () => {
+  if (kind.value !== 'pulls') return
   cursorId.value = null
   clearTimeout(filterTimer)
   filterTimer = setTimeout(() => { void loadList(false) }, 250)
 })
-watch([view, filters, selectedId], writeQuery)
-watch(() => route.query, () => { if (route.path === '/') readQuery() })
-watch([selectedId, view], () => { void loadDetail() })
+watch(kind, (next) => {
+  if (next === 'pulls' && active) {
+    void loadList(false)
+    void loadHeader()
+  }
+})
+watch([kind, view, filters, issueFilter, selectedId, selectedIssueId], writeQuery)
+watch(() => route.query, () => {
+  if (route.path !== '/') return
+  readQuery()
+})
+watch([selectedId, view], () => { if (kind.value === 'pulls') void loadDetail() })
 
 onMounted(() => {
   media = window.matchMedia('(max-width: 767px)')
   onMedia()
   media.addEventListener('change', onMedia)
+  if ('BroadcastChannel' in window) {
+    scopeChannel = new BroadcastChannel('pr-horizon-scopes')
+    scopeChannel.onmessage = reloadScope
+  }
   window.addEventListener('keydown', onKey)
   setUnauthorizedHandler(handleUnauthorized)
 
@@ -824,6 +948,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  scopeChannel?.close()
   setUnauthorizedHandler(null)
   stopSession()
   media?.removeEventListener('change', onMedia)
@@ -875,14 +1000,17 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <AppHeader
+        :kind="kind"
         :view="view"
         :counts="roleCounts"
+        :issue-counts="issueCounts"
         :me="me"
         :syncing="syncing"
         :sync-phase="syncEvent?.phase ?? null"
         :auth-status="authStatus"
         :analytics-open="analyticsOpen"
         :dark="theme === 'legato-dark'"
+        @update:kind="(value: 'pulls' | 'issues') => onKind(value)"
         @update:view="(value: PrView) => (view = value)"
         @sync="sync"
         @scopes="scopesOpen = true"
@@ -893,11 +1021,12 @@ onBeforeUnmount(() => {
       />
       <main>
         <BucketFilterBar
+          v-if="kind === 'pulls'"
           v-model:filters="filters"
           v-model:hidden-columns="hiddenColumns"
           :counts="counts"
           :repos="repos"
-          :saved-views="savedViews"
+          :saved-views="savedViews.filter(entry => !entry.issueFilters)"
           @apply-view="applyView"
           @save-view="saveView"
         />
@@ -917,7 +1046,7 @@ onBeforeUnmount(() => {
           <WlButton size="sm" @click="refreshStatus()">Retry</WlButton>
         </div>
         <div v-else-if="initialSyncPending" class="banner" role="status" aria-busy="true">
-          Syncing pull requests from GitHub…
+          Syncing {{ kind === 'pulls' ? 'pull requests' : 'issues' }} from GitHub…
         </div>
         <div v-if="authStatus.sync_error && authStatus.sync_error !== 'some GitHub data could not be read'" class="banner" role="alert">
           Last sync: {{ authStatus.sync_error }}
@@ -928,7 +1057,23 @@ onBeforeUnmount(() => {
           :omitted="authStatus.coverage_omitted ?? 0"
         />
 
-        <div v-if="loading || (initialSyncPending && !items.length)" class="pad" aria-busy="true" aria-label="Loading pull requests">
+        <div v-if="kind === 'issues'" class="issues-pane">
+          <IssuesPanel
+            :key="scopeRevision"
+            :view="view"
+            :revision="revision"
+            :analytics-open="analyticsOpen"
+            :blocked="issuesBlocked"
+            :issue-id="selectedIssueId"
+            v-model:filters="issueFilter"
+            :saved-views="savedViews.filter(entry => entry.issueFilters)"
+            @save-view="saveView"
+            @apply-view="applyView"
+            @select="onIssueSelect"
+            @counts="onIssueCounts"
+          />
+        </div>
+        <div v-else-if="loading || (initialSyncPending && !items.length)" class="pad" aria-busy="true" aria-label="Loading pull requests">
           <WlSkeleton v-for="n in 8" :key="n" height="32px" />
         </div>
         <PrCardListMobile v-else-if="mobile" :items="items" @select="open" />
@@ -940,15 +1085,15 @@ onBeforeUnmount(() => {
           :loading="false"
           @select="open"
         />
-        <div v-if="nextCursor" class="pad">
+        <div v-if="kind === 'pulls' && nextCursor" class="pad">
           <WlButton size="sm" :loading="loadingMore" @click="loadMore">Load more</WlButton>
         </div>
 
-        <AnalyticsPanel v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" :view="view" @select-cell="applyAnalyticsFilter" />
+        <AnalyticsPanel :key="scopeRevision" v-if="kind === 'pulls'" v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" :view="view" @select-cell="applyAnalyticsFilter" />
       </main>
 
       <PrDetailDrawer
-        :visible="selectedId !== null"
+        :visible="kind === 'pulls' && selectedId !== null"
         :detail="detail"
         :loading="detailLoading"
         :error="detailError"
@@ -960,8 +1105,8 @@ onBeforeUnmount(() => {
         @load-timeline="loadTimeline"
         @open-pr="open"
       />
-      <ScopesDialog v-model:visible="scopesOpen" :selected-mode="!authStatus.demo_mode && authStatus.repository_mode === 'selected'" :generation="authStatus.selection_generation" @changed="onScopesChanged" @conflict="refreshStatus" />
-      <HorizonCommandPalette v-model:visible="paletteOpen" :items="items" @command="onCommand" @jump="open" />
+      <ScopesDialog v-model:visible="scopesOpen" :selected-mode="!authStatus.demo_mode && authStatus.repository_mode === 'selected'" :generation="authStatus.demo_mode ? undefined : authStatus.selection_generation" @changed="onScopesChanged" @conflict="refreshStatus" />
+      <HorizonCommandPalette v-model:visible="paletteOpen" :kind="kind" :items="items" @command="onCommand" @jump="open" />
       <AccountDialog
         v-model:visible="accountOpen"
         :status="authStatus"
@@ -979,4 +1124,5 @@ onBeforeUnmount(() => {
 <style scoped>
 .banner { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 16px; padding: 8px 12px; border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-radius: 8px; }
 .pad { display: grid; gap: 8px; padding: 8px 16px; justify-items: stretch; }
+.issues-pane { padding: var(--wl-space-8) var(--wl-space-12); min-width: 0; }
 </style>

@@ -16,7 +16,7 @@ const scope = (repo_id: string, full_name: string, permission: ScopeItem['permis
 })
 const stubs = { WlButton: { template: '<button type="button"><slot /></button>' } }
 const button = (wrapper: ReturnType<typeof render>, label: string) => wrapper.findAll('button').find((item) => item.text() === label)!
-function render(initial = true) { return mount(RepositoryPicker, { props: { initial, generation: 7 }, global: { stubs } }) }
+function render(initial = true, extra: Record<string, unknown> = {}) { return mount(RepositoryPicker, { props: { initial, generation: 7, ...extra }, global: { stubs } }) }
 
 beforeEach(() => {
   api.getScopes.mockResolvedValue([scope('a', 'octo/alpha', 'admin', true), scope('b', 'octo/beta', 'unknown')])
@@ -52,19 +52,47 @@ describe('repository picker', () => {
     expect(wrapper.emitted('retry')).toHaveLength(1)
     expect(api.getScopes).toHaveBeenCalledTimes(1)
     await wrapper.get('input[value="automatic"]').setValue(true)
-    expect(wrapper.text()).toContain('pull requests in repositories outside this list')
+    expect(wrapper.text()).toContain('My PRs and My Issues can include other repositories')
     await button(wrapper, 'Use automatic coverage').trigger('click')
     await flushPromises()
     expect(api.selectScopes).toHaveBeenCalledWith({ generation: 7, mode: 'automatic', repo_ids: [] }, expect.any(AbortSignal))
     wrapper.unmount()
   })
 
-  it('edits included repositories without offering automatic mode', async () => {
-    const wrapper = render(false)
+  it('starts in the current mode and loads remembered IDs when entering the picker from automatic', async () => {
+    const wrapper = render(false, { currentMode: 'automatic' })
     await flushPromises()
     expect(wrapper.find('input[value="automatic"]').exists()).toBe(false)
+    expect(api.getSelectedScopeIds).toHaveBeenCalledTimes(1)
     expect((wrapper.findAll('input[type="checkbox"]')[0]!.element as HTMLInputElement).checked).toBe(true)
-    expect(wrapper.text()).toContain('deletes its locally stored pull requests')
+    expect(button(wrapper, 'Save selection').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('offers automatic coverage from selected mode with a scope warning', async () => {
+    const wrapper = render(false)
+    await flushPromises()
+    expect(wrapper.text()).toContain('My PRs and My Issues can include other repositories')
+    expect(wrapper.text()).toContain('Hidden history, pins and snoozes stay saved')
+    await wrapper.get('input[value="automatic"]').setValue(true)
+    expect(wrapper.text()).toContain('Your previous automatic rules will be restored')
+    expect(wrapper.text()).toContain('Your selection stays saved')
+    await button(wrapper, 'Use automatic coverage').trigger('click')
+    await flushPromises()
+    expect(api.selectScopes).toHaveBeenCalledWith({ generation: 7, mode: 'automatic', repo_ids: [] }, expect.any(AbortSignal))
+    expect(wrapper.emitted('saved')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('selects and clears visible repositories', async () => {
+    api.getScopes.mockResolvedValue([scope('a', 'octo/alpha', 'admin', true), scope('b', 'octo/beta', 'read')])
+    const wrapper = render(false)
+    await flushPromises()
+    await wrapper.get('input[type="search"]').setValue('beta')
+    await button(wrapper, 'Select visible').trigger('click')
+    expect(wrapper.text()).toContain('2 selected')
+    await button(wrapper, 'Clear visible').trigger('click')
+    expect(wrapper.text()).toContain('1 selected')
     wrapper.unmount()
   })
 
@@ -105,7 +133,7 @@ describe('repository picker', () => {
     wrapper.unmount()
   })
 
-  it('does not silently remove a selected repository missing from a refreshed list', async () => {
+  it('keeps a selected repository missing from a refreshed list without a removal confirmation', async () => {
     api.getSelectedScopeIds.mockResolvedValue(['a', 'b'])
     api.getScopes.mockResolvedValueOnce([scope('a', 'octo/alpha', 'admin', true), scope('b', 'octo/beta', 'read', true)]).mockResolvedValue([scope('a', 'octo/alpha', 'admin', true)])
     const wrapper = render(false)
@@ -113,24 +141,20 @@ describe('repository picker', () => {
     await button(wrapper, 'Refresh repositories').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('2 selected')
-    expect(wrapper.text()).toContain('Unavailable repository b')
-    expect(button(wrapper, 'Save selection').attributes('disabled')).toBeUndefined()
-    await button(wrapper, 'Remove').trigger('click')
+    expect(wrapper.text()).not.toContain('deletes its locally stored')
     await button(wrapper, 'Save selection').trigger('click')
-    expect(wrapper.text()).toContain('delete their locally stored pull requests')
-    expect(api.selectScopes).not.toHaveBeenCalled()
+    await flushPromises()
+    expect(api.selectScopes).toHaveBeenCalledWith({ generation: 7, mode: 'selected', repo_ids: ['a', 'b'] }, expect.any(AbortSignal))
     wrapper.unmount()
   })
 
-  it('loads lost IDs from the saved selection and only drops them after confirmation', async () => {
+  it('loads lost IDs and drops them on explicit removal', async () => {
     api.getSelectedScopeIds.mockResolvedValue(['a', 'lost'])
     const wrapper = render(false)
     await flushPromises()
     expect(wrapper.text()).toContain('Unavailable repository lost')
     await button(wrapper, 'Remove').trigger('click')
     await button(wrapper, 'Save selection').trigger('click')
-    expect(api.selectScopes).not.toHaveBeenCalled()
-    await button(wrapper, 'Confirm removal and save').trigger('click')
     await flushPromises()
     expect(api.selectScopes).toHaveBeenCalledWith({ generation: 7, mode: 'selected', repo_ids: ['a'] }, expect.any(AbortSignal))
     wrapper.unmount()
@@ -144,17 +168,13 @@ describe('repository picker', () => {
     wrapper.unmount()
   })
 
-  it('requires confirmation before deleting excluded repositories', async () => {
+  it('saves an excluded repository without confirmation', async () => {
     api.getSelectedScopeIds.mockResolvedValue(['a', 'b'])
     api.getScopes.mockResolvedValue([scope('a', 'octo/alpha', 'admin', true), scope('b', 'octo/beta', 'read', true)])
     const wrapper = render(false)
     await flushPromises()
     await wrapper.findAll('input[type="checkbox"]')[1]!.setValue(false)
     await button(wrapper, 'Save selection').trigger('click')
-    expect(api.selectScopes).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('delete their locally stored pull requests')
-    expect(wrapper.text()).toContain('octo/beta')
-    await button(wrapper, 'Confirm removal and save').trigger('click')
     await flushPromises()
     expect(api.selectScopes).toHaveBeenCalledWith({ generation: 7, mode: 'selected', repo_ids: ['a'] }, expect.any(AbortSignal))
     wrapper.unmount()
@@ -185,6 +205,16 @@ describe('repository picker', () => {
     await flushPromises()
     expect((wrapper.findAll('input[type="checkbox"]')[0]!.element as HTMLInputElement).checked).toBe(false)
     expect(button(wrapper, 'Save selection').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('shows legacy controls with a Choose repositories entry in automatic mode', async () => {
+    const wrapper = mount(ScopesDialog, { props: { visible: true, generation: 7 }, global: { stubs: { ...stubs, WlDialog: { template: '<div><slot /></div>' } } } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('octo/alpha')
+    await wrapper.findAll('button').find((item) => item.text() === 'Choose repositories')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Save selection')
     wrapper.unmount()
   })
 

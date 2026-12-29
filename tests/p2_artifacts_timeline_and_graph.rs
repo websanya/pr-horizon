@@ -454,6 +454,22 @@ async fn mount_scan(server: &MockServer, root: &str, open: Vec<Value>, closed: V
 async fn mount_sync(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/graphql"))
+        .and(body_string_contains("issues(first:"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("GraphQL request");
+            let connection = json!({"totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}});
+            let data = if body["query"].as_str().unwrap_or_default().contains("repository(owner:") {
+                json!({"repository": {"id": "R_1", "issues": connection}})
+            } else {
+                json!({"viewer": {"issues": connection}})
+            };
+            ResponseTemplate::new(200).set_body_json(json!({"data": data}))
+        })
+        .with_priority(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
         .and(body_string_contains("viewer { id login name avatarUrl }"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
             "viewer": { "id": "U_1", "login": "alice", "name": null, "avatarUrl": null }

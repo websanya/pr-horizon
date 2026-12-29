@@ -222,7 +222,7 @@ async fn read_generation(conn: &mut SqliteConnection, account_id: &str) -> Resul
 }
 
 /// Opens a write transaction only if the connection is still the one the caller started with.
-async fn begin_guarded(
+pub(super) async fn begin_guarded(
     pool: &SqlitePool,
     account_id: &str,
     expected_generation: i64,
@@ -464,7 +464,7 @@ async fn disconnect_account(
     delete_github_data(conn, account_id).await?;
     sqlx::query(
         "UPDATE accounts SET github_node_id = '', login = '', name = NULL, avatar_url = NULL,
-           auth_mode = 'unconfigured', coverage_complete = 0, last_sync_at = NULL,
+           auth_mode = 'unconfigured', coverage_complete = 0, issues_complete = 0, last_sync_at = NULL,
            credential_ref = NULL, connection_generation = connection_generation + 1,
            bootstrap_suppressed = ?2, repository_mode = 'pending'
          WHERE id = ?1",
@@ -515,7 +515,7 @@ pub async fn connect_github_account(
            name = excluded.name, avatar_url = excluded.avatar_url,
            auth_mode = excluded.auth_mode,
            connection_generation = connection_generation + 1,
-           coverage_complete = 0, last_sync_at = NULL,
+           coverage_complete = 0, issues_complete = 0, last_sync_at = NULL,
            bootstrap_suppressed = ?8,
            repository_mode = CASE WHEN ?9 THEN accounts.repository_mode ELSE 'pending' END
          RETURNING connection_generation",
@@ -1001,25 +1001,29 @@ async fn write_repo_and_scope(
 }
 
 /// Deletes repositories missing from two complete discoveries in a row. Only public and
-/// internal placeholders holding authored pull requests are exempt; private ones never are.
+/// internal placeholders holding authored pull requests or issues are exempt; private ones never are.
 async fn purge_missing_repos(
     conn: &mut SqliteConnection,
     account_id: &str,
     repos: &[DiscoveredRepoInput],
+    automatic: bool,
 ) -> Result<usize> {
     let discovered: HashSet<&str> = repos.iter().map(|r| r.id.as_str()).collect();
     let rows = sqlx::query(
         "SELECT r.id FROM repositories r
          WHERE r.account_id = ?1 AND NOT (
            r.permission = 'unknown' AND lower(r.visibility) IN ('public', 'internal')
-           AND EXISTS (SELECT 1 FROM pull_requests p
+           AND (EXISTS (SELECT 1 FROM pull_requests p
              JOIN pr_roles x ON x.account_id = p.account_id AND x.pr_id = p.id
              WHERE p.account_id = r.account_id AND p.base_repo_id = r.id
                AND x.role = 'authored')
-           AND NOT EXISTS (SELECT 1 FROM selected_repositories chosen
-             WHERE chosen.account_id = r.account_id AND chosen.repo_id = r.id))",
+             OR EXISTS (SELECT 1 FROM issues i WHERE i.account_id = r.account_id
+               AND i.repo_id = r.id AND i.authored))
+           AND (?2 OR NOT EXISTS (SELECT 1 FROM selected_repositories chosen
+             WHERE chosen.account_id = r.account_id AND chosen.repo_id = r.id)))",
     )
     .bind(account_id)
+    .bind(automatic)
     .fetch_all(&mut *conn)
     .await?;
     let mut purged = 0;
@@ -1038,9 +1042,7 @@ async fn purge_missing_repos(
         .await?;
         sqlx::query(
             "UPDATE repo_scopes SET included = 0, reason = 'excluded'
-             WHERE account_id = ?1 AND repo_id = ?2
-               AND EXISTS (SELECT 1 FROM selected_repositories chosen
-                 WHERE chosen.account_id = repo_scopes.account_id AND chosen.repo_id = repo_scopes.repo_id)",
+             WHERE account_id = ?1 AND repo_id = ?2",
         )
         .bind(account_id)
         .bind(&id)
@@ -1109,7 +1111,7 @@ async fn write_discovered_repos(
     }
 
     if discovery_complete {
-        purge_missing_repos(conn, account_id, repos).await
+        purge_missing_repos(conn, account_id, repos, automatic).await
     } else {
         Ok(0)
     }
@@ -1118,7 +1120,7 @@ async fn write_discovered_repos(
 /// Stores discovered repositories. After a complete discovery, purges the ones that
 /// were also missing from the previous one and returns their number.
 ///
-/// Public and internal placeholders that hold authored pull requests are not part of
+/// Public and internal placeholders that hold authored pull requests or issues are not part of
 /// discovery and are kept; their access loss is handled by node reconciliation through
 /// `delete_pr`.
 pub async fn upsert_discovered_repos(
@@ -1804,7 +1806,7 @@ pub async fn update_account_sync_status_guarded(
 
 /// Inserts an excluded placeholder, or refreshes the identity and visibility of a known
 /// repository without touching its permission or scope.
-async fn write_repo_placeholder(
+pub(super) async fn write_repo_placeholder(
     conn: &mut SqliteConnection,
     account_id: &str,
     repo: &DiscoveredRepoInput,
@@ -1819,7 +1821,11 @@ async fn write_repo_placeholder(
            owner = excluded.owner, name = excluded.name, full_name = excluded.full_name,
            owner_type = excluded.owner_type, visibility = excluded.visibility,
            is_archived = excluded.is_archived, is_fork = excluded.is_fork,
-           last_auth_check = excluded.last_auth_check",
+           last_auth_check = excluded.last_auth_check,
+           missing_discovery_count = CASE
+             WHEN repositories.permission = 'unknown' AND lower(repositories.visibility) = 'public'
+              AND lower(excluded.visibility) = 'public' THEN 0
+             ELSE repositories.missing_discovery_count END",
     )
     .bind(account_id)
     .bind(&repo.id)

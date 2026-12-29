@@ -8,7 +8,7 @@ PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use M
 
 ## Status
 
-Version `v0.7.1` fits the pull request table to the available space and keeps the active issue in view when the queue refreshes. The license is MIT.
+Version `v0.7.2` keeps your place in the queue when the dashboard updates. The license is MIT.
 
 ## What works now
 
@@ -122,7 +122,7 @@ If a repository disappears from a complete discovery, its data becomes unavailab
 
 Use **Views** to save filters for pull requests or issues. Press `j` or `k` to move between rows, `Enter` to open the focused row and `Escape` to close the details.
 
-The dashboard checks for a new build when it reconnects, when you return to the tab and once a minute while the tab is visible. After a deployment, it waits until you finish editing and close any dialogs, then reloads the page automatically.
+If you have an older version open, refresh the tab to load `v0.7.2` and enable automatic updates. The dashboard checks for a new build when it reconnects, when you return to the tab and once a minute while the tab is visible. After a deployment, it waits for a pause in activity with no open dialogs or pending edits, then reloads the page automatically.
 
 The URL keeps your filters. PR Horizon fetches the previously loaded pages again, up to 5,000 rows, and returns to the same pull request or issue. If that row has left the queue, the dashboard uses the previous scroll position. Keyboard navigation resumes from the focused row.
 

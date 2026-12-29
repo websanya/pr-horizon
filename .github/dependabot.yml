@@ -12,7 +12,17 @@ updates:
     schedule: {interval: weekly, day: monday, time: "04:00", timezone: Etc/UTC}
     cooldown: {default-days: 7}
     groups:
-      npm: {patterns: ["*"]}
+      typecheck:
+        patterns: ["typescript", "vue-tsc"]
+      npm:
+        patterns: ["*"]
+        exclude-patterns: ["typescript", "vue-tsc"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # vue-tsc requires typescript/lib/tsc, removed in TypeScript 7 (typescript-go).
+      # Remove when vue-tsc supports TypeScript 7 or Nuxt switches typecheck to stable Golar.
+      - dependency-name: "typescript"
+        versions: [">= 7.0.0"]
 
   - package-ecosystem: docker
     directory: /

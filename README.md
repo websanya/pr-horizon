@@ -8,7 +8,7 @@ PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use M
 
 ## Status
 
-Version `v0.7.0` adds adaptive sync and shows how many GraphQL points each pass costs. The license is MIT.
+Version `v0.7.1` fits the pull request table to the available space and keeps the active issue in view when the queue refreshes. The license is MIT.
 
 ## What works now
 
@@ -118,9 +118,13 @@ To switch from automatic coverage, open **Scopes**, click **Choose repositories*
 
 If a repository disappears from a complete discovery, its data becomes unavailable. Two consecutive complete misses remove its local data. In automatic mode, PR Horizon keeps entries for external public and internal repositories where you opened a pull request or issue, even if they only appear in the author search. Disconnecting GitHub clears local GitHub data and keeps the app registration.
 
+## Navigate the queues
+
+Use **Views** to save filters for pull requests or issues. Press `j` or `k` to move between rows, `Enter` to open the focused row and `Escape` to close the details.
+
 ## Track issues
 
-Choose **Issues** and switch between **Maintainer** and **My Issues**. Search by title, repository, number, author, label or assignee. Use **Views** to save filters. **Analytics** shows counts for the active queue.
+Choose **Issues** and switch between **Maintainer** and **My Issues**. Search by title, repository, number, author, label or assignee. **Analytics** shows counts for the active queue.
 
 Open an issue to read its description and recent comments, see the milestone and assignees, or follow the GitHub link. A new update marks the issue unread and wakes it from snooze. An open issue becomes stale after 14 days without an update.
 
@@ -128,7 +132,7 @@ The sync reads up to 20 pages per state and queue and stores up to 30 recent com
 
 ## Schedule syncs
 
-Open the account menu to change the schedule. Automatic mode uses your interval as a minimum. It waits longer if the measured cost and remaining GitHub GraphQL budget call for it. Fixed mode uses the interval you choose. Both modes respect pauses requested by GitHub.
+Open **Account** to change the schedule. On a phone, choose **More** first. Automatic mode uses your interval as a minimum. It waits longer if the measured cost and remaining GitHub GraphQL budget call for it. Fixed mode uses the interval you choose. Both modes respect pauses requested by GitHub.
 
 Set an interval between one minute and one day. The initial value comes from `PR_HORIZON_SYNC_INTERVAL_SECS` and defaults to five minutes. Saving in the dashboard overrides that value for the local account. The same settings are available through `GET` and `PATCH` at `/api/v1/sync/settings`.
 

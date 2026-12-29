@@ -4,12 +4,14 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
 ### Changed
 
-- The active queue uses the maintainer or author color. Saved filters now sit under Views in both queues.
-- The pull request table fits the space below the filters. Phone cards scroll with the page.
-- Keyboard navigation moves focus to the selected pull request or issue. Refreshing the same issue queue restores the loaded pages and active issue.
-- Account settings show the last sync cost and whether it included closed history. The demo omits live quota details.
+- The active queue uses the maintainer or author color. Saved filters now sit under Views in both queues (#22).
+- The pull request table fits the space below the filters. Phone cards scroll with the page (#22).
+- Keyboard navigation moves focus to the selected pull request or issue. Refreshing the same issue queue restores the loaded pages and active issue (#22).
+- Account settings show the last sync cost and whether it included closed history. The demo omits live quota details (#22).
 
 ## [0.7.0] - 2026-12-29
 

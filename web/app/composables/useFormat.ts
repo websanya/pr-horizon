@@ -126,6 +126,17 @@ export function attentionMeta(side: AttentionSide): UiMeta {
   return ATTENTION[side] ?? ATTENTION.none
 }
 
+export interface ReviewMetaInput {
+  changes_requested: number
+  approvals: number
+}
+
+export function reviewMeta(pr: ReviewMetaInput): UiMeta {
+  if (pr.changes_requested > 0) return blockerMeta('changes_requested')
+  if (pr.approvals > 0) return { label: `${pr.approvals} approved`, icon: 'lucide:circle-check', tone: 'success' }
+  return { label: 'No decision', icon: 'lucide:eye', tone: 'neutral' }
+}
+
 /** Returns a normalized URL only for absolute http(s) links without credentials. */
 export function safeExternalUrl(value: string | null | undefined): string | null {
   if (!value || !/^https?:\/\//i.test(value)) return null
@@ -152,6 +163,7 @@ export function useFormat() {
     checkMeta,
     checkRunState,
     attentionMeta,
+    reviewMeta,
     safeExternalUrl,
     shortSha,
   }

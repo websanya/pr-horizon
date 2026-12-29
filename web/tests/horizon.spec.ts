@@ -414,6 +414,9 @@ describe('AccountDialog', () => {
       global: { components: legatoStubs, stubs: { SyncSettingsPanel: true } },
     })
     expect(wrapper.find('sync-settings-panel-stub').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Demo mode')
+    expect(wrapper.text()).not.toContain('unknown')
+    expect(wrapper.text()).not.toContain('?/?')
     wrapper.unmount()
   })
 
@@ -431,6 +434,9 @@ describe('AccountDialog', () => {
       props: { visible: true, status: authStatus(), me: null, busy: false, error: null },
       global: { components: legatoStubs },
     })
+    expect(wrapper.get('details.details').attributes('open')).toBeDefined()
+    await wrapper.setProps({ status: authStatus({ coverage_complete: true }) })
+    expect(wrapper.get('details.details').attributes('open')).toBeUndefined()
     expect(wrapper.text()).toContain('4820/5000')
     expect(wrapper.text()).toContain('Single resource owner')
     const button = (label: string) => wrapper.findAll('button').find((b) => b.text() === label)!

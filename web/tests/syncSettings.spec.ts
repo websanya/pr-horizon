@@ -27,7 +27,7 @@ describe('sync settings', () => {
   it('shows diagnostics and preserves seconds when saving', async () => {
     const wrapper = mount(SyncSettingsPanel, { props: { syncing: false }, global: { components: { WlButton: button } } })
     await flushPromises()
-    expect(wrapper.text()).toContain('120 seconds')
+    expect(wrapper.text()).toContain('Effective interval: 2 min')
     expect(wrapper.text()).toContain('0 points')
     expect(wrapper.text()).toContain('unknown')
     await wrapper.get('input[value="fixed"]').setValue()
@@ -65,6 +65,63 @@ describe('sync settings', () => {
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('Could not save')
     expect((wrapper.get('input[value="fixed"]').element as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('keeps fields editable and preserves changes during a background refresh', async () => {
+    let complete!: (value: typeof settings) => void
+    const pending = new Promise<typeof settings>(resolve => { complete = resolve })
+    fetchMock.mockResolvedValueOnce(settings).mockReturnValueOnce(pending)
+    const wrapper = mount(SyncSettingsPanel, { props: { syncing: false }, global: { components: { WlButton: button } } })
+    await flushPromises()
+    await wrapper.setProps({ syncing: true })
+    await wrapper.setProps({ syncing: false })
+    expect(wrapper.get('#sync-minutes').attributes('disabled')).toBeUndefined()
+    await wrapper.get('#sync-minutes').setValue('5')
+    complete({ ...settings, last_cost: 42 })
+    await flushPromises()
+    expect((wrapper.get('#sync-minutes').element as HTMLInputElement).value).toBe('5')
+    expect(wrapper.text()).toContain('42 points')
+  })
+
+  it('lets a save supersede an in-flight refresh', async () => {
+    let complete!: (value: typeof settings) => void
+    const pending = new Promise<typeof settings>(resolve => { complete = resolve })
+    fetchMock.mockResolvedValueOnce(settings).mockReturnValueOnce(pending).mockResolvedValueOnce({ ...settings, interval_seconds: 300 })
+    const wrapper = mount(SyncSettingsPanel, { props: { syncing: false }, global: { components: { WlButton: button } } })
+    await flushPromises()
+    await wrapper.setProps({ syncing: true })
+    await wrapper.setProps({ syncing: false })
+    await wrapper.get('#sync-minutes').setValue('5')
+    await wrapper.get('#sync-seconds').setValue('0')
+    await wrapper.findAll('button').find(b => b.text().includes('Save'))!.trigger('click')
+    await flushPromises()
+    complete(settings)
+    await flushPromises()
+    expect((wrapper.get('#sync-minutes').element as HTMLInputElement).value).toBe('5')
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/sync/settings', expect.objectContaining({ method: 'PATCH' }))
+  })
+
+  it('distinguishes the minimum from a fixed interval and shows the total cost once', async () => {
+    fetchMock.mockResolvedValue({ ...settings, last_cost: 3, history_cost: 5 })
+    const wrapper = mount(SyncSettingsPanel, { props: { syncing: false }, global: { components: { WlButton: button } } })
+    await flushPromises()
+    expect(wrapper.get('.interval').attributes('aria-label')).toBe('Minimum interval')
+    expect(wrapper.get('.overview').text()).toContain('3 points')
+    expect(wrapper.get('.overview').text()).not.toContain('8 points')
+    expect(wrapper.get('details').attributes('open')).toBeUndefined()
+    await wrapper.get('input[value="fixed"]').setValue()
+    expect(wrapper.get('.interval').attributes('aria-label')).toBe('Fixed interval')
+  })
+
+  it('omits unavailable GitHub diagnostics in demo while keeping settings editable', async () => {
+    const wrapper = mount(SyncSettingsPanel, { props: { syncing: false, demo: true }, global: { components: { WlButton: button } } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('unknown')
+    expect(wrapper.find('details').exists()).toBe(false)
+    await wrapper.get('input[value="fixed"]').setValue()
+    await wrapper.findAll('button').find(b => b.text().includes('Save'))!.trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/sync/settings', expect.objectContaining({ method: 'PATCH' }))
   })
 
 })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
   AuthStatusResponse, BlockerKind, BucketCounts, MeResponse, PrDetailResponse, PrListItem, PrListResponse,
   PrState, PrView, SavedView, SyncStatusEvent,
@@ -518,12 +518,29 @@ function onScopesChanged(): void {
   reloadScope()
 }
 
+const queue = ref<HTMLElement | null>(null)
+const table = ref<InstanceType<typeof PrTableDesktop> | null>(null)
+
+async function focusCursor(id: string, index: number): Promise<void> {
+  await nextTick()
+  if (selectedId.value || id !== cursorId.value) return
+  if (!queue.value?.querySelector('button[aria-current="true"]')) {
+    table.value?.scrollToRow(index)
+    await nextTick()
+  }
+  if (selectedId.value || id !== cursorId.value) return
+  const row = queue.value?.querySelector<HTMLButtonElement>('button[aria-current="true"]')
+  row?.focus({ preventScroll: true })
+  row?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+
 function moveCursor(step: number): void {
   if (!items.value.length) return
   const index = items.value.findIndex((pr) => pr.id === cursorId.value)
   const next = index < 0 ? 0 : Math.min(items.value.length - 1, Math.max(0, index + step))
   cursorId.value = items.value[next]?.id ?? null
   if (selectedId.value) selectedId.value = cursorId.value
+  else if (cursorId.value) void focusCursor(cursorId.value, next)
   if (next >= items.value.length - 3) void loadMore()
 }
 
@@ -923,6 +940,20 @@ watch(() => route.query, () => {
   if (route.path !== '/') return
   readQuery()
 })
+watch(selectedId, (id, previous) => {
+  if (id || !previous || cursorId.value !== previous || kind.value !== 'pulls') return
+  const index = items.value.findIndex(pr => pr.id === previous)
+  if (index < 0) return
+  const key = listKey.value
+  const session = epoch
+  // The drawer first returns focus to its opener, which can be several rows away.
+  requestAnimationFrame(() => {
+    if (session !== epoch || selectedId.value || kind.value !== 'pulls' || listKey.value !== key) return
+    if (accountOpen.value || paletteOpen.value || scopesOpen.value || items.value[index]?.id !== previous) return
+    cursorId.value = previous
+    void focusCursor(previous, index)
+  })
+})
 watch([selectedId, view], () => { if (kind.value === 'pulls') void loadDetail() })
 
 onMounted(() => {
@@ -957,7 +988,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div>
+  <div :class="{ workspace: kind === 'pulls' && !mobile && !analyticsOpen && !!authStatus && !gated && !pendingRepository }" :data-view="view">
     <div v-if="!authStatus" class="pad">
       <div v-if="bootError" class="banner" role="alert">
         ✕ {{ bootError }}.
@@ -1019,7 +1050,7 @@ onBeforeUnmount(() => {
         @theme="toggleTheme"
         @account="openAccount"
       />
-      <main>
+      <main ref="queue">
         <BucketFilterBar
           v-if="kind === 'pulls'"
           v-model:filters="filters"
@@ -1076,20 +1107,22 @@ onBeforeUnmount(() => {
         <div v-else-if="loading || (initialSyncPending && !items.length)" class="pad" aria-busy="true" aria-label="Loading pull requests">
           <WlSkeleton v-for="n in 8" :key="n" height="32px" />
         </div>
-        <PrCardListMobile v-else-if="mobile" :items="items" @select="open" />
+        <PrCardListMobile v-else-if="mobile" :items="items" :cursor-id="cursorId" @cursor="cursorId = $event" @select="open" />
         <PrTableDesktop
           v-else
+          ref="table"
           v-model:hidden-columns="hiddenColumns"
           :items="items"
           :cursor-id="cursorId"
           :loading="false"
+          @cursor="cursorId = $event"
           @select="open"
         />
         <div v-if="kind === 'pulls' && nextCursor" class="pad">
           <WlButton size="sm" :loading="loadingMore" @click="loadMore">Load more</WlButton>
         </div>
 
-        <AnalyticsPanel :key="scopeRevision" v-if="kind === 'pulls'" v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" :view="view" @select-cell="applyAnalyticsFilter" />
+        <AnalyticsPanel v-show="analyticsOpen" :key="scopeRevision" v-if="kind === 'pulls'" v-model:expanded="analyticsOpen" :theme="theme" :revision="revision" :view="view" @select-cell="applyAnalyticsFilter" />
       </main>
 
       <PrDetailDrawer
@@ -1123,6 +1156,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+[data-view="maintainer"] { --queue-color: var(--prh-incoming); }
+[data-view="mine"] { --queue-color: var(--prh-outgoing); }
+.workspace { display: flex; flex-direction: column; height: calc(100dvh - var(--prh-top, 0px) - var(--prh-bottom, 0px)); }
+.workspace > :not(main), .workspace > main > :not(.pr-shell) { flex-shrink: 0; }
+.workspace > main { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.workspace > main > .pr-shell { flex: 1 0 0px; min-height: 320px; height: auto; }
 .banner { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 16px; padding: 8px 12px; border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-radius: 8px; }
 .pad { display: grid; gap: 8px; padding: 8px 16px; justify-items: stretch; }
 .issues-pane { padding: var(--wl-space-8) var(--wl-space-12); min-width: 0; }

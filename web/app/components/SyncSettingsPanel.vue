@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import type { SyncSettings } from '../types/api'
 import { usePrApi } from '../composables/usePrApi'
 
-const props = defineProps<{ syncing: boolean }>()
+const props = defineProps<{ syncing: boolean, demo?: boolean }>()
 const api = usePrApi()
 const settings = ref<SyncSettings | null>(null)
 const loading = ref(false)
@@ -32,6 +32,11 @@ function setDraft(value: SyncSettings): void {
   minutes.value = String(Math.floor(value.interval_seconds / 60))
   seconds.value = String(value.interval_seconds % 60)
 }
+function duration(value: number): string {
+  const minutes = Math.floor(value / 60)
+  const seconds = value % 60
+  return [minutes ? `${minutes} min` : '', seconds || !minutes ? `${seconds} sec` : ''].filter(Boolean).join(' ')
+}
 function when(value: string | null): string {
   const time = value ? Date.parse(value) : NaN
   return Number.isNaN(time) ? 'unknown' : `${new Date(time).toISOString().slice(0, 19).replace('T', ' ')} UTC`
@@ -54,8 +59,9 @@ async function load(): Promise<void> {
 }
 async function save(): Promise<void> {
   attempted.value = true
-  if (saving.value || loading.value || invalid.value || total.value === null) return
+  if (saving.value || invalid.value || total.value === null) return
   const id = ++requestId
+  loading.value = false
   saving.value = true
   error.value = null
   saved.value = false
@@ -88,33 +94,39 @@ onMounted(() => { void load() })
     <p v-if="error" role="alert">{{ error }}</p>
     <WlButton v-if="error && !settings" size="sm" @click="load">Retry</WlButton>
     <template v-if="settings">
-      <fieldset :disabled="saving || loading">
+      <dl v-if="!demo" class="overview">
+        <dt>Next sync</dt><dd>{{ when(settings.next_sync_at) }}</dd>
+        <dt>Last sync cost</dt><dd>{{ settings.last_cost === null ? 'unknown' : `${settings.last_cost} points` }}</dd>
+      </dl>
+      <fieldset :disabled="saving">
         <legend>Schedule</legend>
         <label><input v-model="mode" type="radio" name="sync-mode" value="automatic"> Automatic</label>
         <label><input v-model="mode" type="radio" name="sync-mode" value="fixed"> Fixed</label>
       </fieldset>
-      <p>Automatic waits longer when the GitHub budget runs low. Fixed uses the interval below. Both respect GitHub pauses.</p>
-      <div class="interval" role="group" aria-label="Sync interval" aria-describedby="sync-hint">
+      <p v-if="mode === 'automatic'">The interval is a minimum. Automatic sync may wait longer when the GitHub budget runs low.</p>
+      <p v-else>Sync at the fixed interval.</p>
+      <div class="interval" role="group" :aria-label="mode === 'automatic' ? 'Minimum interval' : 'Fixed interval'" aria-describedby="sync-hint">
         <label for="sync-minutes">Minutes</label>
-        <input id="sync-minutes" v-model="minutes" type="number" inputmode="numeric" aria-describedby="sync-hint" min="0" max="1440" step="1" :disabled="saving || loading" :aria-invalid="invalid">
+        <input id="sync-minutes" v-model="minutes" type="number" inputmode="numeric" :aria-describedby="attempted && invalid ? 'sync-hint sync-error' : 'sync-hint'" min="0" max="1440" step="1" :disabled="saving" :aria-invalid="invalid">
         <label for="sync-seconds">Seconds</label>
-        <input id="sync-seconds" v-model="seconds" type="number" inputmode="numeric" aria-describedby="sync-hint" min="0" max="59" step="1" :disabled="saving || loading" :aria-invalid="invalid">
+        <input id="sync-seconds" v-model="seconds" type="number" inputmode="numeric" :aria-describedby="attempted && invalid ? 'sync-hint sync-error' : 'sync-hint'" min="0" max="59" step="1" :disabled="saving" :aria-invalid="invalid">
       </div>
       <p id="sync-hint">Choose 1 minute to 24 hours. Use 0 to 59 for seconds.</p>
-      <p v-if="attempted && invalid" role="alert">Enter an interval between 60 and 86400 seconds.</p>
-      <div><WlButton size="sm" :disabled="saving || loading" @click="save">Save settings</WlButton></div>
+      <p v-if="attempted && invalid" id="sync-error" role="alert">Enter an interval between 60 and 86400 seconds.</p>
+      <div><WlButton size="sm" :disabled="saving" @click="save">Save settings</WlButton></div>
       <p v-if="saved && !dirty" role="status">Settings saved.</p>
-      <dl>
-        <dt>Effective interval</dt><dd>{{ settings.effective_interval_seconds }} seconds</dd>
-        <dt>Next sync</dt><dd>{{ when(settings.next_sync_at) }}</dd>
-        <dt>PRs last synced</dt><dd>{{ when(settings.prs_at) }}</dd>
-        <dt>Issues last synced</dt><dd>{{ when(settings.issues_at) }}</dd>
-        <dt>Closed history last synced</dt><dd>{{ when(settings.history_at) }}</dd>
-        <dt>Last sync cost</dt><dd>{{ settings.last_cost === null ? 'unknown' : `${settings.last_cost} points` }}</dd>
-        <dt>History cost</dt><dd>{{ settings.history_cost === null ? 'unknown' : `${settings.history_cost} points` }}</dd>
-        <dt>History in last sync</dt><dd>{{ settings.included_history === null ? 'unknown' : settings.included_history ? 'yes' : 'no' }}</dd>
-      </dl>
-      <p>Closed history syncs hourly or when you sync now. Costs are GraphQL points.</p>
+      <p>Effective interval: {{ duration(settings.effective_interval_seconds) }}. Both modes respect GitHub pauses.</p>
+      <details v-if="!demo">
+        <summary>Sync details</summary>
+        <dl>
+          <dt>PRs last synced</dt><dd>{{ when(settings.prs_at) }}</dd>
+          <dt>Issues last synced</dt><dd>{{ when(settings.issues_at) }}</dd>
+          <dt>Closed history last synced</dt><dd>{{ when(settings.history_at) }}</dd>
+          <dt>History cost</dt><dd>{{ settings.history_cost === null ? 'unknown' : `${settings.history_cost} points` }}</dd>
+          <dt>History in last sync</dt><dd>{{ settings.included_history === null ? 'unknown' : settings.included_history ? 'yes' : 'no' }}</dd>
+        </dl>
+        <p>Closed history syncs hourly or when you sync now. Costs are GraphQL points.</p>
+      </details>
     </template>
   </section>
 </template>
@@ -130,4 +142,7 @@ fieldset label { display: flex; flex-wrap: wrap; align-items: center; gap: var(-
 dl { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: var(--wl-space-4) var(--wl-space-12); margin: 0; }
 dt { opacity: 0.75; }
 dd { margin: 0; overflow-wrap: anywhere; }
+.overview { padding: var(--wl-space-8); background: var(--wl-color-surface, var(--prh-surface)); border: 1px solid var(--wl-color-border, var(--prh-border)); border-radius: var(--wl-radius-md, 8px); }
+summary { cursor: pointer; }
+details dl, details p { margin-top: var(--wl-space-8); }
 </style>

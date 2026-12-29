@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- The active queue uses the maintainer or author color. Saved filters now sit under Views in both queues.
+- The pull request table fits the space below the filters. Phone cards scroll with the page.
+- Keyboard navigation moves focus to the selected pull request or issue. Refreshing the same issue queue restores the loaded pages and active issue.
+- Account settings show the last sync cost and whether it included closed history. The demo omits live quota details.
+
 ## [0.7.0] - 2026-12-29
 
 Back up SQLite before upgrading. Migration 8 stores the sync schedule for each local account. Restore the backup before running an older binary.

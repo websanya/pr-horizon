@@ -143,7 +143,7 @@ function save(): void {
               :model-value="filters.blocker"
               @update:model-value="onBlocker"
             />
-            <details class="columns">
+            <details class="columns" name="pr-options">
               <summary>Columns</summary>
               <div class="menu">
                 <label v-for="column in TABLE_COLUMNS" :key="column.key">
@@ -160,14 +160,19 @@ function save(): void {
             <WlSwitch size="sm" :model-value="filters.snoozed" @update:model-value="(value: boolean) => patch({ snoozed: value })">
               Snoozed only
             </WlSwitch>
-            <WlSelect
-              size="sm" placeholder="Saved views" aria-label="Saved views"
-              :options="viewOptions" option-label="label" option-value="value"
-              :model-value="null"
-              @update:model-value="onSavedView"
-            />
-            <WlInput v-model="viewName" size="sm" placeholder="View name" aria-label="New view name" @keydown.enter="save" />
-            <WlButton size="sm" :disabled="!viewName.trim()" @click="save">Save current view</WlButton>
+            <details class="saved" name="pr-options">
+              <summary>Views</summary>
+              <div class="saved-controls">
+                <WlSelect
+                  size="sm" placeholder="Saved views" aria-label="Saved views"
+                  :options="viewOptions" option-label="label" option-value="value"
+                  :model-value="null"
+                  @update:model-value="onSavedView"
+                />
+                <WlInput v-model="viewName" size="sm" placeholder="View name" aria-label="New view name" @keydown.enter="save" />
+                <WlButton size="sm" :disabled="!viewName.trim()" @click="save">Save current view</WlButton>
+              </div>
+            </details>
           </div>
         </div>
       </div>
@@ -183,15 +188,26 @@ function save(): void {
 .bucket[aria-pressed='true'] { border-color: currentColor; box-shadow: inset 0 0 0 1px currentColor; }
 .search { flex: 1 1 280px; }
 .filters-disclosure { display: contents; }
+.controls { --wl-segmented-shadow: inset 0 -2px var(--prh-text); }
 .filters-summary { display: none; }
 .filters-content { display: contents; }
 .filters-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; margin-left: 4px; padding: 0 5px; font-size: 11px; font-weight: 700; line-height: 1; background: var(--prh-incoming); color: var(--wl-bg, black); border-radius: 9px; }
-.columns { position: relative; font-size: 13px; }
-.columns summary { cursor: pointer; }
+.columns, .saved { position: relative; font-size: 13px; }
+.columns summary, .saved summary { cursor: pointer; padding: var(--wl-space-4); }
+.saved-controls { display: grid; min-width: 0; gap: var(--wl-space-8); padding: var(--wl-space-12); background: var(--wl-bg-raised); border: 1px solid var(--wl-border); border-radius: var(--wl-radius); }
+.bucket strong { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.bucket[data-bucket="ci"] strong { color: var(--prh-fail); }
+.bucket[data-bucket="ready"] strong { color: var(--prh-pass); }
+.bucket[data-bucket="attention"] strong { color: var(--prh-warn); }
+
 .menu { position: absolute; right: 0; z-index: 20; display: grid; gap: 4px; padding: 10px; white-space: nowrap; background: var(--wl-bg-raised); color: var(--wl-text); border: 1px solid var(--wl-border); border-radius: 8px; }
 
 @media (min-width: 641px) {
   .controls { display: contents; }
+  .columns, .saved { margin-inline-start: auto; }
+  .saved-controls { position: absolute; z-index: 20; top: 100%; right: 0; width: min(320px, 88vw); }
+  .controls > :deep(.wl-select) { min-width: 0; flex: 1 1 160px; }
+  .search { flex: 2 1 220px; }
   .buckets { order: -1; flex-basis: 100%; }
 }
 
@@ -216,5 +232,6 @@ function save(): void {
   .buckets { flex-basis: 100%; }
   .bucket { padding: 5px 10px; font-size: 13px; }
   .controls { gap: 6px; }
+  .saved[open] { width: 100%; }
 }
 </style>

@@ -1,5 +1,9 @@
 # PR Horizon
 
+[![CI](https://github.com/websanya/pr-horizon/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/websanya/pr-horizon/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/websanya/pr-horizon)](https://github.com/websanya/pr-horizon/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+
 PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use Maintainer to follow work in repositories you manage. My PRs and My Issues show the work you opened. Pins, read status and snoozes stay local.
 
 ## Status
@@ -134,6 +138,10 @@ cargo test --all-targets --locked
 make bench-5k
 ./target/release/pr-horizon bench --prs 5000 --repos 100 --iterations 100
 ```
+
+---
+
+[Support PR Horizon on Boosty](https://boosty.to/websanya)
 
 ## Documentation
 

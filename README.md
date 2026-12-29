@@ -8,7 +8,7 @@ PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use M
 
 ## Status
 
-Version `v0.6.0` adds issue tracking and lets you switch repository coverage in Scopes. The license is MIT.
+Version `v0.7.0` adds adaptive sync and shows how many GraphQL points each pass costs. The license is MIT.
 
 ## What works now
 
@@ -125,6 +125,16 @@ Choose **Issues** and switch between **Maintainer** and **My Issues**. Search by
 Open an issue to read its description and recent comments, see the milestone and assignees, or follow the GitHub link. A new update marks the issue unread and wakes it from snooze. An open issue becomes stale after 14 days without an update.
 
 The sync reads up to 20 pages per state and queue and stores up to 30 recent comments per issue. A truncated queue or missing data triggers **Partial coverage**. The GitHub App manifest already requests read access to Issues. If you use a fine-grained token, include that permission.
+
+## Schedule syncs
+
+Open the account menu to change the schedule. Automatic mode uses your interval as a minimum. It waits longer if the measured cost and remaining GitHub GraphQL budget call for it. Fixed mode uses the interval you choose. Both modes respect pauses requested by GitHub.
+
+Set an interval between one minute and one day. The initial value comes from `PR_HORIZON_SYNC_INTERVAL_SECS` and defaults to five minutes. Saving in the dashboard overrides that value for the local account. The same settings are available through `GET` and `PATCH` at `/api/v1/sync/settings`.
+
+Each pass refreshes open pull requests and issues and checks entries that disappear from the open lists. The first scheduled pass after an hour also reads closed history. Startup, manual syncs and changes to the repository selection include history. If a full pass fails or returns partial data, the next pass retries history.
+
+The dashboard shows the next sync, the GraphQL cost of the last pass and how much of that cost went to history. Pull requests, issues and history each have their own last successful update time. These diagnostics reset on restart. The schedule stays in SQLite.
 
 ## Checks
 

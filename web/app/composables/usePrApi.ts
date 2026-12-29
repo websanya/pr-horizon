@@ -19,6 +19,7 @@ import type {
   ScopeItem,
   SelectScopesRequest,
   SyncStatusEvent,
+  SyncSettings,
   TimelinePage,
   UpdateScopeRequest,
 } from '~/types/api'
@@ -159,6 +160,11 @@ export function usePrApi() {
         method: 'POST',
         body: { until, current_version: currentVersion },
       }),
+
+    getSyncSettings: () => request<SyncSettings>('/sync/settings'),
+
+    saveSyncSettings: (body: Pick<SyncSettings, 'mode' | 'interval_seconds'>) =>
+      request<SyncSettings>('/sync/settings', { method: 'PATCH', body }),
 
     triggerSync: () => request<SyncStatusEvent>('/sync', { method: 'POST' }),
   }

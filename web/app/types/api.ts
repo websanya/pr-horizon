@@ -443,3 +443,16 @@ export interface AuthStatusResponse {
 export interface PreferencesPayload {
   saved_views: SavedView[]
 }
+
+export interface SyncSettings {
+  mode: 'automatic' | 'fixed'
+  interval_seconds: number
+  effective_interval_seconds: number
+  next_sync_at: string | null
+  prs_at: string | null
+  issues_at: string | null
+  history_at: string | null
+  last_cost: number | null
+  history_cost: number | null
+  included_history: boolean | null
+}

@@ -1112,6 +1112,7 @@ onBeforeUnmount(() => {
         :status="authStatus"
         :me="me"
         :busy="accountBusy"
+        :syncing="syncing"
         :error="accountError"
         @logout="handleLogout"
         @disconnect="handleDisconnect"

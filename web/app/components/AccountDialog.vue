@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { AuthStatusResponse, MeResponse } from '../types/api'
+import SyncSettingsPanel from './SyncSettingsPanel.vue'
 import { safeInstallUrl } from '../utils/githubManifest'
 
 const props = defineProps<{
@@ -9,6 +10,7 @@ const props = defineProps<{
   me: MeResponse | null
   busy: boolean
   error: string | null
+  syncing?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -74,7 +76,7 @@ function when(value: string | null | undefined): string {
         <dd>{{ amount(budget?.rest_remaining, budget?.rest_limit) }}, resets {{ when(budget?.rest_reset_at) }}</dd>
         <dt>GraphQL budget</dt>
         <dd>{{ amount(budget?.graphql_remaining, budget?.graphql_limit) }}, resets {{ when(budget?.graphql_reset_at) }}</dd>
-        <dt>Last GraphQL cost</dt>
+        <dt>Last query cost</dt>
         <dd>{{ budget?.graphql_cost_last ?? 'unknown' }}</dd>
       </dl>
 
@@ -89,6 +91,8 @@ function when(value: string | null | undefined): string {
           <li>Some endpoints such as Checks may report unknown</li>
         </ul>
       </div>
+
+      <SyncSettingsPanel v-if="visible && (status?.github_connected || status?.demo_mode)" :syncing="!!syncing" />
 
       <p v-if="status?.sync_error" role="status">! {{ status.sync_error }}</p>
       <a v-if="installUrl" :href="installUrl">Install or manage GitHub App</a>

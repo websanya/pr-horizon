@@ -5,6 +5,7 @@
 
 mod manifest;
 
+use crate::sync::schedule;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -318,6 +319,10 @@ fn routes() -> Router<AppState> {
             get(get_preferences).patch(patch_preferences),
         )
         .route("/api/v1/sync", post(sync))
+        .route(
+            "/api/v1/sync/settings",
+            get(get_sync_settings).patch(patch_sync_settings),
+        )
         .fallback(assets::static_handler)
 }
 
@@ -393,7 +398,7 @@ fn route_label<B>(request: &axum::http::Request<B>) -> RouteLabel {
             RouteLabel::Scopes
         }
         Some("/api/v1/me") => RouteLabel::Me,
-        Some("/api/v1/sync") => RouteLabel::Sync,
+        Some("/api/v1/sync" | "/api/v1/sync/settings") => RouteLabel::Sync,
         Some("/api/v1/preferences") => RouteLabel::Preferences,
         Some(path) if path.starts_with("/api/v1/auth/") => RouteLabel::Auth,
         _ => RouteLabel::Other,
@@ -1601,6 +1606,37 @@ async fn live_sync(state: &AppState, services: &P1Services) -> Result<Response, 
         at: Utc::now(),
     };
     Ok((StatusCode::ACCEPTED, Json(event)).into_response())
+}
+
+async fn get_sync_settings(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+) -> Result<Json<schedule::SyncSettingsView>, ApiError> {
+    schedule::snapshot(&state.pool, &state.account_id, services.sync.as_ref())
+        .await
+        .map(Json)
+        .map_err(internal)
+}
+
+async fn patch_sync_settings(
+    State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
+    payload: Payload<schedule::SyncSettingsPayload>,
+) -> Result<Json<schedule::SyncSettingsView>, ApiError> {
+    let request = body(payload)?;
+    if !request.valid() {
+        return Err(ApiError::BadRequest);
+    }
+    ensure_account(&state.pool, &state.account_id)
+        .await
+        .map_err(internal)?;
+    schedule::save(&state.pool, &state.account_id, &request)
+        .await
+        .map_err(internal)?;
+    if let Some(sync) = &services.sync {
+        sync.reload_schedule();
+    }
+    get_sync_settings(State(state), Extension(services)).await
 }
 
 async fn sync(

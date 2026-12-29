@@ -408,6 +408,15 @@ describe('manifest URL guards', () => {
 })
 
 describe('AccountDialog', () => {
+  it('offers sync settings in demo without a GitHub connection', () => {
+    const wrapper = mount(AccountDialog, {
+      props: { visible: true, status: authStatus({ demo_mode: true, github_connected: false }), me: null, busy: false, error: null },
+      global: { components: legatoStubs, stubs: { SyncSettingsPanel: true } },
+    })
+    expect(wrapper.find('sync-settings-panel-stub').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('offers the validated installation link for a connected account', () => {
     const wrapper = mount(AccountDialog, {
       props: { visible: true, status: authStatus({ github_app_install_url: 'https://github.com/apps/pr-horizon/installations/new' }), me: null, busy: false, error: null },

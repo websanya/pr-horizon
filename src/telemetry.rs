@@ -85,6 +85,16 @@ label_enum!(SyncOutcome {
     Demo => "demo",
 });
 
+label_enum!(ReportedPointsKind {
+    Total => "total",
+    History => "history",
+});
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ReportedPointsLabels {
+    kind: ReportedPointsKind,
+}
+
 label_enum!(SpikeKind {
     Graphql => "graphql",
     RestRepos => "rest_repos",
@@ -132,6 +142,7 @@ pub struct AppMetrics {
     http_requests: Family<RequestLabels, Counter>,
     http_duration: Family<RouteLabels, Histogram>,
     sync_runs: Family<SyncLabels, Counter>,
+    graphql_reported_points: Family<ReportedPointsLabels, Counter>,
     spike_requests: Family<SpikeLabels, Counter>,
 }
 
@@ -149,6 +160,12 @@ impl AppMetrics {
         let http_duration =
             Family::<RouteLabels, Histogram>::new_with_constructor(duration_histogram);
         let sync_runs = Family::<SyncLabels, Counter>::default();
+        let graphql_reported_points = Family::<ReportedPointsLabels, Counter>::default();
+        registry.register(
+            "github_graphql_reported_points",
+            "GraphQL points reported by GitHub rate limit payloads",
+            graphql_reported_points.clone(),
+        );
         let spike_requests = Family::<SpikeLabels, Counter>::default();
 
         registry.register(
@@ -173,6 +190,7 @@ impl AppMetrics {
             http_requests,
             http_duration,
             sync_runs,
+            graphql_reported_points,
             spike_requests,
         }
     }
@@ -192,6 +210,12 @@ impl AppMetrics {
         self.http_duration
             .get_or_create(&RouteLabels { route })
             .observe(elapsed.as_secs_f64());
+    }
+
+    pub fn record_graphql_reported_points(&self, kind: ReportedPointsKind, points: u64) {
+        self.graphql_reported_points
+            .get_or_create(&ReportedPointsLabels { kind })
+            .inc_by(points);
     }
 
     pub fn record_sync(&self, outcome: SyncOutcome) {

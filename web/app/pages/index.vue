@@ -5,13 +5,15 @@ import type {
   PrState, PrView, SavedView, SyncStatusEvent,
 } from '../types/api'
 import { issueFilters, type IssueFilters } from '../types/issues'
-import { errorStatus, setCsrfToken, setUnauthorizedHandler, usePrApi } from '../composables/usePrApi'
+import { errorStatus, hasPendingWrites, setCsrfToken, setUnauthorizedHandler, usePrApi } from '../composables/usePrApi'
 import { useTheme } from '../composables/useTheme'
 import {
   BLOCKER_KINDS, BUCKET_KEYS, defaultFilters, fromParams, toParams, type PrFilters,
 } from '../utils/filters'
 import { loadSavedViews, SAVED_VIEWS_KEY, storeSavedViews } from '../utils/savedViews'
 import { parseSyncEvent } from '../utils/sync'
+import { watchDashboardBuild } from '../utils/dashboardUpdate'
+import { captureQueue, focusQueueRow, queueScope, restoreQueue, saveQueue, takeQueue, type QueuePosition } from '../utils/queuePosition'
 import { isManifestRegisterUrl } from '../utils/githubManifest'
 import AccountDialog from '../components/AccountDialog.vue'
 import AppHeader from '../components/AppHeader.vue'
@@ -79,6 +81,10 @@ const paletteOpen = ref(false)
 const analyticsOpen = ref(false)
 const revision = ref(0)
 const mobile = ref(false)
+const build = import.meta.env.PROD ? useRuntimeConfig().app.buildId : ''
+let updates: ReturnType<typeof watchDashboardBuild> | undefined
+const resume = ref<QueuePosition | null>(null)
+let restoring: AbortController | undefined
 
 // `active` marks a running dashboard session; `epoch` discards responses from an ended one.
 // `authEpoch` discards auth responses that a later sign-in or sign-out has overtaken.
@@ -187,7 +193,7 @@ async function loadList(keep: boolean): Promise<void> {
   listController?.abort()
   const current = new AbortController()
   listController = current
-  const wanted = keep ? items.value.length : 0
+  const wanted = Math.max(keep ? items.value.length : 0, resume.value?.loaded ?? 0)
   if (!keep) {
     items.value = []
     nextCursor.value = null
@@ -207,6 +213,7 @@ async function loadList(keep: boolean): Promise<void> {
     counts.value = page.bucket_counts
     nextCursor.value = page.next_cursor
     listError.value = null
+    void restorePosition()
   } catch {
     if (!current.signal.aborted) listError.value = 'Could not refresh pull requests'
   } finally {
@@ -478,6 +485,7 @@ function onCommand(command: 'maintainer' | 'mine' | 'theme' | 'scopes' | 'analyt
 }
 
 function clearScopeData(): void {
+  cancelRestore()
   epoch += 1
   scopeRevision.value += 1
   clearTimeout(filterTimer)
@@ -520,6 +528,69 @@ function onScopesChanged(): void {
 
 const queue = ref<HTMLElement | null>(null)
 const table = ref<InstanceType<typeof PrTableDesktop> | null>(null)
+const issuePanel = ref<InstanceType<typeof IssuesPanel> | null>(null)
+const filterBar = ref<InstanceType<typeof BucketFilterBar> | null>(null)
+
+function canUpdate(): boolean {
+  if (!active || !queue.value || resume.value || hasPendingWrites() || authBusy.value || accountBusy.value
+    || issuesBlocked.value || analyticsOpen.value || selectedId.value || selectedIssueId.value
+    || syncRequested.value || initialSyncPending.value || queue.value.querySelector('details[open]')) return false
+  if (kind.value === 'issues') return !!issuePanel.value && !issuePanel.value.loading && !issuePanel.value.viewName
+  return !loading.value && !loadingMore.value && !filterBar.value?.viewName
+}
+
+async function savePosition(target: string, stillIdle: () => boolean): Promise<boolean> {
+  const status = authStatus.value
+  const path = location.href
+  if (!status) return false
+  const scope = await queueScope(status)
+  if (status !== authStatus.value || location.href !== path || !stillIdle() || !queue.value) return false
+  const count = issuePanel.value?.loadedCount ?? items.value.length
+  return saveQueue(captureQueue(queue.value, count, hiddenColumns.value), scope, target)
+}
+
+function cancelRestore() {
+  restoring?.abort()
+  restoring = undefined
+  resume.value = null
+}
+
+async function prepareRestore(status: AuthStatusResponse) {
+  if (!build || !history.state?.prHorizonQueue) return
+  const controller = new AbortController()
+  restoring = controller
+  for (const event of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'popstate']) {
+    window.addEventListener(event, cancelRestore, { capture: true, signal: controller.signal })
+  }
+  try {
+    const scope = isGated(status) || status.repository_mode === 'pending' ? '' : await queueScope(status)
+    const position = takeQueue(build, scope)
+    if (!position || controller.signal.aborted) return cancelRestore()
+    hiddenColumns.value = position.hidden
+    resume.value = position
+  } catch {
+    cancelRestore()
+  }
+}
+
+async function restorePosition() {
+  const position = resume.value
+  if (!position) return
+  await nextTick()
+  // Let the virtual table measure its viewport and mount the spacer rows.
+  const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+  await frame()
+  await frame()
+  if (position !== resume.value || !queue.value || !active) return
+  restoreQueue(queue.value, position, items.value)
+  // The virtual rows for the new scroll offset appear on the next frame.
+  if (position.focusRow) {
+    await frame()
+    if (position !== resume.value || !queue.value || !active) return
+    focusQueueRow(queue.value, position)
+  }
+  cancelRestore()
+}
 
 async function focusCursor(id: string, index: number): Promise<void> {
   await nextTick()
@@ -606,6 +677,7 @@ function openEvents(): void {
   })
   source.addEventListener('open', () => {
     if (disconnected) {
+      void updates?.check()
       syncEvent.value = null
       invalidate()
     }
@@ -625,6 +697,7 @@ function startSession(): void {
 }
 
 function stopSession(): void {
+  cancelRestore()
   active = false
   epoch += 1
   source?.close()
@@ -720,6 +793,8 @@ async function loadAuth(): Promise<void> {
   const auth = authEpoch
   try {
     const status = await api.getAuthStatus()
+    if (auth !== authEpoch) return
+    if (history.state?.prHorizonQueue) await prepareRestore(status)
     if (auth !== authEpoch) return
     applyStatus(status)
     if (oauthError.value && !gated.value) actionError.value = oauthError.value
@@ -936,6 +1011,7 @@ watch(kind, (next) => {
   }
 })
 watch([kind, view, filters, issueFilter, selectedId, selectedIssueId], writeQuery)
+watch([kind, view, filters, issueFilter], cancelRestore)
 watch(() => route.query, () => {
   if (route.path !== '/') return
   readQuery()
@@ -957,6 +1033,7 @@ watch(selectedId, (id, previous) => {
 watch([selectedId, view], () => { if (kind.value === 'pulls') void loadDetail() })
 
 onMounted(() => {
+  if (build) updates = watchDashboardBuild(build, canUpdate, savePosition)
   media = window.matchMedia('(max-width: 767px)')
   onMedia()
   media.addEventListener('change', onMedia)
@@ -979,6 +1056,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  updates?.dispose()
   scopeChannel?.close()
   setUnauthorizedHandler(null)
   stopSession()
@@ -1053,6 +1131,7 @@ onBeforeUnmount(() => {
       <main ref="queue">
         <BucketFilterBar
           v-if="kind === 'pulls'"
+          ref="filterBar"
           v-model:filters="filters"
           v-model:hidden-columns="hiddenColumns"
           :counts="counts"
@@ -1091,6 +1170,9 @@ onBeforeUnmount(() => {
         <div v-if="kind === 'issues'" class="issues-pane">
           <IssuesPanel
             :key="scopeRevision"
+            ref="issuePanel"
+            :restore-count="resume?.loaded"
+            @loaded="restorePosition"
             :view="view"
             :revision="revision"
             :analytics-open="analyticsOpen"

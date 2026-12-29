@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- Open dashboards now pick up new builds automatically after a pause in activity. The update preserves filters, hidden columns and the reading position in pull request and issue queues.
+
 ## [0.7.1] - 2026-12-29
 
 ### Changed

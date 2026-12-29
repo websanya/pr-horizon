@@ -13,6 +13,7 @@ const props = defineProps<{
   analyticsOpen: boolean
   blocked: boolean
   issueId: string | null
+  restoreCount?: number
   savedViews?: SavedView[]
 }>()
 const emit = defineEmits<{
@@ -20,6 +21,7 @@ const emit = defineEmits<{
   saveView: [name: string, filters: IssueFilters]
   applyView: [view: SavedView]
   counts: [value: { maintainer?: number; mine?: number }]
+  loaded: []
 }>()
 
 const api = usePrApi()
@@ -65,6 +67,7 @@ const error = ref('')
 const filtersOpen = ref(false)
 const active = ref(-1)
 const rowEls: HTMLElement[] = []
+defineExpose({ loadedCount: computed(() => rows.value.length), loading, viewName })
 
 const query = computed<IssueQuery>(() => ({
   view: props.view,
@@ -105,7 +108,7 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let queryKey = ''
 let loadedPages = 0
 let activeId: string | null = null
-let pendingRow: { id: string; top: number; focus: boolean; source: Element | null } | null = null
+let pendingRow: ReturnType<typeof visibleRow> = null
 
 function visibleRow() {
   const hasFocus = active.value >= 0 && rowEls[active.value] === document.activeElement
@@ -115,7 +118,7 @@ function visibleRow() {
   })
   const item = rows.value[index]
   const row = rowEls[index]
-  return item && row ? { id: item.id, top: row.getBoundingClientRect().top, focus: hasFocus, source: hasFocus ? null : document.activeElement } : null
+  return item && row ? { id: item.id, top: row.getBoundingClientRect().top, y: window.scrollY, focus: hasFocus, source: hasFocus ? null : document.activeElement } : null
 }
 
 function clearResults(): void {
@@ -137,7 +140,8 @@ async function load(append: boolean): Promise<void> {
   const sameQuery = key === queryKey
   if (!sameQuery || append) pendingRow = null
   else if (rows.value.length) pendingRow = visibleRow()
-  const pagesToLoad = append ? 1 : sameQuery ? Math.max(1, loadedPages) : 1
+  const wantedPages = Math.ceil((props.restoreCount ?? 0) / PAGE)
+  const pagesToLoad = append ? 1 : Math.max(1, wantedPages, sameQuery ? loadedPages : 0)
   if (!sameQuery) {
     if (queryKey && props.issueId) emit('select', null)
     activeId = queryKey ? null : props.issueId
@@ -177,6 +181,7 @@ async function load(append: boolean): Promise<void> {
     labels.value = page.labels
     counts.value = page.counts
     covered.value = page.complete
+    emit('loaded')
     emit('counts', {
       maintainer: page.complete || page.maintainer_open ? page.maintainer_open : undefined,
       mine: page.complete || page.mine_open ? page.mine_open : undefined,
@@ -185,11 +190,11 @@ async function load(append: boolean): Promise<void> {
     pendingRow = null
     if (previous) {
       await nextTick()
-      if (mine !== seq || props.issueId || props.blocked) return
+      if (mine !== seq) return
       if (document.activeElement !== document.body && document.activeElement !== previous.source) return
       const row = rowEls[rows.value.findIndex(item => item.id === previous.id)]
-      if (!row) return
-      if (previous.focus) row.focus({ preventScroll: true })
+      if (!row) return window.scrollTo({ top: previous.y, behavior: 'instant' })
+      if (previous.focus && !props.issueId && !props.blocked) row.focus({ preventScroll: true })
       const delta = row.getBoundingClientRect().top - previous.top
       if (delta) window.scrollBy(0, delta)
     }
@@ -327,7 +332,7 @@ onBeforeUnmount(() => {
     <p v-else-if="!error && !covered && !loading" role="status" class="notice">Issue coverage is incomplete. Some issues may be missing.</p>
     <ul class="list">
       <li v-for="(item, index) in rows" :key="item.id">
-        <button :ref="(el) => setRow(el, index)" type="button" class="row" :class="{ active: item.id === props.issueId || active === index }" @focus="active = index; activeId = item.id" @click="select(item)">
+        <button :ref="(el) => setRow(el, index)" type="button" class="row" :data-row-id="item.id" :class="{ active: item.id === props.issueId || active === index }" @focus="active = index; activeId = item.id" @click="select(item)">
           <span class="line">
             <span class="mono">{{ item.repo_full_name }} #{{ item.number }}</span>
             <span v-if="item.state === 'closed'" class="chip">Closed</span>

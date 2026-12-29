@@ -215,6 +215,40 @@ describe('IssuesPanel deep link and refresh', () => {
     expect(w.findAll('.row')[1]!.classes()).toContain('active')
   })
 
+  it('preserves scroll behind an open dialog on reconnect without moving focus', async () => {
+    api.listIssues.mockResolvedValue(page({ next_cursor: null }))
+    const w = mountPanel({ blocked: true })
+    await flushPromises()
+    const input = document.body.appendChild(document.createElement('input'))
+    input.focus()
+    const move = vi.spyOn(window, 'scrollBy').mockImplementation(() => {})
+    try {
+      vi.spyOn(w.get<HTMLButtonElement>('.row').element, 'getBoundingClientRect')
+        .mockReturnValue(new DOMRect(0, -18, 300, 64))
+      await w.setProps({ revision: 1 })
+      await flushPromises()
+      expect(move).toHaveBeenCalledWith(0, 18)
+      expect(document.activeElement).toBe(input)
+    } finally {
+      move.mockRestore()
+      input.remove()
+    }
+  })
+
+  it('restores issue pages from fresh cursors and keeps paginating', async () => {
+    api.listIssues
+      .mockResolvedValueOnce(page())
+      .mockResolvedValueOnce(page({ items: [issue('i-2')], next_cursor: 100 }))
+      .mockResolvedValueOnce(page({ items: [issue('i-3')], next_cursor: null }))
+    const w = mountPanel({ restoreCount: 52 })
+    await flushPromises()
+    expect(w.findAll('.row')).toHaveLength(2)
+    await w.get('button.more').trigger('click')
+    await flushPromises()
+    expect(api.listIssues).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: 100 }), expect.any(AbortSignal))
+    expect(w.findAll('.row')).toHaveLength(3)
+  })
+
   it('keeps rows and cursor on transient load-more failure, then retries the same page', async () => {
     api.listIssues
       .mockResolvedValueOnce(page())

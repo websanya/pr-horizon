@@ -106,6 +106,7 @@ impl GitHubClient {
         token: &str,
         viewer: &str,
         repo: Option<(&str, &str, &str)>,
+        include_history: bool,
     ) -> Result<IssueSyncResult, GitHubError> {
         let mut result = IssueSyncResult {
             items: Vec::new(),
@@ -130,6 +131,9 @@ impl GitHubClient {
             ISSUE_FIELDS
         );
         for state in ["OPEN", "CLOSED"] {
+            if state == "CLOSED" && !include_history {
+                continue;
+            }
             let mut cursor: Option<String> = None;
             let mut cursors = HashSet::new();
             let mut size = 0;
@@ -151,10 +155,12 @@ impl GitHubClient {
                     variables["owner"] = json!(owner);
                     variables["name"] = json!(name);
                 }
-                let reply = match self
-                    .graphql_page(token, &query, &mut variables, &mut size)
-                    .await
-                {
+                let request = self.graphql_page(token, &query, &mut variables, &mut size);
+                let reply = match if state == "CLOSED" {
+                    crate::sync::schedule::history(request).await
+                } else {
+                    request.await
+                } {
                     Ok(reply) => reply,
                     Err(error) if super::is_fatal(&error) => return Err(error),
                     Err(error) => {

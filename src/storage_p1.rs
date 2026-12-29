@@ -1210,6 +1210,61 @@ pub async fn list_open_pr_ids_for_repo(
         .collect()
 }
 
+/// An open-only scan lacks the closed parent that supplied a deleted-branch edge.
+pub(crate) async fn carry_deleted_branches(
+    pool: &SqlitePool,
+    account_id: &str,
+    repo_id: &str,
+    default_branch: &str,
+    prs: &mut [SyncedPrInput],
+) -> Result<()> {
+    let mut candidates: HashMap<_, _> = prs
+        .iter_mut()
+        .filter(|pr| {
+            pr.replace_dependencies
+                && pr.state == PrState::Open
+                && pr.base_ref != default_branch
+                && !pr
+                    .dependencies
+                    .iter()
+                    .any(|edge| edge.parent_pr_id.is_some())
+        })
+        .map(|pr| (pr.id.clone(), pr))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let rows = sqlx::query(
+        "SELECT d.pr_id, d.id, d.parent_pr_id, d.parent_label, d.evidence, p.base_ref
+         FROM dependency_edges d
+         JOIN pull_requests p ON p.account_id = d.account_id AND p.id = d.pr_id
+         JOIN pull_requests h ON h.account_id = d.account_id AND h.id = d.parent_pr_id
+         WHERE d.account_id = ?1 AND p.base_repo_id = ?2 AND h.base_repo_id = ?2
+           AND d.kind = 'deleted_branch' AND h.head_ref_deleted = 1
+           AND h.state != 'open' AND h.head_ref = p.base_ref",
+    )
+    .bind(account_id)
+    .bind(repo_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let Some(pr) = candidates.get_mut(row.try_get::<&str, _>("pr_id")?) else {
+            continue;
+        };
+        if pr.base_ref == row.try_get::<&str, _>("base_ref")? {
+            pr.dependencies.clear();
+            pr.dependencies.push(SyncedDepEdgeInput {
+                id: row.try_get("id")?,
+                parent_pr_id: row.try_get("parent_pr_id")?,
+                parent_label: row.try_get("parent_label")?,
+                kind: DependencyKind::DeletedBranch,
+                evidence: row.try_get("evidence")?,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub async fn list_open_authored_pr_ids(pool: &SqlitePool, account_id: &str) -> Result<Vec<String>> {
     let rows = sqlx::query(
         "SELECT p.id FROM pull_requests p

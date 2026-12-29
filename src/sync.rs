@@ -6,6 +6,7 @@
 #![allow(clippy::missing_errors_doc)]
 
 mod issues;
+pub(crate) mod schedule;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -18,7 +19,6 @@ use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::{Row, SqlitePool};
 use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
 use zeroize::Zeroizing;
 
 use crate::auth::{EncryptedBlob, MasterKey, StoredCredentials};
@@ -68,6 +68,8 @@ struct Inner {
     stopping: AtomicBool,
     pending: AtomicBool,
     notify: Notify,
+    settings_notify: Notify,
+    timeline: Mutex<schedule::Timeline>,
     /// The message of the last pass and the connection generation it belongs to.
     last_error: Mutex<Option<SyncFailure>>,
     /// Refreshed credentials that could not be saved yet, with their generation.
@@ -128,6 +130,12 @@ impl From<sqlx::Error> for PassError {
 }
 
 struct Pass {
+    started: DateTime<Utc>,
+    include_history: bool,
+    repo_ids: Vec<String>,
+    prs_at: Option<DateTime<Utc>>,
+    issues_complete: bool,
+    cost: schedule::Cost,
     token: Zeroizing<String>,
     /// Connection generation of the credentials this pass runs with.
     generation: i64,
@@ -219,6 +227,8 @@ impl SyncCoordinator {
                 stopping: AtomicBool::new(false),
                 pending: AtomicBool::new(false),
                 notify: Notify::new(),
+                settings_notify: Notify::new(),
+                timeline: Mutex::default(),
                 last_error: Mutex::new(None),
                 pending_rotation: Mutex::new(None),
                 repo_cursor: AtomicUsize::new(0),
@@ -294,6 +304,19 @@ impl SyncCoordinator {
 
     /// Runs a single bounded sync cycle immediately.
     pub async fn run_once(&self) -> anyhow::Result<SyncStatusEvent> {
+        self.run_pass(true).await
+    }
+
+    /// The timer can reuse recently synchronized history for this connection.
+    pub async fn run_scheduled(&self) -> anyhow::Result<SyncStatusEvent> {
+        self.run_pass(false).await
+    }
+
+    pub(crate) fn reload_schedule(&self) {
+        self.inner.settings_notify.notify_one();
+    }
+
+    async fn run_pass(&self, manual: bool) -> anyhow::Result<SyncStatusEvent> {
         if self.inner.running.swap(true, Ordering::AcqRel) {
             return Ok(event(
                 "running",
@@ -305,8 +328,12 @@ impl SyncCoordinator {
         }
         let _guard = RunningGuard(&self.inner.running);
         let _selection = self.inner.selection.lock().await;
-        self.inner.pending.store(false, Ordering::Release);
+        let requested = self.inner.pending.swap(false, Ordering::AcqRel);
         let inner = &self.inner;
+        if manual || requested {
+            // Keep the request across rate-limit pauses and early failures.
+            inner.timeline.lock().await.request_history();
+        }
 
         let Some(record) =
             storage::load_encrypted_credentials(&inner.pool, &inner.account_id).await?
@@ -336,6 +363,12 @@ impl SyncCoordinator {
             return Ok(event("cancelled", 0, None, false, None));
         };
         let mut pass = Pass {
+            started: Utc::now(),
+            include_history: manual || requested,
+            repo_ids: Vec::new(),
+            prs_at: None,
+            issues_complete: false,
+            cost: schedule::Cost::default(),
             mode,
             token: Zeroizing::new(String::new()),
             generation: record.generation,
@@ -347,7 +380,9 @@ impl SyncCoordinator {
             backoff: None,
         };
         pass.budget.backoff_until = None;
-        let result = self.sync_pass(&record, &mut pass).await;
+        let (result, cost) = schedule::measure(Box::pin(self.sync_pass(&record, &mut pass))).await;
+        cost.report(&inner.metrics);
+        pass.cost = cost;
         self.finish(pass, result).await
     }
 
@@ -553,6 +588,9 @@ impl SyncCoordinator {
                         .map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string())
                 ),
             );
+        }
+        if !revoked && pass.mode != "pending" {
+            inner.timeline.lock().await.finish(&pass, now, coverage);
         }
         inner.metrics.record_sync(outcome);
         // `generation`, not `pass.generation`: revocation has already advanced it, and that
@@ -1000,8 +1038,17 @@ impl SyncCoordinator {
             return Ok(());
         }
 
-        let closed_since = Utc::now() - TimeDelta::days(CLOSED_WINDOW_DAYS);
         let mut repos = self.included_repos().await?;
+        pass.repo_ids = repos.iter().map(|r| r.0.clone()).collect();
+        pass.include_history |=
+            inner
+                .timeline
+                .lock()
+                .await
+                .history_due(pass.generation, pass.started, &pass.repo_ids);
+        let closed_since = pass
+            .include_history
+            .then(|| Utc::now() - TimeDelta::days(CLOSED_WINDOW_DAYS));
         let allowed: Option<HashSet<String>> = match pass.mode.as_str() {
             "automatic" => None,
             "selected" => {
@@ -1095,10 +1142,22 @@ impl SyncCoordinator {
                 )
                 .await;
             match fetched {
-                Ok(result) => {
+                Ok(mut result) => {
                     consecutive_forbidden = 0;
                     self.persist_budget(pass, &result.rate_budget).await?;
                     self.ensure_current(pass).await?;
+                    if closed_since.is_none()
+                        && let Some(branch) = default_branch.as_deref()
+                    {
+                        storage::carry_deleted_branches(
+                            &inner.pool,
+                            &inner.account_id,
+                            &repo_id,
+                            branch,
+                            &mut result.prs,
+                        )
+                        .await?;
+                    }
                     let written = storage::upsert_synced_pr_batch_guarded(
                         &inner.pool,
                         &inner.account_id,
@@ -1210,6 +1269,7 @@ impl SyncCoordinator {
                 }
             }
         }
+        pass.prs_at = pass.complete.then(Utc::now);
         self.sync_issues(pass, &viewer.id, discovery_complete)
             .await?;
         if pass.backoff.is_some() {
@@ -1231,30 +1291,39 @@ impl SyncCoordinator {
     pub fn spawn(&self, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         let coordinator = self.clone();
         tokio::spawn(async move {
-            let period = coordinator.inner.interval.max(Duration::from_secs(1));
-            // The first tick completes immediately, so startup syncs promptly.
-            let mut ticker = tokio::time::interval(period);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let inner = &coordinator.inner;
+            let mut first = true;
+            let mut failed = false;
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    _ = ticker.tick() => {}
-                    () = coordinator.inner.notify.notified() => {
-                        // A timer tick may already have picked up this request.
-                        if !coordinator.inner.pending.load(Ordering::Acquire) {
+                if !first && (!inner.pending.load(Ordering::Acquire) || coordinator.is_running()) {
+                    let delay = match schedule::snapshot(
+                        &inner.pool,
+                        &inner.account_id,
+                        Some(&coordinator),
+                    )
+                    .await
+                    {
+                        Ok(view) if failed => view.delay().max(Duration::from_secs(60)),
+                        Ok(view) => view.delay().max(Duration::from_secs(1)),
+                        Err(_) => inner.interval.max(Duration::from_secs(60)),
+                    };
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() { break; }
                             continue;
                         }
+                        () = inner.settings_notify.notified() => continue,
+                        () = inner.notify.notified() => {
+                            if !inner.pending.load(Ordering::Acquire) { continue; }
+                        }
+                        () = tokio::time::sleep(delay) => {}
                     }
                 }
-                let run = coordinator.run_once();
+                first = false;
+                let run = coordinator.run_scheduled();
                 tokio::pin!(run);
                 let mut stop_now = false;
                 let result = tokio::select! {
@@ -1275,6 +1344,9 @@ impl SyncCoordinator {
                     }
                     run.await
                 };
+                failed = result.as_ref().map_or(true, |event| {
+                    matches!(event.phase.as_str(), "cancelled" | "running")
+                });
                 if let Err(error) = result {
                     tracing::warn!(%error, "background sync failed");
                 }

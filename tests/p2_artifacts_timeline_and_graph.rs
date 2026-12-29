@@ -476,15 +476,18 @@ async fn mount_sync(server: &MockServer) {
         } })))
         .mount(server)
         .await;
-    let node = pr_node(42, "OPEN", "feature", "main");
+    let node = pr_node(42, "OPEN", "feature", "old/base");
+    let mut closed = pr_node(9, "CLOSED", "old/base", "main");
+    closed["headRef"] = Value::Null;
+    closed["closedAt"] = json!(Utc::now().to_rfc3339());
     mount_scan(server, "viewer", vec![node.clone()], Vec::new()).await;
-    mount_scan(server, "repository", vec![node], Vec::new()).await;
+    mount_scan(server, "repository", vec![node], vec![closed]).await;
     Mock::given(method("GET"))
         .and(path("/user/repos"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "node_id": "R_1", "name": "app", "full_name": "octo/app",
             "owner": { "login": "octo", "type": "Organization" }, "private": false,
-            "default_branch": "main", "permissions": { "push": true, "pull": true }
+            "default_branch": "main", "permissions": { "maintain": true, "push": true, "pull": true }
         }])))
         .mount(server)
         .await;
@@ -552,6 +555,15 @@ async fn run_sync(artifacts_enabled: bool) {
     assert_eq!(done.phase, "done");
     assert!(done.coverage_complete);
     assert!(sync.last_error().await.is_none());
+    for scheduled in [false, true] {
+        if scheduled {
+            assert!(sync.run_scheduled().await.unwrap().coverage_complete);
+        }
+        let parents:Vec<String> = sqlx::query_scalar(
+            "SELECT parent_pr_id FROM dependency_edges WHERE account_id=?1 AND pr_id='PR_42' AND kind='deleted_branch'"
+        ).bind(ACCOUNT).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(parents, vec!["PR_9"], "scheduled={scheduled}");
+    }
     let requests = server.received_requests().await.expect("recording");
     let artifact_hits = requests
         .iter()

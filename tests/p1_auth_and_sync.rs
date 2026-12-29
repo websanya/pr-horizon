@@ -476,7 +476,12 @@ async fn local_auth_login_csrf_and_logout_flow() {
     };
     let app = router(&fx.pool, true, services);
 
-    for uri in ["/api/v1/preferences", "/events", "/metrics"] {
+    for uri in [
+        "/api/v1/preferences",
+        "/api/v1/sync/settings",
+        "/events",
+        "/metrics",
+    ] {
         let (status, _, _) = call(&app, "GET", uri, &[], None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
     }
@@ -527,6 +532,15 @@ async fn local_auth_login_csrf_and_logout_flow() {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
+    let (status, _, _) = call(
+        &app,
+        "PATCH",
+        "/api/v1/sync/settings",
+        &[("cookie", &cookie)],
+        Some(json!({"mode":"fixed", "interval_seconds":600})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let authed = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
     let (status, _, _) = call(
         &app,
@@ -1812,4 +1826,149 @@ async fn issue_sync_respects_modes_and_preserves_partial_data() {
         count(&fx.pool, "SELECT COUNT(*) FROM visible_issues").await,
         2
     );
+}
+
+#[tokio::test]
+async fn pr_scans_can_skip_closed_history() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|req: &wiremock::Request| {
+            if req.url.path() == "/search/issues" {
+                return ResponseTemplate::new(200)
+                    .set_body_json(json!({"total_count": 0, "incomplete_results": false}));
+            }
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["variables"]["states"], json!(["OPEN"]));
+            let connection = json!({"nodes": [], "totalCount": 0,
+                "pageInfo": {"hasNextPage": false, "endCursor": null}});
+            ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "repository": {"id": "R_1", "pullRequests": connection},
+                "viewer": {"pullRequests": connection}
+            }}))
+        })
+        .mount(&server)
+        .await;
+    let github = client(&server);
+    assert!(
+        github
+            .fetch_repo_prs("test", "octo", "app", "R_1", "U_1", None, Some("main"))
+            .await
+            .unwrap()
+            .complete
+    );
+    assert!(
+        github
+            .fetch_authored_prs("test", "U_1", None)
+            .await
+            .unwrap()
+            .complete
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn sync_settings_validate_and_persist_per_account() {
+    let fx = fixture().await;
+    let app = router(&fx.pool, false, P1Services::default());
+    let path = "/api/v1/sync/settings";
+    for bad in [
+        json!({"mode":"turbo","interval_seconds":60}),
+        json!({"mode":"fixed","interval_seconds":59}),
+        json!({"mode":"automatic","interval_seconds":86401}),
+        json!({"mode":"fixed","interval_seconds":"fast"}),
+        json!({"mode":"fixed","interval_seconds":600,"account_id":"other"}),
+    ] {
+        let (status, _, _) = call(&app, "PATCH", path, &[], Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    for interval in [60, 86400] {
+        let (status, _, out) = call(
+            &app,
+            "PATCH",
+            path,
+            &[],
+            Some(json!({"mode":"fixed","interval_seconds":interval})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(out["effective_interval_seconds"], interval);
+        assert!(out["last_cost"].is_null());
+        let next = router(&fx.pool, false, P1Services::default());
+        let (_, _, saved) = call(&next, "GET", path, &[], None).await;
+        assert_eq!(saved["mode"], "fixed");
+        assert_eq!(saved["interval_seconds"], interval);
+    }
+    pr_horizon::http_api::ensure_account(&fx.pool, "other")
+        .await
+        .unwrap();
+    let other: Option<i64> =
+        sqlx::query_scalar("SELECT sync_interval_seconds FROM accounts WHERE id='other'")
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert!(other.is_none());
+}
+
+#[tokio::test]
+async fn sync_settings_report_full_scheduled_and_manual_costs() {
+    let fx = fixture().await;
+    let server = MockServer::start().await;
+    FakeGitHub::mount(&server).await;
+    let key = master_key();
+    let sync = coordinator(&fx.pool, &server, key.clone(), None);
+    let app = router(
+        &fx.pool,
+        false,
+        P1Services {
+            sync: Some(sync.clone()),
+            master_key: Some(key),
+            github_client: Some(client(&server)),
+            ..P1Services::default()
+        },
+    );
+    let path = "/api/v1/sync/settings";
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/pat",
+        &[],
+        Some(json!({"token":"synthetic_input"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    opt_in_automatic(&app, &[]).await;
+    sync.run_once().await.unwrap();
+    let (_, _, first) = call(&app, "GET", path, &[], None).await;
+    assert_eq!(first["mode"], "automatic");
+    assert_eq!(first["interval_seconds"], 120);
+    assert_eq!(first["included_history"], true);
+    assert!(first["next_sync_at"].is_string());
+    assert!(first["prs_at"].is_string());
+    assert!(first["issues_at"].is_string());
+    assert!(first["history_at"].is_string());
+    let history = first["history_cost"].as_i64().unwrap();
+    assert!(history > 0);
+    sync.run_scheduled().await.unwrap();
+    let (_, _, scheduled) = call(&app, "GET", path, &[], None).await;
+    assert_eq!(scheduled["included_history"], false);
+    assert_eq!(scheduled["history_at"], first["history_at"]);
+    assert_eq!(scheduled["history_cost"], 0);
+    assert_eq!(
+        scheduled["last_cost"],
+        first["last_cost"].as_i64().unwrap() - history
+    );
+    sync.run_once().await.unwrap();
+    let (_, _, manual) = call(&app, "GET", path, &[], None).await;
+    assert_eq!(manual["included_history"], true);
+    assert_eq!(manual["history_cost"], history);
+    let (_, _, saved) = call(
+        &app,
+        "PATCH",
+        path,
+        &[],
+        Some(json!({"mode":"fixed","interval_seconds":600})),
+    )
+    .await;
+    assert_ne!(saved["next_sync_at"], manual["next_sync_at"]);
+    assert_eq!(saved["history_at"], manual["history_at"]);
 }

@@ -213,10 +213,15 @@ pub(crate) async fn reconcile_issues_guarded(
     Ok(true)
 }
 
-pub(crate) async fn scoped_issue_ids(pool: &SqlitePool, account_id: &str) -> Result<Vec<String>> {
+pub(crate) async fn scoped_issue_ids(
+    pool: &SqlitePool,
+    account_id: &str,
+    open_only: bool,
+) -> Result<Vec<String>> {
     Ok(
-        sqlx::query_scalar("SELECT id FROM scoped_issues WHERE account_id=?1 ORDER BY id")
+        sqlx::query_scalar("SELECT id FROM scoped_issues WHERE account_id=?1 AND (?2 = 0 OR state = 'open') ORDER BY id")
             .bind(account_id)
+            .bind(open_only)
             .fetch_all(pool)
             .await?,
     )

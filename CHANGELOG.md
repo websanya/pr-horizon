@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
+Back up SQLite before upgrading. Migration 8 stores the sync schedule for each local account. Restore the backup before running an older binary.
+
+- Choose an automatic or fixed interval in the account menu. Automatic mode adjusts the wait to the remaining GraphQL budget.
+- Refresh open pull requests and issues on every pass and read closed history less often. Manual syncs still include history.
+- See when the next sync starts, how many GraphQL points the last pass used and when each queue last updated.
+
 ## [0.6.0] - 2026-12-29
 
 Back up SQLite before upgrading. Migrations 6 and 7 store scope settings and issues. Restore that backup before you run an older binary. A fine-grained PAT needs the Issues read permission.

@@ -49,7 +49,7 @@ const MAX_CLOSED_PAGES: usize = 20;
 const MAX_EXTRA_CONTEXT_PAGES: usize = 10;
 /// Bound the extra requests spent on history so other repositories can still sync.
 const MAX_CLOSED_CONTEXT_REQUESTS: usize = 50;
-const GRAPHQL_BUDGET_RESERVE: i64 = 200;
+pub(crate) const GRAPHQL_BUDGET_RESERVE: i64 = 200;
 pub(crate) const NODE_CHUNK: usize = 25;
 const EXCERPT_CHARS: usize = 280;
 /// Optional artifact pagination stops below this many remaining REST requests.
@@ -2160,6 +2160,7 @@ impl GitHubClient {
             .http
             .post(url)
             .json(&json!({ "query": query, "variables": variables }));
+        crate::sync::schedule::begin_request();
         let response = self.authorized(request, token)?.send().await?;
         check_status(response.status(), response.headers())?;
         let headers = response.headers().clone();
@@ -2190,6 +2191,7 @@ impl GitHubClient {
             });
         };
         let budget = graphql_budget(&data);
+        crate::sync::schedule::record(&budget);
         Ok(GqlReply {
             data,
             errors: body.errors,
@@ -2535,7 +2537,7 @@ impl GitHubClient {
         name: &str,
         repo_id: &str,
         viewer_id: &str,
-        closed_since: DateTime<Utc>,
+        closed_since: impl Into<Option<DateTime<Utc>>>,
         default_branch: Option<&str>,
     ) -> Result<PrSyncResult, GitHubError> {
         let request = |states, max_pages, since| ScanRequest {
@@ -2551,13 +2553,20 @@ impl GitHubClient {
         let open = self
             .scan(token, request(&["OPEN"], MAX_OPEN_PAGES, None), &mut budget)
             .await?;
-        let closed = self
-            .scan(
+        let closed = if let Some(since) = closed_since.into() {
+            crate::sync::schedule::history(self.scan(
                 token,
-                request(&["CLOSED", "MERGED"], MAX_CLOSED_PAGES, Some(closed_since)),
+                request(&["CLOSED", "MERGED"], MAX_CLOSED_PAGES, Some(since)),
                 &mut budget,
-            )
-            .await?;
+            ))
+            .await?
+        } else {
+            Scan {
+                nodes: Vec::new(),
+                report: CoverageReport::default(),
+                total: None,
+            }
+        };
         let open_complete = open.report.is_empty();
         let mut report = open.report;
         report.extend(closed.report);
@@ -2684,7 +2693,7 @@ impl GitHubClient {
         &self,
         token: &str,
         viewer_id: &str,
-        closed_since: DateTime<Utc>,
+        closed_since: impl Into<Option<DateTime<Utc>>>,
     ) -> Result<AuthoredSyncResult, GitHubError> {
         let request = |states, max_pages, since| ScanRequest {
             query: AUTHORED_QUERY,
@@ -2703,13 +2712,20 @@ impl GitHubClient {
                 &mut budget,
             )
             .await?;
-        let closed = self
-            .scan(
+        let closed = if let Some(since) = closed_since.into() {
+            crate::sync::schedule::history(self.scan(
                 token,
-                request(&["CLOSED", "MERGED"], MAX_CLOSED_PAGES, Some(closed_since)),
+                request(&["CLOSED", "MERGED"], MAX_CLOSED_PAGES, Some(since)),
                 &mut budget,
-            )
-            .await?;
+            ))
+            .await?
+        } else {
+            Scan {
+                nodes: Vec::new(),
+                report: CoverageReport::default(),
+                total: None,
+            }
+        };
         let mut report = open.report;
         report.extend(closed.report);
         self.compare_authored_counts(token, open.nodes.len(), open.total, &mut report)

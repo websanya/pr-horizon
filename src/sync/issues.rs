@@ -10,6 +10,7 @@ impl SyncCoordinator {
         viewer: &str,
         discovery_complete: bool,
     ) -> Result<(), PassError> {
+        pass.issues_complete = false;
         let inner = &self.inner;
         let mut complete = discovery_complete;
         let repos = self.included_repos().await?;
@@ -36,17 +37,22 @@ impl SyncCoordinator {
             }
         }
         let allowed: HashSet<String> = repos.iter().map(|(id, _, _, _)| id.clone()).collect();
-        let before: HashSet<String> = storage::scoped_issue_ids(&inner.pool, &inner.account_id)
-            .await?
-            .into_iter()
-            .collect();
+        let before: HashSet<String> =
+            storage::scoped_issue_ids(&inner.pool, &inner.account_id, !pass.include_history)
+                .await?
+                .into_iter()
+                .collect();
         let mut seen = HashSet::new();
         if pass.mode == "automatic" {
             self.ensure_current(pass).await?;
             if reserve_reached(pass) {
                 return Ok(());
             }
-            match inner.github.scan_issues(&pass.token, viewer, None).await {
+            match inner
+                .github
+                .scan_issues(&pass.token, viewer, None, pass.include_history)
+                .await
+            {
                 Ok(result) => {
                     self.persist_budget(pass, &result.rate_budget).await?;
                     self.ensure_current(pass).await?;
@@ -79,7 +85,12 @@ impl SyncCoordinator {
             }
             match inner
                 .github
-                .scan_issues(&pass.token, viewer, Some((id, owner, name)))
+                .scan_issues(
+                    &pass.token,
+                    viewer,
+                    Some((id, owner, name)),
+                    pass.include_history,
+                )
                 .await
             {
                 Ok(result) => {
@@ -138,7 +149,11 @@ impl SyncCoordinator {
                             false
                         }
                     });
-                    if !result.items.is_empty() {
+                    if result
+                        .items
+                        .iter()
+                        .any(|item| pass.include_history || item.issue.is_open())
+                    {
                         complete = false;
                         pass.report.add(
                             "Issue reconciliation",
@@ -173,6 +188,7 @@ impl SyncCoordinator {
                 }
             }
         }
+        pass.issues_complete = complete;
         pass.complete &= complete;
         still_current(
             storage::set_issues_complete(&inner.pool, &inner.account_id, pass.generation, complete)

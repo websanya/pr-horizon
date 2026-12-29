@@ -347,7 +347,7 @@ fn load_p1_config(addr: SocketAddr, demo_mode: bool) -> Result<P1Config> {
         bootstrap_token: env_value("PR_HORIZON_GITHUB_TOKEN")?,
         cookie_secure,
         public_origin,
-        sync_interval: Duration::from_secs(interval_secs.clamp(30, 3600)),
+        sync_interval: Duration::from_secs(interval_secs.clamp(60, 86_400)),
         github: GitHubConfig {
             api_base_url: env_or("PR_HORIZON_GITHUB_API_URL", "https://api.github.com")?,
             oauth_base_url: env_or("PR_HORIZON_GITHUB_OAUTH_URL", "https://github.com")?,

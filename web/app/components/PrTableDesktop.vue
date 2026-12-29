@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { PrListItem } from '../types/api'
-import { artifactMeta, blockerMeta, checkMeta, formatRelativeTime, type UiMeta } from '../composables/useFormat'
+import { artifactMeta, blockerMeta, checkMeta, formatRelativeTime, reviewMeta, type UiMeta } from '../composables/useFormat'
 import { TABLE_COLUMNS } from '../utils/filters'
 import { ROW_HEIGHT, fitColumns, responsiveColumns } from '../utils/tableLayout'
 import StatusChip from './StatusChip.vue'
@@ -12,9 +12,11 @@ defineProps<{
   loading: boolean
 }>()
 
-const emit = defineEmits<{ select: [id: string] }>()
+const emit = defineEmits<{ select: [id: string]; cursor: [id: string] }>()
 const hiddenColumns = defineModel<string[]>('hiddenColumns', { required: true })
 const sort = ref()
+const table = ref<{ scrollToRow: (index: number) => void } | null>(null)
+defineExpose({ scrollToRow: (index: number) => table.value?.scrollToRow(index) })
 
 const DUAL: UiMeta = { label: 'Both', icon: 'lucide:users', tone: 'accent' }
 const UNREAD: UiMeta = { label: 'Unread', icon: 'lucide:circle-alert', tone: 'accent' }
@@ -22,14 +24,17 @@ const DRAFT = blockerMeta('draft')
 
 const shell = ref<HTMLElement | null>(null)
 const measured = ref(1260)
+const height = ref(320)
 let observer: ResizeObserver | undefined
 
 onMounted(() => {
   const node = shell.value
   if (!node) return
   measured.value = Math.round(node.getBoundingClientRect().width)
+  height.value = node.clientHeight
   if (typeof ResizeObserver === 'undefined') return
   observer = new ResizeObserver((entries) => {
+    height.value = node.clientHeight
     const width = entries[0]?.contentRect.width ?? 0
     if (width > 0) measured.value = Math.round(width)
   })
@@ -46,12 +51,6 @@ const columns = computed(() => fitColumns(responsiveColumns(measured.value, TABL
 const virtual = { rowHeight: ROW_HEIGHT, overscan: 8 }
 // Optional meta only when the measured table fits it without starving repo and author.
 const roomy = computed(() => measured.value >= 1400)
-
-function reviewMeta(pr: PrListItem): UiMeta {
-  if (pr.changes_requested > 0) return blockerMeta('changes_requested')
-  if (pr.approvals > 0) return { label: `${pr.approvals} approved`, icon: 'lucide:circle-check', tone: 'success' }
-  return { label: 'No decision', icon: 'lucide:eye', tone: 'neutral' }
-}
 
 function detailText(row: PrListItem): string {
   return [
@@ -80,6 +79,7 @@ function onRowClick(detail: object): void {
 <template>
   <div ref="shell" class="pr-shell">
     <WlDataTable
+      ref="table"
       v-model:hidden-columns="hiddenColumns"
       v-model:sort="sort"
       :value="items"
@@ -88,7 +88,7 @@ function onRowClick(detail: object): void {
       :virtual="virtual"
       density="compact"
       sticky-header
-      height="max(320px, calc(100dvh - 260px))"
+      :height="height + 'px'"
       aria-label="Pull requests"
       :loading="loading"
       empty-message="No pull requests match these filters"
@@ -98,13 +98,14 @@ function onRowClick(detail: object): void {
         <div
           class="cell"
           :title="detailText(row)"
-          :aria-current="cursorId === row.id ? 'true' : undefined"
         >
           <button
             type="button"
             class="title"
-            :aria-label="`${row.repo_full_name} #${row.number}: ${row.title}`"
+            :aria-current="cursorId === row.id ? 'true' : undefined"
+            :aria-label="`${row.unread ? 'Unread, ' : ''}${row.repo_full_name} #${row.number}: ${row.title}`"
             :title="row.title"
+            @focus="emit('cursor', row.id)"
             @click.stop="emit('select', row.id)"
           >
             <span v-if="cursorId === row.id" class="cursor" aria-hidden="true">▸</span>
@@ -116,7 +117,7 @@ function onRowClick(detail: object): void {
             <span class="mono num">#{{ row.number }}</span>
             <span v-if="row.pinned" title="Pinned">★</span>
             <span class="muted author truncate">{{ row.author_login }}{{ row.author_is_bot ? ' (bot)' : '' }}</span>
-            <StatusChip v-if="row.is_draft" :meta="DRAFT" />
+            <StatusChip v-if="row.is_draft && row.triage.primary_blocker !== 'draft'" :meta="DRAFT" />
             <span v-if="roomy && row.labels[0]" class="muted truncate">{{ row.labels[0] }}</span>
             <StatusChip v-if="roomy && row.roles.length > 1" :meta="DUAL" />
           </div>
@@ -142,17 +143,18 @@ function onRowClick(detail: object): void {
       </template>
 
       <template #cell-evidence="{ row }">
-        <StatusChip :meta="artifactMeta(row.artifact_freshness)" />
+        <span v-if="row.artifact_freshness === 'empty'" class="muted" title="No artifacts" role="img" aria-label="No artifacts">–</span>
+        <StatusChip v-else :meta="artifactMeta(row.artifact_freshness)" />
       </template>
 
       <template #cell-issue="{ row }">
         <span v-if="row.issue_count" class="mono">{{ row.issue_count }} linked</span>
-        <span v-else class="muted">No links</span>
+        <span v-else class="muted" title="No linked issues" role="img" aria-label="No linked issues">–</span>
       </template>
 
       <template #cell-dependency="{ row }">
         <span v-if="row.dependency_count" class="mono">{{ row.dependency_count }} linked</span>
-        <span v-else class="muted">None found</span>
+        <span v-else class="muted" title="No dependencies" role="img" aria-label="No dependencies">–</span>
       </template>
 
       <template #cell-activity="{ row }">
@@ -170,7 +172,7 @@ function onRowClick(detail: object): void {
 </template>
 
 <style scoped>
-.pr-shell { min-width: 0; width: 100%; }
+.pr-shell { min-width: 0; width: 100%; height: max(320px, 60dvh); }
 .cell {
   display: grid; grid-template-columns: minmax(0, 1fr); align-content: center;
   justify-items: start; gap: var(--wl-space-4); min-width: 0; white-space: nowrap;
@@ -181,6 +183,8 @@ function onRowClick(detail: object): void {
 .meta > .num { flex: 0 0 auto; }
 .meta > .author { flex: 0 1 auto; }
 .title {
+  /* Keep the focused title below the sticky column headings. */
+  scroll-margin-block: var(--wl-control-height-md) var(--wl-space-12);
   display: flex; align-items: center; gap: var(--wl-space-4);
   min-width: 0; flex: 1 1 auto;
   background: none; border: 0; padding: 0;
@@ -188,8 +192,8 @@ function onRowClick(detail: object): void {
 }
 .title:focus-visible { outline: 2px solid currentColor; outline-offset: -1px; }
 .truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cursor { flex-shrink: 0; }
-.dot { flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--prh-incoming, currentColor); }
+.cursor { flex-shrink: 0; color: var(--queue-color); }
+.dot { flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--queue-color, currentColor); }
 .mono { font-family: var(--prh-mono, ui-monospace, monospace); font-size: var(--wl-text-xs, 0.75rem); }
 .muted { opacity: 0.72; font-size: var(--wl-text-xs, 0.75rem); overflow: hidden; text-overflow: ellipsis; }
 </style>

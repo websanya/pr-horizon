@@ -1,55 +1,53 @@
 <script setup lang="ts">
 import type { PrListItem } from '../types/api'
-import { artifactMeta, blockerMeta, checkMeta, type UiMeta } from '../composables/useFormat'
+import { artifactMeta, blockerMeta, checkMeta, reviewMeta, type UiMeta } from '../composables/useFormat'
 import StatusChip from './StatusChip.vue'
 
-defineProps<{ items: readonly PrListItem[] }>()
-const emit = defineEmits<{ select: [id: string] }>()
+defineProps<{ items: readonly PrListItem[]; cursorId?: string | null }>()
+const emit = defineEmits<{ select: [id: string]; cursor: [id: string] }>()
 
 const DUAL: UiMeta = { label: 'Both roles', icon: 'lucide:users', tone: 'accent' }
-
-function reviewMeta(pr: PrListItem): UiMeta {
-  if (pr.changes_requested > 0) return { ...blockerMeta('changes_requested'), label: 'Changes' }
-  if (pr.approvals > 0) return { label: `${pr.approvals} approved`, icon: 'lucide:circle-check', tone: 'success' }
-  return { label: 'No review', icon: 'lucide:eye', tone: 'neutral' }
-}
 </script>
 
 <template>
-  <WlVirtualList
-    :items="items"
-    :item-height="112"
-    height="calc(100dvh - 280px)"
-    item-key="id"
-    aria-label="Pull requests"
-    empty-message="No pull requests match these filters"
-  >
-    <template #default="{ item }">
-      <button type="button" class="card" @click="emit('select', item.id)">
+  <ul v-if="items.length" class="list" aria-label="Pull requests">
+    <li v-for="item in items" :key="item.id">
+      <button type="button" class="row" :aria-current="cursorId === item.id ? 'true' : undefined" @focus="emit('cursor', item.id)" @click="emit('select', item.id)">
         <span class="line">
           <span class="mono">{{ item.repo_full_name }} #{{ item.number }}</span>
-          <span v-if="item.unread">● Unread</span>
+          <span v-if="item.unread" class="chip">&#9679; Unread</span>
+          <span v-if="item.pinned" class="chip">Pinned</span>
           <StatusChip v-if="item.roles.length > 1" :meta="DUAL" />
         </span>
         <span class="line title">{{ item.title }}</span>
         <span class="line">
+          <span class="mono author">{{ item.author_login }}{{ item.author_is_bot ? ' (bot)' : '' }}</span>
           <StatusChip :meta="reviewMeta(item)" />
           <StatusChip :meta="checkMeta(item.check_state)" />
-          <StatusChip :meta="artifactMeta(item.artifact_freshness)" />
+          <StatusChip v-if="item.artifact_freshness !== 'empty'" :meta="artifactMeta(item.artifact_freshness)" />
         </span>
         <span class="line">
           <StatusChip :meta="blockerMeta(item.triage.primary_blocker)" />
           <span class="action">{{ item.triage.action_label || 'No action suggested' }}</span>
         </span>
       </button>
-    </template>
-  </WlVirtualList>
+    </li>
+  </ul>
+  <p v-else class="empty">No pull requests match these filters</p>
 </template>
 
 <style scoped>
-.card { display: flex; flex-direction: column; justify-content: center; gap: 2px; width: 100%; height: 108px; overflow: hidden; padding: 4px 12px; text-align: left; background: none; color: inherit; border: 0; border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent); cursor: pointer; }
-.line { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; font-size: 12px; }
-.title { display: block; text-overflow: ellipsis; font-size: 14px; font-weight: 600; }
-.mono { font-family: var(--prh-mono, ui-monospace, monospace); overflow: hidden; text-overflow: ellipsis; }
-.action { overflow: hidden; text-overflow: ellipsis; }
+.list { display: flex; flex-direction: column; gap: var(--wl-space-4); margin: 0; padding: 0; list-style: none; }
+.list li { min-width: 0; border-bottom: 1px solid var(--prh-border); }
+.row { display: flex; flex-direction: column; gap: var(--wl-space-4); width: 100%; min-width: 0; padding: var(--wl-space-12); text-align: left; background: none; color: inherit; border: 1px solid transparent; border-radius: var(--wl-radius); cursor: pointer; }
+.row[aria-current="true"] { border-color: var(--queue-color); }
+.row:hover { background: var(--prh-surface); }
+.row:focus-visible { outline: 2px solid currentColor; outline-offset: -1px; }
+.line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--wl-space-4) var(--wl-space-8); min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+.title { font-size: 14px; font-weight: 600; }
+.mono { font-family: var(--prh-mono, ui-monospace, monospace); overflow-wrap: anywhere; }
+.author { color: var(--prh-muted); }
+.chip { padding: 1px 6px; border: 1px solid var(--prh-border); border-radius: var(--wl-radius-full); font-size: 11px; white-space: nowrap; }
+.action { overflow-wrap: anywhere; }
+.empty { margin: 4px 0; font-size: 13px; color: var(--prh-muted); }
 </style>

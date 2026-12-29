@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { usePrApi } from '../composables/usePrApi'
+import { errorStatus, usePrApi } from '../composables/usePrApi'
 import { formatRelativeTime } from '../composables/useFormat'
 import type { IssueCounts, IssueItem, IssueQuery } from '../types/issues'
 import { issueFilters, type IssueFilters } from '../types/issues'
@@ -102,24 +102,75 @@ const stats = computed(() => [
 let ctrl: AbortController | null = null
 let seq = 0
 let timer: ReturnType<typeof setTimeout> | undefined
+let queryKey = ''
+let loadedPages = 0
+let activeId: string | null = null
+let pendingRow: { id: string; top: number; focus: boolean; source: Element | null } | null = null
+
+function visibleRow() {
+  const hasFocus = active.value >= 0 && rowEls[active.value] === document.activeElement
+  const index = hasFocus ? active.value : rowEls.findIndex(el => {
+    const rect = el?.getBoundingClientRect()
+    return rect && rect.bottom > 0 && rect.top < window.innerHeight
+  })
+  const item = rows.value[index]
+  const row = rowEls[index]
+  return item && row ? { id: item.id, top: row.getBoundingClientRect().top, focus: hasFocus, source: hasFocus ? null : document.activeElement } : null
+}
+
+function clearResults(): void {
+  rows.value = []
+  rowEls.length = 0
+  active.value = -1
+  next.value = null
+  total.value = 0
+  repos.value = []
+  labels.value = []
+  counts.value = { open: 0, closed: 0, attention: 0, assigned: 0, unassigned: 0, stale: 0, unread: 0, pinned: 0, snoozed: 0 }
+  covered.value = false
+  emit('counts', {})
+}
 
 async function load(append: boolean): Promise<void> {
+  const currentQuery = { ...query.value }
+  const key = JSON.stringify(currentQuery)
+  const sameQuery = key === queryKey
+  if (!sameQuery || append) pendingRow = null
+  else if (rows.value.length) pendingRow = visibleRow()
+  const pagesToLoad = append ? 1 : sameQuery ? Math.max(1, loadedPages) : 1
+  if (!sameQuery) {
+    if (queryKey && props.issueId) emit('select', null)
+    activeId = queryKey ? null : props.issueId
+    queryKey = key
+    loadedPages = 0
+  }
+  const cursor = append ? next.value : null
   ctrl?.abort()
   const mine = ++seq
   const ac = new AbortController()
   ctrl = ac
-  if (!append) {
-    next.value = null
-    rows.value = []
-    active.value = -1
-    rowEls.length = 0
-  }
+  if (!append) clearResults()
   loading.value = true
   error.value = ''
   try {
-    const page = await api.listIssues({ ...query.value, cursor: append ? next.value ?? undefined : undefined }, ac.signal)
-    if (mine !== seq) return
-    rows.value = append ? [...rows.value, ...page.items] : page.items
+    const items: IssueItem[] = []
+    let nextCursor = cursor
+    let pageCount = 0
+    let page
+    do {
+      const previousCursor = nextCursor
+      page = await api.listIssues({ ...currentQuery, cursor: nextCursor ?? undefined }, ac.signal)
+      if (mine !== seq) return
+      items.push(...page.items)
+      pageCount++
+      nextCursor = page.next_cursor
+      if (nextCursor !== null && previousCursor !== null && nextCursor <= previousCursor) throw new Error('Invalid issue cursor')
+    } while (pageCount < pagesToLoad && nextCursor !== null)
+    rows.value = append ? [...rows.value, ...items] : items
+    rowEls.length = rows.value.length
+    active.value = activeId ? rows.value.findIndex(item => item.id === activeId) : -1
+    if (active.value < 0) activeId = null
+    loadedPages = append ? loadedPages + pageCount : pageCount
     total.value = page.total
     next.value = page.next_cursor
     repos.value = page.repos
@@ -130,8 +181,29 @@ async function load(append: boolean): Promise<void> {
       maintainer: page.complete || page.maintainer_open ? page.maintainer_open : undefined,
       mine: page.complete || page.mine_open ? page.mine_open : undefined,
     })
+    const previous = pendingRow
+    pendingRow = null
+    if (previous) {
+      await nextTick()
+      if (mine !== seq || props.issueId || props.blocked) return
+      if (document.activeElement !== document.body && document.activeElement !== previous.source) return
+      const row = rowEls[rows.value.findIndex(item => item.id === previous.id)]
+      if (!row) return
+      if (previous.focus) row.focus({ preventScroll: true })
+      const delta = row.getBoundingClientRect().top - previous.top
+      if (delta) window.scrollBy(0, delta)
+    }
   } catch (e) {
     if (mine !== seq || (e instanceof DOMException && e.name === 'AbortError')) return
+    pendingRow = null
+    const status = errorStatus(e)
+    if (append && (status === null || status === 429 || status >= 500)) {
+      error.value = 'Could not load more issues.'
+      return
+    }
+    clearResults()
+    activeId = null
+    loadedPages = 0
     error.value = 'Could not load issues.'
   } finally {
     if (mine === seq) loading.value = false
@@ -140,8 +212,17 @@ async function load(append: boolean): Promise<void> {
 
 function reload(): void { void load(false) }
 function loadMore(): void { if (next.value !== null && !loading.value) void load(true) }
-function select(item: IssueItem): void { emit('select', item.id) }
+function select(item: IssueItem): void {
+  activeId = item.id
+  active.value = rows.value.findIndex(row => row.id === item.id)
+  emit('select', item.id)
+}
 function setRow(el: unknown, index: number): void { if (el instanceof HTMLElement) rowEls[index] = el }
+async function focusActive(): Promise<void> {
+  await nextTick()
+  rowEls[active.value]?.focus()
+  rowEls[active.value]?.scrollIntoView?.({ block: 'nearest' })
+}
 
 watch(q, (value) => {
   if (timer) clearTimeout(timer)
@@ -154,28 +235,36 @@ watch(filters, (updated) => {
   q.value = updated.q
 })
 watch([filters, () => props.view, () => props.revision], reload, { immediate: true })
-watch(active, async () => {
-  await nextTick()
-  rowEls[active.value]?.scrollIntoView?.({ block: 'nearest' })
+watch(() => props.issueId, (id, previous) => {
+  if (!id && previous && !props.blocked) void focusActive()
 })
 
 function onKey(event: KeyboardEvent): void {
   if (props.blocked || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return
-  if (props.issueId) {
-    if (event.key === 'Escape') emit('select', null)
-    return
-  }
   const target = event.target
   if (target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return
+  if (props.issueId) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      emit('select', null)
+    }
+    return
+  }
+  if (target instanceof HTMLElement && target.closest('[role="dialog"], dialog[open]')) return
   if (event.key === 'j' || event.key === 'k') {
+    if (!rows.value.length) return
     event.preventDefault()
     const step = event.key === 'j' ? 1 : -1
     active.value = Math.min(rows.value.length - 1, Math.max(0, active.value + step))
+    activeId = rows.value[active.value]?.id ?? null
+    void focusActive()
   } else if (event.key === 'Enter') {
     const item = rows.value[active.value]
-    if (item && !(target instanceof HTMLElement && target.closest('a,button,summary'))) { event.preventDefault(); select(item) }
-  } else if (event.key === 'Escape') {
-    emit('select', null)
+    const interactive = target instanceof HTMLElement && target.closest('a,button,summary')
+    if (item && (!interactive || interactive === rowEls[active.value])) {
+      event.preventDefault()
+      select(item)
+    }
   }
 }
 
@@ -189,7 +278,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="panel" aria-label="Issues">
+  <section class="panel" :class="view" aria-label="Issues">
     <div class="bar">
       <input v-model="q" class="search" type="search" placeholder="Search issues, #number, author, label" maxlength="128" aria-label="Search issues" />
       <button type="button" class="fold" :aria-expanded="filtersOpen" aria-controls="issue-filters" @click="filtersOpen = !filtersOpen">
@@ -232,19 +321,19 @@ onBeforeUnmount(() => {
       <span class="stat muted">{{ total }} matching · {{ rows.length }} loaded</span>
     </div>
 
-    <p v-if="error" class="alert" role="alert">✕ {{ error }} <button type="button" @click="reload">Retry</button></p>
+    <p v-if="error" class="alert" role="alert">✕ {{ error }} <button type="button" @click="next !== null ? loadMore() : reload()">Retry</button></p>
 
     <p v-if="loading && !rows.length" aria-busy="true" role="status">Loading issues…</p>
     <p v-else-if="!error && !covered && !loading" role="status" class="notice">Issue coverage is incomplete. Some issues may be missing.</p>
     <ul class="list">
-      <li v-for="(item, index) in rows" :key="item.id" :ref="(el) => setRow(el, index)">
-        <button type="button" class="row" :class="{ active: item.id === props.issueId || active === index }" @click="select(item)">
+      <li v-for="(item, index) in rows" :key="item.id">
+        <button :ref="(el) => setRow(el, index)" type="button" class="row" :class="{ active: item.id === props.issueId || active === index }" @focus="active = index; activeId = item.id" @click="select(item)">
           <span class="line">
             <span class="mono">{{ item.repo_full_name }} #{{ item.number }}</span>
             <span v-if="item.state === 'closed'" class="chip">Closed</span>
             <span v-if="item.pinned" class="chip">Pinned</span>
             <span v-if="item.snoozed_until" class="chip">Snoozed</span>
-            <span v-if="item.unread" class="chip accent">● Unread</span>
+            <span v-if="item.unread" class="chip unread">Unread</span>
             <span v-if="item.stale" class="chip warn">Stale</span>
             <span v-if="item.locked" class="chip">Locked</span>
           </span>
@@ -254,9 +343,8 @@ onBeforeUnmount(() => {
             <span v-if="item.milestone" class="muted">Milestone: {{ item.milestone }}</span>
           </span>
           <span class="line muted">
-            <span class="mono">{{ item.author ?? 'unknown' }}</span>
-            <span v-if="item.assigned" class="chip">Assigned to me</span>
-            <span v-else>{{ item.assignees.join(', ') || 'Unassigned' }}</span>
+            <span class="person">Opened by <span class="mono">{{ item.author ?? 'unknown' }}</span></span>
+            <span class="person">Assigned to {{ item.assignees.join(', ') || 'no one' }}</span>
             <span>{{ item.comments_count }} {{ item.comments_count === 1 ? 'comment' : 'comments' }}</span>
             <span>{{ formatRelativeTime(item.updated_at) }}</span>
           </span>
@@ -267,7 +355,7 @@ onBeforeUnmount(() => {
       </li>
     </ul>
 
-    <button v-if="next !== null" type="button" class="more" :disabled="loading" @click="loadMore">
+    <button v-if="next !== null && !error" type="button" class="more" :disabled="loading" @click="loadMore">
       {{ loading ? 'Loading…' : 'Load more' }}
     </button>
     <p v-else-if="rows.length && covered" class="muted end">End of results</p>
@@ -298,12 +386,13 @@ onBeforeUnmount(() => {
 .notice { color: var(--prh-warn); font-size: var(--wl-text-sm); margin: 0; }
 .row:hover { background: var(--prh-surface); }
 .row.active { border-color: var(--prh-incoming); background: var(--prh-surface); }
+.mine .row.active { border-color: var(--prh-outgoing); }
 .line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; font-size: 12px; }
 .title { font-size: 14px; font-weight: 600; }
 .mono { font-family: var(--prh-mono, ui-monospace, monospace); overflow-wrap: anywhere; }
-.tags { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--prh-outgoing); }
+.tags, .person { min-width: 0; overflow-wrap: anywhere; }
 .chip { padding: 1px 6px; border: 1px solid var(--prh-border); border-radius: 999px; font-size: 11px; white-space: nowrap; }
-.chip.accent { color: var(--prh-incoming); border-color: var(--prh-incoming); }
+.chip.unread { font-weight: 600; }
 .chip.warn { color: var(--prh-warn); border-color: var(--prh-warn); }
 .muted { color: var(--prh-muted); }
 .empty, .end { margin: 4px 0; font-size: 13px; color: var(--prh-muted); }

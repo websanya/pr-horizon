@@ -65,43 +65,38 @@ function when(value: string | null | undefined): string {
 <template>
   <WlDialog :visible="visible" header="Account" modal @update:visible="(value: boolean) => emit('update:visible', value)">
     <div class="account">
-      <dl>
-        <dt>Login</dt>
-        <dd>{{ login }}</dd>
-        <dt>Auth mode</dt>
-        <dd>{{ authMode }}</dd>
-        <dt>Coverage</dt>
-        <dd>{{ coverage }}</dd>
-        <dt>REST budget</dt>
-        <dd>{{ amount(budget?.rest_remaining, budget?.rest_limit) }}, resets {{ when(budget?.rest_reset_at) }}</dd>
-        <dt>GraphQL budget</dt>
-        <dd>{{ amount(budget?.graphql_remaining, budget?.graphql_limit) }}, resets {{ when(budget?.graphql_reset_at) }}</dd>
-        <dt>Last query cost</dt>
-        <dd>{{ budget?.graphql_cost_last ?? 'unknown' }}</dd>
-      </dl>
-
-      <p v-if="backoff" role="status">! Backing off from GitHub until {{ when(backoff) }}.</p>
-
-      <div v-if="patMode">
-        <p>Fine-grained PAT limitations:</p>
-        <ul>
-          <li>Single resource owner</li>
-          <li>Outside collaborator repos may be inaccessible</li>
-          <li>Organization policy may block or require approval</li>
-          <li>Some endpoints such as Checks may report unknown</li>
-        </ul>
-      </div>
-
-      <SyncSettingsPanel v-if="visible && (status?.github_connected || status?.demo_mode)" :syncing="!!syncing" />
-
-      <p v-if="status?.sync_error" role="status">! {{ status.sync_error }}</p>
-      <a v-if="installUrl" :href="installUrl">Install or manage GitHub App</a>
-      <p v-if="error" role="alert">✕ {{ error }}</p>
-
+      <p v-if="status?.demo_mode">Demo mode uses sample data. No GitHub account is connected.</p>
       <div class="row">
-        <WlButton size="sm" :disabled="busy" @click="emit('sync')">Sync now</WlButton>
+        <WlButton size="sm" :disabled="busy || syncing" @click="emit('sync')">Sync now</WlButton>
         <WlButton v-if="status?.local_auth_required" size="sm" :disabled="busy" @click="emit('logout')">Sign out</WlButton>
       </div>
+      <p v-if="status?.sync_error" role="status">! {{ status.sync_error }}</p>
+      <p v-if="error" role="alert">✕ {{ error }}</p>
+      <p v-if="backoff && !status?.demo_mode" role="status">! Backing off from GitHub until {{ when(backoff) }}.</p>
+
+      <SyncSettingsPanel v-if="visible && (status?.github_connected || status?.demo_mode)" :syncing="!!syncing" :demo="!!status?.demo_mode" />
+
+      <details v-if="!status?.demo_mode" class="details" :open="coverage === 'Partial coverage' || !!status?.sync_error">
+        <summary>Account and GitHub limits</summary>
+        <dl>
+          <dt>Login</dt><dd>{{ login }}</dd>
+          <dt>Auth mode</dt><dd>{{ authMode }}</dd>
+          <dt>Coverage</dt><dd>{{ coverage }}</dd>
+          <dt>REST budget</dt><dd>{{ amount(budget?.rest_remaining, budget?.rest_limit) }}, resets {{ when(budget?.rest_reset_at) }}</dd>
+          <dt>GraphQL budget</dt><dd>{{ amount(budget?.graphql_remaining, budget?.graphql_limit) }}, resets {{ when(budget?.graphql_reset_at) }}</dd>
+          <dt>Last query cost</dt><dd>{{ budget?.graphql_cost_last ?? 'unknown' }}</dd>
+        </dl>
+        <div v-if="patMode">
+          <p>Fine-grained PAT limitations:</p>
+          <ul>
+            <li>Single resource owner</li>
+            <li>Outside collaborator repos may be inaccessible</li>
+            <li>Organization policy may block or require approval</li>
+            <li>Some endpoints such as Checks may report unknown</li>
+          </ul>
+        </div>
+        <a v-if="installUrl" :href="installUrl">Install or manage GitHub App</a>
+      </details>
 
       <div v-if="status && !status.demo_mode && status.github_connected" class="danger">
         <WlButton v-if="!confirming" size="sm" :disabled="busy" @click="confirming = true">
@@ -127,6 +122,8 @@ dd { margin: 0; overflow-wrap: anywhere; }
 p { margin: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 ul { margin: 4px 0 0; padding-left: 20px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
+.details > :not(summary) { margin-top: var(--wl-space-8); }
+summary { cursor: pointer; }
 .danger { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; justify-items: start; min-width: 0; padding-top: 12px; border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); }
 .danger :deep(button) { max-width: 100%; white-space: normal; }
 </style>

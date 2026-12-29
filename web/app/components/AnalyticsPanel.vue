@@ -172,8 +172,10 @@ watch(() => [props.expanded, props.revision] as const, () => {
     disposeCharts()
   }
 }, { immediate: true })
-watch(() => props.expanded, (expanded) => {
-  if (expanded) root.value?.scrollIntoView?.({ block: 'start' })
+watch(() => props.expanded, async (expanded) => {
+  if (!expanded) return
+  await nextTick()
+  if (props.expanded) root.value?.scrollIntoView?.({ block: 'start' })
 }, { flush: 'post' })
 watch(() => [table.value, props.theme, props.view] as const, () => { void render() }, { flush: 'post' })
 watch(days, () => {

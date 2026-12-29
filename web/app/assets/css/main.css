@@ -62,9 +62,14 @@
   --prh-fail: #a91e31;
 }
 
-/* UNVERIFIED Legato variable names: confirm against the library token stylesheet. */
+/* Legato UI 1.7 theme tokens and compatibility aliases used by local controls. */
 [data-wl-theme='legato-dark'],
 [data-wl-theme='legato'] {
+  --wl-bg: var(--prh-canvas);
+  --wl-bg-raised: var(--prh-surface);
+  --wl-border: var(--prh-border);
+  --wl-text: var(--prh-text);
+  --wl-text-2: var(--prh-muted);
   --wl-color-bg: var(--prh-canvas);
   --wl-color-surface: var(--prh-surface);
   --wl-color-border: var(--prh-border);
@@ -73,6 +78,14 @@
   --wl-color-success: var(--prh-pass);
   --wl-color-warning: var(--prh-warn);
   --wl-color-danger: var(--prh-fail);
+}
+
+@media (max-width: 720px) {
+  .wl-dialog .wl-overlay-close,
+  .wl-drawer .wl-overlay-close {
+    min-width: var(--wl-control-height-lg);
+    min-height: var(--wl-control-height-lg);
+  }
 }
 
 @theme inline {
@@ -196,10 +209,12 @@
   }
 
   .prh-safe-top {
-    padding-top: env(safe-area-inset-top);
+    --prh-top: env(safe-area-inset-top, 0px);
+    padding-top: var(--prh-top);
   }
 
   .prh-safe-bottom {
-    padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+    --prh-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+    padding-bottom: var(--prh-bottom);
   }
 }

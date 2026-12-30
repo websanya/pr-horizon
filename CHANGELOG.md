@@ -8,9 +8,9 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
-- The mobile More menu closes without pulling focus back when Refresh, Scopes, Commands or Account is chosen, and it closes on Escape and when the kind or view changes.
-- Pull request rows and the detail drawer say `1 file`, `1 commit` and `1 open thread` in singular and keep plural forms for larger counts.
-- Filter bars fit at 744px and 320px viewports, and the Issues and Pull requests search placeholders are shorter.
+- The mobile More menu closes without pulling focus back when Refresh, Scopes, Commands or Account is chosen, and it closes on Escape and when the kind or view changes (#32, @websanya).
+- Pull request rows and the detail drawer say `1 file`, `1 commit` and `1 open thread` in singular and keep plural forms for larger counts (#32, @websanya).
+- Filter bars fit at 744px and 320px viewports, and the Issues and Pull requests search placeholders are shorter (#32, @websanya).
 
 ## [0.8.1] - 2026-12-30
 

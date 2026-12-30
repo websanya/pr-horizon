@@ -79,6 +79,11 @@
 - Отображаемое имя интерфейса `Horizon`, логотип `HorizonMark.vue`, локальные SVG-иллюстрации `HorizonScene.vue` в `web/public/illustrations/`, мобильная нижняя навигация при ширине `<= 767px`. Старые ссылки вида `?view=`, `?pr=`, `?issue=` и `?kind=` продолжают открывать свои очереди.
 - Технические идентификаторы `pr-horizon`, `PR_HORIZON_*`, cookie сессии и имя регистрации GitHub App в `src/http_api/manifest.rs` не менялись. Заголовок и `name`/`short_name` манифеста PWA обновлены на `Horizon`.
 
+## Сделано в v0.8.1
+
+- Контрастные палитры `horizon-cloud` (`#F7F8F7` / `#FFFFFF` / `#0A5D63`) и `horizon-night` (`#0A171E` / `#162C37` / `#82D4D7`) с двухуровневыми границами (`--prh-border` и `--prh-border-control`), разведением ролей `Maintainer` и `My PRs` / `My Issues` по тону и иконкам, компактным мобильным `Inbox` и правилами `prefers-contrast: more` / `forced-colors: active`.
+- Чистые векторные иллюстрации `horizon-cloud.svg`, `horizon-night.svg`, `horizon-cloud-clear.svg`, `horizon-night-clear.svg`, обновленный двухволновый знак `HorizonMark.vue`, `icon.svg`, `icon-maskable.svg` и пересобранные PNG-иконки PWA.
+
 ## Проверки
 
 Запускать из корня репозитория. Если путь или цель расходятся с `Makefile` или CI, верить им и исправить этот файл.

@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
-import { readFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { enableAutoUnmount, mount } from '@vue/test-utils'
@@ -10,8 +11,15 @@ import InboxPanel from '../app/components/InboxPanel.vue'
 import { parseAppearance, resolveTheme } from '../app/composables/useTheme'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
+const webRoot = resolve(testDir, '..')
 const themeInitPath = resolve(testDir, '../public/theme-init.js')
 const themeInitSource = readFileSync(themeInitPath, 'utf8')
+const mainCssPath = resolve(testDir, '../app/assets/css/main.css')
+const mainCssSource = readFileSync(mainCssPath, 'utf8')
+const illustrationsDir = resolve(testDir, '../public/illustrations')
+const iconsDir = resolve(testDir, '../public/icons')
+const componentsDir = resolve(testDir, '../app/components')
+const themesDir = resolve(testDir, '../app/assets/themes')
 
 const api = vi.hoisted(() => ({
   listPrs: vi.fn(),
@@ -138,6 +146,151 @@ async function settle(rounds = 8): Promise<void> {
   for (let i = 0; i < rounds; i += 1) await nextTick()
 }
 
+type Rgb = { r: number; g: number; b: number }
+
+function parseHex(color: string): Rgb {
+  const value = color.trim().replace(/^#/, '')
+  const full = value.length === 3
+    ? value.split('').map((channel) => channel + channel).join('')
+    : value
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) throw new Error(`Unsupported color token: ${color}`)
+  return {
+    r: Number.parseInt(full.slice(0, 2), 16),
+    g: Number.parseInt(full.slice(2, 4), 16),
+    b: Number.parseInt(full.slice(4, 6), 16),
+  }
+}
+
+function channelLuminance(channel: number): number {
+  const srgb = channel / 255
+  return srgb <= 0.04045 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4)
+}
+
+function relativeLuminance(color: string): number {
+  const { r, g, b } = parseHex(color)
+  return 0.2126 * channelLuminance(r) + 0.7152 * channelLuminance(g) + 0.0722 * channelLuminance(b)
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const a = relativeLuminance(foreground)
+  const b = relativeLuminance(background)
+  const lighter = Math.max(a, b)
+  const darker = Math.min(a, b)
+  return (lighter + 0.05) / (darker + 0.05)
+}
+
+function hueOf(color: string): number {
+  const { r, g, b } = parseHex(color)
+  const rn = r / 255
+  const gn = g / 255
+  const bn = b / 255
+  const max = Math.max(rn, gn, bn)
+  const min = Math.min(rn, gn, bn)
+  const delta = max - min
+  if (delta === 0) return 0
+  let hue: number
+  if (max === rn) hue = ((gn - bn) / delta) % 6
+  else if (max === gn) hue = (bn - rn) / delta + 2
+  else hue = (rn - gn) / delta + 4
+  const degrees = hue * 60
+  return degrees < 0 ? degrees + 360 : degrees
+}
+
+function circularHueDistance(a: string, b: string): number {
+  const delta = Math.abs(hueOf(a) - hueOf(b))
+  return delta > 180 ? 360 - delta : delta
+}
+
+function ruleBody(css: string, selector: string): string | null {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const patterns = [
+    new RegExp(`${escaped}\\s*\\{([^}]*)\\}`, 'm'),
+    new RegExp(`${escaped.replace(/"/g, "'")}\\s*\\{([^}]*)\\}`, 'm'),
+    new RegExp(`${escaped.replace(/'/g, '"')}\\s*\\{([^}]*)\\}`, 'm'),
+  ]
+  for (const pattern of patterns) {
+    const match = pattern.exec(css)
+    if (match) return match[1]!
+  }
+  return null
+}
+
+function tokenFromRule(body: string, name: string): string | null {
+  const match = new RegExp(`--${name}\\s*:\\s*([^;]+);`).exec(body)
+  if (!match) return null
+  const value = match[1]!.trim()
+  return value.startsWith('var(') ? null : value
+}
+
+function mediaBlock(css: string, condition: string): string {
+  const start = css.indexOf(`@media ${condition}`)
+  if (start === -1) throw new Error(`Missing @media ${condition} block`)
+  const open = css.indexOf('{', start)
+  let depth = 0
+  for (let index = open; index < css.length; index += 1) {
+    const char = css[index]
+    if (char === '{') depth += 1
+    else if (char === '}') {
+      depth -= 1
+      if (depth === 0) return css.slice(open + 1, index)
+    }
+  }
+  throw new Error(`Unbalanced @media ${condition} block`)
+}
+
+function themeTokens(themeName: 'horizon-cloud' | 'horizon-night'): Record<string, string> {
+  const jsonPath = resolve(themesDir, `${themeName}.json`)
+  const palette = JSON.parse(readFileSync(jsonPath, 'utf8')) as {
+    palette: Record<string, string>
+    overrides: Record<string, string>
+  }
+  const fallbacks: Record<string, string> = {
+    ...palette.palette,
+    ...palette.overrides,
+  }
+  const cssBlock = ruleBody(mainCssSource, `[data-wl-theme="${themeName}"]`)
+  if (cssBlock === null) throw new Error(`Missing [data-wl-theme="${themeName}"] block in main.css`)
+  const compiledCssSource = readFileSync(resolve(themesDir, `${themeName}.css`), 'utf8')
+
+  function token(name: string): string {
+    const fromCss = tokenFromRule(cssBlock, name) ?? tokenFromRule(compiledCssSource, name)
+    if (fromCss !== null) return fromCss
+    const fromFallback = fallbacks[name] ?? fallbacks[`--${name}`]
+    if (fromFallback !== undefined && !fromFallback.startsWith('var(')) return fromFallback
+    const paletteName: Record<string, string> = {
+      'prh-canvas': 'background',
+      'prh-surface': 'surface',
+      'prh-text': 'text',
+      'wl-text-2': 'mutedText',
+      'wl-color-text-2': 'mutedText',
+    }
+    const mapped = paletteName[name]
+    if (mapped !== undefined && palette.palette[mapped] !== undefined) return palette.palette[mapped]!
+    throw new Error(`Missing token --${name} for ${themeName}`)
+  }
+
+  return {
+    canvas: token('prh-canvas'),
+    surface: token('prh-surface'),
+    soft: token('wl-bg-soft'),
+    hover: token('wl-bg-hover'),
+    text: token('prh-text'),
+    text2: token('wl-text-2') ?? token('wl-color-text-2'),
+    incoming: token('prh-incoming'),
+    outgoing: token('prh-outgoing'),
+    borderControl: token('prh-border-control'),
+    pass: token('prh-pass'),
+    warn: token('prh-warn'),
+    fail: token('prh-fail'),
+    accentInk: token('h-accent-ink'),
+    accentFill: token('h-accent-fill'),
+    brandWave: token('h-brand-wave'),
+    onAccent: token('wl-on-accent'),
+    danger: token('wl-danger'),
+    dangerHover: token('wl-danger-hover'),
+  }
+}
+
 beforeEach(() => {
   vi.resetAllMocks()
   document.documentElement.removeAttribute('data-wl-theme')
@@ -145,7 +298,7 @@ beforeEach(() => {
   document.head.querySelectorAll('meta[name="theme-color"], meta[name="color-scheme"]').forEach((meta) => meta.remove())
   const themeColor = document.createElement('meta')
   themeColor.setAttribute('name', 'theme-color')
-  themeColor.setAttribute('content', '#F0EEE9')
+  themeColor.setAttribute('content', '#F7F8F7')
   document.head.append(themeColor)
   const colorScheme = document.createElement('meta')
   colorScheme.setAttribute('name', 'color-scheme')
@@ -214,7 +367,7 @@ describe('useTheme', () => {
     expect(theme.theme.value).toBe('horizon-cloud')
     expect(document.documentElement.dataset.wlTheme).toBe('horizon-cloud')
     expect(document.documentElement.dataset.prhAppearance).toBe('system')
-    expect(document.querySelector('meta[name="theme-color"]')!.getAttribute('content')).toBe('#F0EEE9')
+    expect(document.querySelector('meta[name="theme-color"]')!.getAttribute('content')).toBe('#F7F8F7')
     expect(document.querySelector('meta[name="color-scheme"]')!.getAttribute('content')).toBe('light dark')
 
     media.fire(true)
@@ -222,7 +375,7 @@ describe('useTheme', () => {
     expect(theme.theme.value).toBe('horizon-night')
     expect(document.documentElement.dataset.wlTheme).toBe('horizon-night')
     expect(document.documentElement.dataset.prhAppearance).toBe('system')
-    expect(document.querySelector('meta[name="theme-color"]')!.getAttribute('content')).toBe('#0E1D25')
+    expect(document.querySelector('meta[name="theme-color"]')!.getAttribute('content')).toBe('#0A171E')
     expect(document.querySelector('meta[name="color-scheme"]')!.getAttribute('content')).toBe('light dark')
   })
 
@@ -286,10 +439,11 @@ describe('useTheme', () => {
 
 describe('theme-init.js', () => {
   function runThemeInit(stored: string | null, systemDark: boolean) {
+    const themeColorSetAttribute = vi.fn()
     const documentStub = {
       documentElement: { dataset: {} as Record<string, string> },
       querySelector: vi.fn((selector: string) => {
-        if (selector === 'meta[name="theme-color"]') return { getAttribute: () => null, setAttribute: vi.fn() }
+        if (selector === 'meta[name="theme-color"]') return { getAttribute: () => null, setAttribute: themeColorSetAttribute }
         if (selector === 'meta[name="color-scheme"]') return { getAttribute: () => null, setAttribute: vi.fn() }
         return null
       }),
@@ -307,17 +461,243 @@ describe('theme-init.js', () => {
       addEventListener: windowStub.addEventListener,
       console,
     })
-    return documentStub.documentElement.dataset
+    return {
+      dataset: documentStub.documentElement.dataset,
+      themeColorSetAttribute,
+    }
+  }
+
+  function themeColorValue(run: ReturnType<typeof runThemeInit>): string | undefined {
+    const call = run.themeColorSetAttribute.mock.calls.find((args) => args[0] === 'content')
+    return call?.[1]
   }
 
   it('maps legacy stored themes to Horizon themes', () => {
-    expect(runThemeInit('legato', false)).toMatchObject({ wlTheme: 'horizon-cloud', prhAppearance: 'cloud' })
-    expect(runThemeInit('legato-dark', false)).toMatchObject({ wlTheme: 'horizon-night', prhAppearance: 'night' })
+    expect(runThemeInit('legato', false).dataset).toMatchObject({ wlTheme: 'horizon-cloud', prhAppearance: 'cloud' })
+    expect(runThemeInit('legato-dark', false).dataset).toMatchObject({ wlTheme: 'horizon-night', prhAppearance: 'night' })
   })
 
   it('falls back to the system preference when nothing is stored', () => {
-    expect(runThemeInit(null, false)).toMatchObject({ wlTheme: 'horizon-cloud', prhAppearance: 'system' })
-    expect(runThemeInit(null, true)).toMatchObject({ wlTheme: 'horizon-night', prhAppearance: 'system' })
+    expect(runThemeInit(null, false).dataset).toMatchObject({ wlTheme: 'horizon-cloud', prhAppearance: 'system' })
+    expect(runThemeInit(null, true).dataset).toMatchObject({ wlTheme: 'horizon-night', prhAppearance: 'system' })
+  })
+
+  it('writes the resolved theme-color meta token', () => {
+    expect(themeColorValue(runThemeInit('legato', false))).toBe('#F7F8F7')
+    expect(themeColorValue(runThemeInit(null, false))).toBe('#F7F8F7')
+    expect(themeColorValue(runThemeInit('legato-dark', false))).toBe('#0A171E')
+    expect(themeColorValue(runThemeInit(null, true))).toBe('#0A171E')
+  })
+})
+
+describe('HorizonScene', () => {
+  it('mounts the real component instead of the InboxPanel stub', async () => {
+    const { default: RealHorizonScene } = await vi.importActual<typeof import('../app/components/HorizonScene.vue')>(
+      '../app/components/HorizonScene.vue',
+    )
+    expect(RealHorizonScene).toBeTruthy()
+
+    const cases: Array<{ variant: 'hero' | 'clear'; dark: boolean; src: string }> = [
+      { variant: 'hero', dark: false, src: '/illustrations/horizon-cloud.svg' },
+      { variant: 'hero', dark: true, src: '/illustrations/horizon-night.svg' },
+      { variant: 'clear', dark: false, src: '/illustrations/horizon-cloud-clear.svg' },
+      { variant: 'clear', dark: true, src: '/illustrations/horizon-night-clear.svg' },
+    ]
+
+    for (const testCase of cases) {
+      const wrapper = mount(RealHorizonScene, {
+        props: { variant: testCase.variant, dark: testCase.dark },
+      })
+      const image = wrapper.get('img')
+      expect(image.attributes('src')).toBe(testCase.src)
+      expect(image.attributes('aria-hidden')).toBe('true')
+      expect(image.attributes('alt')).toBe('')
+      wrapper.unmount()
+    }
+  })
+})
+
+describe('pure SVG brand assets', () => {
+  const svgFiles = [
+    join(illustrationsDir, 'horizon-cloud.svg'),
+    join(illustrationsDir, 'horizon-night.svg'),
+    join(illustrationsDir, 'horizon-cloud-clear.svg'),
+    join(illustrationsDir, 'horizon-night-clear.svg'),
+    join(iconsDir, 'icon.svg'),
+    join(iconsDir, 'icon-maskable.svg'),
+  ]
+
+  const dependencyFreeTokens = ['<image', '<script', '<foreignObject', '@import', 'data:', 'http://', 'https://', '//']
+
+  function assertDependencyFree(source: string, label: string): void {
+    const stripped = source.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, '')
+    for (const token of dependencyFreeTokens) {
+      expect(stripped, `${label} must not contain ${token}`).not.toContain(token)
+    }
+    expect(stripped, `${label} must not contain inline event handlers`).not.toMatch(/\bon[a-z]+\s*=/i)
+  }
+
+  it.each(svgFiles)('keeps %s pure vector, small and dependency free', (filePath) => {
+    const raw = readFileSync(filePath, 'utf8')
+    expect(Buffer.byteLength(raw, 'utf8')).toBeLessThan(75_000)
+    expect(raw).toContain('<svg')
+    expect(raw.match(/<path/g)).not.toBeNull()
+    expect((raw.match(/<path/g) ?? []).length).toBeGreaterThanOrEqual(3)
+    assertDependencyFree(raw, filePath)
+  })
+
+  it('keeps HorizonMark vector only and decoratively hidden', () => {
+    const markSource = readFileSync(join(componentsDir, 'HorizonMark.vue'), 'utf8')
+    expect(markSource).toContain('aria-hidden="true"')
+    expect(markSource).toContain('class="horizon-mark"')
+    expect((markSource.match(/<path/g) ?? []).length).toBeGreaterThanOrEqual(3)
+
+    const template = /<template>([\s\S]*)<\/template>/.exec(markSource)?.[1] ?? markSource
+    const strippedTemplate = template.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, '')
+    expect(strippedTemplate, 'HorizonMark.vue template must not contain //').not.toContain('//')
+
+    const svgBlock = /<svg[\s\S]*<\/svg>/.exec(template)?.[0] ?? template
+    const strippedSvg = svgBlock.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, '')
+    for (const token of ['<image', '<script', '<foreignObject', '@import', 'data:', 'http://', 'https://']) {
+      expect(strippedSvg, `HorizonMark.vue svg must not contain ${token}`).not.toContain(token)
+    }
+    expect(strippedSvg, 'HorizonMark.vue svg must not contain inline event handlers').not.toMatch(/\bon[a-z]+\s*=/i)
+  })
+})
+
+describe('High-Clarity theme parity and WCAG 2.2 contrast', () => {
+  const gaviaBin = resolve(webRoot, 'node_modules/legato-ui/bin/gavia-theme.mjs')
+
+  it('regenerates horizon-cloud.css and horizon-night.css byte for byte', () => {
+    expect(existsSync(gaviaBin)).toBe(true)
+    for (const name of ['horizon-cloud', 'horizon-night'] as const) {
+      const jsonPath = resolve(themesDir, `${name}.json`)
+      const cssPath = resolve(themesDir, `${name}.css`)
+      expect(existsSync(jsonPath)).toBe(true)
+      expect(existsSync(cssPath)).toBe(true)
+      expect(() =>
+        execFileSync(process.execPath, [gaviaBin, '--config', jsonPath, '--output', cssPath, '--check']),
+      ).not.toThrow()
+    }
+  })
+
+  const expectations: Array<{
+    theme: 'horizon-cloud' | 'horizon-night'
+    canvas: string
+  }> = [
+    { theme: 'horizon-cloud', canvas: '#F7F8F7' },
+    { theme: 'horizon-night', canvas: '#0A171E' },
+  ]
+
+  it.each(expectations)('meets WCAG 2.2 contrast and hue separation for $theme', ({ theme, canvas }) => {
+    const tokens = themeTokens(theme)
+    expect(tokens.canvas.toUpperCase()).toBe(canvas.toUpperCase())
+
+    for (const ink of [tokens.text, tokens.text2, tokens.incoming, tokens.outgoing]) {
+      expect(contrastRatio(ink, tokens.canvas)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(ink, tokens.surface)).toBeGreaterThanOrEqual(4.5)
+    }
+
+    for (const ink of [tokens.pass, tokens.warn, tokens.fail]) {
+      expect(contrastRatio(ink, tokens.canvas)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(ink, tokens.surface)).toBeGreaterThanOrEqual(4.5)
+    }
+
+    for (const background of [tokens.canvas, tokens.surface, tokens.soft, tokens.hover]) {
+      expect(contrastRatio(tokens.borderControl, background)).toBeGreaterThanOrEqual(3.0)
+    }
+
+    expect(contrastRatio(tokens.accentInk, tokens.accentFill)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(tokens.onAccent, tokens.danger)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(tokens.onAccent, tokens.dangerHover)).toBeGreaterThanOrEqual(4.5)
+
+    for (const ink of [tokens.text, tokens.text2]) {
+      for (const background of [tokens.soft, tokens.hover]) {
+        expect(contrastRatio(ink, background)).toBeGreaterThanOrEqual(4.5)
+      }
+    }
+
+    expect(circularHueDistance(tokens.incoming, tokens.outgoing)).toBeGreaterThanOrEqual(55)
+  })
+
+  it('keeps the unthemed fallbacks aligned with the Horizon themes', () => {
+    const darkFallback = ruleBody(mainCssSource, ':root:not([data-wl-theme])')
+    expect(darkFallback).not.toBeNull()
+
+    const night = themeTokens('horizon-night')
+    expect(tokenFromRule(darkFallback!, 'prh-canvas')?.toUpperCase()).toBe(night.canvas.toUpperCase())
+    expect(tokenFromRule(darkFallback!, 'prh-surface')?.toUpperCase()).toBe(night.surface.toUpperCase())
+    expect(tokenFromRule(darkFallback!, 'prh-border-control')?.toUpperCase()).toBe(night.borderControl.toUpperCase())
+    expect(tokenFromRule(darkFallback!, 'h-brand-wave')?.toLowerCase()).toBe('#2b8a94')
+    expect(night.brandWave.toLowerCase()).toBe('#2b8a94')
+    expect(night.brandWave.toLowerCase()).not.toBe('#82d4d7')
+
+    const lightMedia = mediaBlock(mainCssSource, '(prefers-color-scheme: light)')
+    const lightFallback = ruleBody(lightMedia, ':root:not([data-wl-theme])')
+    expect(lightFallback).not.toBeNull()
+
+    const cloud = themeTokens('horizon-cloud')
+    expect(tokenFromRule(lightFallback!, 'prh-canvas')?.toUpperCase()).toBe(cloud.canvas.toUpperCase())
+    expect(tokenFromRule(lightFallback!, 'prh-surface')?.toUpperCase()).toBe(cloud.surface.toUpperCase())
+    expect(tokenFromRule(lightFallback!, 'prh-incoming')?.toUpperCase()).toBe(cloud.incoming.toUpperCase())
+  })
+
+  it('raises border control contrast under prefers-contrast: more for both themes', () => {
+    const contrastBlock = mediaBlock(mainCssSource, '(prefers-contrast: more)')
+
+    const cloudRule = ruleBody(contrastBlock, "[data-wl-theme='horizon-cloud']")
+    expect(cloudRule).not.toBeNull()
+    expect(tokenFromRule(cloudRule!, 'prh-border-control')?.toLowerCase()).toBe('#3d4d52')
+
+    const nightRule = /\[data-wl-theme='horizon-night'\],\s*:root:not\(\[data-wl-theme\]\)\s*\{([^}]*)\}/.exec(contrastBlock)
+    expect(nightRule).not.toBeNull()
+    expect(tokenFromRule(nightRule![1]!, 'prh-border-control')?.toLowerCase()).toBe('#c0d1d6')
+
+    const cloud = themeTokens('horizon-cloud')
+    const night = themeTokens('horizon-night')
+    for (const background of [cloud.canvas, cloud.surface]) {
+      expect(contrastRatio('#3D4D52', background)).toBeGreaterThanOrEqual(4.5)
+    }
+    for (const background of [night.canvas, night.surface]) {
+      expect(contrastRatio('#C0D1D6', background)).toBeGreaterThanOrEqual(4.5)
+    }
+
+    const unthemedLight = mediaBlock(contrastBlock, '(prefers-color-scheme: light)')
+    expect(unthemedLight).toContain(':root:not([data-wl-theme])')
+    const unthemedLightRule = ruleBody(unthemedLight, ':root:not([data-wl-theme])')
+    expect(unthemedLightRule).not.toBeNull()
+    expect(tokenFromRule(unthemedLightRule!, 'prh-border-control')?.toLowerCase()).toBe('#3d4d52')
+  })
+
+  it('drops text-attenuating opacity from dashboard component styles', () => {
+    const guardedSelector = /(?:^|[\s,])(?:\.muted|\.note|\.lead|\.inbox-action|dt)(?![\w-])/
+    const opacityDeclaration = /(?:^|;)\s*opacity\s*:\s*([^;}]+)/
+    const offenders: string[] = []
+
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = join(dir, entry.name)
+        if (entry.isDirectory()) walk(fullPath)
+        else if (entry.name.endsWith('.vue')) {
+          const source = readFileSync(fullPath, 'utf8')
+          const rulePattern = /([^{}]+)\{([^{}]*)\}/g
+          let match: RegExpExecArray | null
+          while ((match = rulePattern.exec(source)) !== null) {
+            const selector = match[1]!
+            if (!guardedSelector.test(selector)) continue
+            const declaration = opacityDeclaration.exec(match[2]!)
+            if (declaration === null) continue
+            const value = parseFloat(declaration[1]!.trim())
+            if (!Number.isNaN(value) && value < 1) {
+              offenders.push(`${fullPath} -> ${selector.trim()} { opacity: ${declaration[1]!.trim()} }`)
+            }
+          }
+        }
+      }
+    }
+
+    walk(componentsDir)
+    expect(offenders).toEqual([])
   })
 })
 

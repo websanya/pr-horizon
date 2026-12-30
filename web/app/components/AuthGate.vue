@@ -202,7 +202,7 @@ ul { margin: 0; padding-left: 20px; }
   min-width: 0;
   padding: 16px;
   background: var(--prh-surface, #ffffff);
-  border: 1px solid var(--prh-border, color-mix(in srgb, currentColor 22%, transparent));
+  border: 1px solid var(--prh-border);
   border-radius: 12px;
   box-shadow: 0 1px 2px rgba(14, 29, 37, 0.06), 0 10px 26px rgba(14, 29, 37, 0.1);
 }
@@ -210,13 +210,13 @@ ul { margin: 0; padding-left: 20px; }
 .stack { display: grid; gap: 8px; margin-top: auto; }
 .field, .field :deep(input) { display: block; width: 100%; box-sizing: border-box; }
 .cta { margin-top: auto; }
-.note, .lead { font-size: 13px; opacity: 0.8; }
+.note, .lead { font-size: 13px; color: var(--prh-muted); }
 code { overflow-wrap: anywhere; }
 .alert {
   padding: 8px 12px;
   background: var(--prh-surface, #ffffff);
-  border: 1px solid var(--prh-border, color-mix(in srgb, currentColor 35%, transparent));
-  border-left: 3px solid var(--prh-warn, #c2410c);
+  border: 1px solid var(--prh-border);
+  border-left: 3px solid var(--prh-warn);
   border-radius: 8px;
 }
 </style>

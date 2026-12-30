@@ -55,7 +55,7 @@ function applyToDom(mode: AppearanceMode, resolved: ThemeName): void {
   document.documentElement.dataset.prhAppearance = mode
   const metaThemeColor = document.querySelector('meta[name="theme-color"]')
   if (metaThemeColor) {
-    metaThemeColor.setAttribute('content', resolved === 'horizon-night' ? '#0E1D25' : '#F0EEE9')
+    metaThemeColor.setAttribute('content', resolved === 'horizon-night' ? '#0A171E' : '#F7F8F7')
   }
   const metaColorScheme = document.querySelector('meta[name="color-scheme"]')
   if (metaColorScheme) {

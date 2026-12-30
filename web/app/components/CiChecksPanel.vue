@@ -379,16 +379,17 @@ function attemptLabel(workflow: CiWorkflowAttemptView): string {
 .panel, .section, .workflow, .job { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--wl-space-8); min-width: 0; overflow-wrap: anywhere; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--wl-space-8); }
 h3, h4, p { margin: 0; }
+h3, h4 { font-weight: 600; }
 h3 { font-size: 14px; }
 h4 { font-size: 13px; }
 ul { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--wl-space-8); }
-.workflow, .banner { border: 1px solid var(--wl-color-border, currentColor); border-radius: var(--wl-radius-md, var(--wl-space-8)); padding: var(--wl-space-8); }
-.job + .job { border-top: 1px solid var(--wl-color-border, currentColor); padding-top: var(--wl-space-8); }
+.workflow, .banner { border: 1px solid var(--prh-border); border-radius: var(--wl-radius, 8px); padding: var(--wl-space-8); }
+.job + .job { border-top: 1px solid var(--prh-border); padding-top: var(--wl-space-8); }
 .disclosure { display: block; }
 .disclosure > * + * { margin-top: var(--wl-space-8); }
 summary { display: flex; align-items: center; gap: var(--wl-space-4); list-style: none; cursor: pointer; }
 summary::-webkit-details-marker { display: none; }
 summary::before { content: '\203A'; display: inline-block; }
 details[open] > summary::before { transform: rotate(90deg); }
-.muted { opacity: 0.72; font-size: 12px; }
+.muted { color: var(--prh-muted); font-size: 12px; }
 </style>

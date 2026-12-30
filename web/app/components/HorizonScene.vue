@@ -6,7 +6,12 @@ const props = defineProps<{
   dark: boolean
 }>()
 
-const src = computed(() => (props.dark ? '/illustrations/horizon-night.svg' : '/illustrations/horizon-cloud.svg'))
+const src = computed(() => {
+  const theme = props.dark ? 'night' : 'cloud'
+  return props.variant === 'clear'
+    ? `/illustrations/horizon-${theme}-clear.svg`
+    : `/illustrations/horizon-${theme}.svg`
+})
 </script>
 
 <template>

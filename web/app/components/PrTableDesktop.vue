@@ -173,7 +173,7 @@ function onRowClick(detail: object): void {
 </template>
 
 <style scoped>
-.pr-shell { min-width: 0; width: 100%; height: max(320px, 60dvh); }
+.pr-shell { min-width: 0; width: 100%; height: max(320px, 60dvh); background: var(--prh-surface); border-top: 1px solid var(--prh-border); }
 .cell {
   display: grid; grid-template-columns: minmax(0, 1fr); align-content: center;
   justify-items: start; gap: var(--wl-space-4); min-width: 0; white-space: nowrap;
@@ -187,14 +187,15 @@ function onRowClick(detail: object): void {
   /* Keep the focused title below the sticky column headings. */
   scroll-margin-block: var(--wl-control-height-md) var(--wl-space-12);
   display: flex; align-items: center; gap: var(--wl-space-4);
-  min-width: 0; flex: 1 1 auto;
+  min-width: 0; flex: 1 1 auto; min-height: 24px;
   background: none; border: 0; padding: 0;
-  color: inherit; font: inherit; cursor: pointer; text-align: left;
+  color: inherit; font: inherit; font-weight: 600; cursor: pointer; text-align: left;
 }
+.title:hover { text-decoration: underline; }
 .title:focus-visible { outline: 2px solid currentColor; outline-offset: -1px; }
 .truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cursor { flex-shrink: 0; color: var(--queue-color); }
 .dot { flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--queue-color, currentColor); }
-.mono { font-family: var(--prh-mono, ui-monospace, monospace); font-size: var(--wl-text-xs, 0.75rem); }
-.muted { opacity: 0.72; font-size: var(--wl-text-xs, 0.75rem); overflow: hidden; text-overflow: ellipsis; }
+.mono { font-family: var(--font-mono); font-size: var(--wl-font-small-size, 0.75rem); }
+.muted { color: var(--prh-muted); font-size: var(--wl-font-small-size, 0.75rem); overflow: hidden; text-overflow: ellipsis; }
 </style>

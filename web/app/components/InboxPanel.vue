@@ -611,6 +611,7 @@ defineExpose({
 .hero-copy h1 {
   margin: 0;
   font-size: clamp(28px, 4vw, 42px);
+  font-weight: 700;
   line-height: 1.1;
   letter-spacing: -0.03em;
 }
@@ -664,7 +665,7 @@ defineExpose({
 
 .tab-button.active {
   color: var(--prh-incoming);
-  font-weight: 800;
+  font-weight: 700;
 }
 
 .tab-button.active::after {
@@ -682,7 +683,7 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  border: 1px solid var(--prh-border);
+  border: 1px solid var(--prh-border-control);
   border-radius: 999px;
   background: var(--prh-surface);
   color: inherit;
@@ -705,7 +706,7 @@ defineExpose({
   background: var(--h-accent-fill);
   color: var(--h-accent-ink);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 700;
 }
 
 .filter-bar {
@@ -722,6 +723,10 @@ defineExpose({
   list-style: none;
   margin: 18px 0 0;
   padding: 0;
+  background: var(--prh-surface);
+  border: 1px solid var(--prh-border);
+  border-radius: 12px;
+  overflow: hidden;
 }
 
 .inbox-item {
@@ -731,6 +736,10 @@ defineExpose({
   align-items: center;
   border-bottom: 1px solid var(--prh-border);
   padding: 6px;
+}
+
+.inbox-item:last-child {
+  border-bottom: 0;
 }
 
 .inbox-row {
@@ -768,7 +777,7 @@ defineExpose({
   border-radius: 999px;
   color: #ffffff;
   font-size: 13px;
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: 0.04em;
 }
 
@@ -789,7 +798,7 @@ defineExpose({
 .inbox-title {
   overflow: hidden;
   color: var(--prh-text);
-  font-weight: 750;
+  font-weight: 700;
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -810,9 +819,10 @@ defineExpose({
   padding: 1px 5px;
   border: 1px solid var(--prh-border);
   border-radius: 5px;
+  background: var(--wl-bg-soft);
   color: var(--prh-muted);
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: 0.03em;
 }
 
@@ -821,7 +831,7 @@ defineExpose({
   gap: 6px;
   align-items: center;
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .inbox-reason.danger { color: var(--prh-fail); }
@@ -840,14 +850,12 @@ defineExpose({
 .inbox-action {
   color: var(--prh-incoming);
   font-size: 13px;
-  font-weight: 750;
-  opacity: 0;
-  transition: opacity 120ms ease;
+  font-weight: 700;
 }
 
 .inbox-row:hover .inbox-action,
 .inbox-row:focus-visible .inbox-action {
-  opacity: 1;
+  text-decoration: underline;
 }
 
 .inbox-age {
@@ -883,29 +891,42 @@ defineExpose({
 
 @media (max-width: 767px) {
   .inbox-panel {
-    padding: 24px 16px 36px;
+    padding: 14px 14px 36px;
   }
 
   .inbox-hero {
-    flex-direction: column-reverse;
-    align-items: stretch;
-    gap: 18px;
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 0 14px;
+  }
+
+  .hero-copy h1 {
+    font-size: clamp(22px, 5.5vw, 28px);
+  }
+
+  .hero-subtitle {
+    margin-top: 6px;
+    font-size: 13px;
   }
 
   .hero-scene {
-    flex: none;
-    align-self: flex-end;
-    width: min(260px, 100%);
+    flex: 0 0 min(124px, 34%);
+    width: auto;
+    align-self: center;
   }
 
   .inbox-subbar {
-    align-items: flex-start;
-    flex-direction: column;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
   }
 
   .filter-toggle {
-    align-self: flex-start;
-    margin-bottom: 12px;
+    margin-bottom: 0;
+    align-self: center;
   }
 
   .filter-bar {
@@ -934,11 +955,6 @@ defineExpose({
 }
 
 @media (max-width: 480px) {
-  .tab-group {
-    width: 100%;
-    justify-content: space-between;
-  }
-
   .inbox-row {
     gap: 10px;
     padding: 8px;
@@ -947,6 +963,16 @@ defineExpose({
   .avatar {
     width: 36px;
     height: 36px;
+  }
+}
+
+@media (forced-colors: active) {
+  .tab-button.active {
+    color: Highlight;
+  }
+
+  .tab-button.active::after {
+    background: Highlight;
   }
 }
 </style>

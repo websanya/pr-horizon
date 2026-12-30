@@ -34,8 +34,16 @@
   font-display: swap;
 }
 
+/* Map the meta color-scheme hint back to the CSS property for UAs that honour it. */
+:root:has(> head > meta[name='color-scheme'][content='dark']) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name='color-scheme'][content='light']) {
+  color-scheme: light;
+}
+
 /* BRAND.md tokens. Unlayered so they win over library layers. */
-:root,
 [data-wl-theme='legato-dark'] {
   color-scheme: dark;
   --prh-canvas: #10141c;
@@ -65,83 +73,78 @@
 }
 
 /* Horizon default theme. Same tokens as horizon-night, applied when no theme attribute is set. */
-:root {
+:root:not([data-wl-theme]) {
   color-scheme: light dark;
-  --prh-canvas: #0e1d25;
-  --prh-surface: #172b35;
-  --prh-border: #2d444e;
-  --prh-text: #f0eee9;
-  --prh-muted: #acc0c6;
-  --prh-incoming: #85ced1;
-  --prh-outgoing: #9fd8cb;
-  --prh-pass: #8edaba;
-  --prh-warn: #f7c86c;
-  --prh-fail: #ff9f8d;
-  --h-brand-wave: #85ced1;
-  --h-accent-fill: #85ced1;
-  --h-accent-ink: #0b3439;
-}
-
-/* Map the meta color-scheme hint back to the CSS property for UAs that honour it. */
-:root:has(> head > meta[name='color-scheme'][content='dark']) {
-  color-scheme: dark;
-}
-
-:root:has(> head > meta[name='color-scheme'][content='light']) {
-  color-scheme: light;
+  --prh-canvas: #0a171e;
+  --prh-surface: #162c37;
+  --prh-border: #334f5c;
+  --prh-border-control: #78939e;
+  --prh-text: #f3f1ec;
+  --prh-muted: #c0d1d6;
+  --prh-incoming: #82d4d7;
+  --prh-outgoing: #c9b8ff;
+  --prh-pass: #92e2be;
+  --prh-warn: #f9ce75;
+  --prh-fail: #ffa899;
+  --h-brand-wave: #2b8a94;
+  --h-accent-fill: #82d4d7;
+  --h-accent-ink: #082429;
 }
 
 /* Optional light fallback when no theme attribute is set and the OS prefers light. */
 @media (prefers-color-scheme: light) {
   :root:not([data-wl-theme]) {
-    --prh-canvas: #f0eee9;
-    --prh-surface: #fffefa;
-    --prh-border: #d7dad4;
-    --prh-text: #152e33;
-    --prh-muted: #526268;
-    --prh-incoming: #0d6b70;
-    --prh-outgoing: #205361;
-    --prh-pass: #19664e;
-    --prh-warn: #8a4f07;
-    --prh-fail: #ab392a;
-    --h-brand-wave: #087179;
-    --h-accent-fill: #85ced1;
-    --h-accent-ink: #0b3439;
+    --prh-canvas: #f7f8f7;
+    --prh-surface: #ffffff;
+    --prh-border: #dce2e2;
+    --prh-border-control: #647377;
+    --prh-text: #11272c;
+    --prh-muted: #3d4d52;
+    --prh-incoming: #0a5d63;
+    --prh-outgoing: #563ea1;
+    --prh-pass: #145a41;
+    --prh-warn: #784305;
+    --prh-fail: #9e2a20;
+    --h-brand-wave: #0a5d63;
+    --h-accent-fill: #0a5d63;
+    --h-accent-ink: #ffffff;
   }
 }
 
 [data-wl-theme='horizon-night'] {
   color-scheme: dark;
-  --prh-canvas: #0e1d25;
-  --prh-surface: #172b35;
-  --prh-border: #2d444e;
-  --prh-text: #f0eee9;
-  --prh-muted: #acc0c6;
-  --prh-incoming: #85ced1;
-  --prh-outgoing: #9fd8cb;
-  --prh-pass: #8edaba;
-  --prh-warn: #f7c86c;
-  --prh-fail: #ff9f8d;
-  --h-brand-wave: #85ced1;
-  --h-accent-fill: #85ced1;
-  --h-accent-ink: #0b3439;
+  --prh-canvas: #0a171e;
+  --prh-surface: #162c37;
+  --prh-border: #334f5c;
+  --prh-border-control: #78939e;
+  --prh-text: #f3f1ec;
+  --prh-muted: #c0d1d6;
+  --prh-incoming: #82d4d7;
+  --prh-outgoing: #c9b8ff;
+  --prh-pass: #92e2be;
+  --prh-warn: #f9ce75;
+  --prh-fail: #ffa899;
+  --h-brand-wave: #2b8a94;
+  --h-accent-fill: #82d4d7;
+  --h-accent-ink: #082429;
 }
 
 [data-wl-theme='horizon-cloud'] {
   color-scheme: light;
-  --prh-canvas: #f0eee9;
-  --prh-surface: #fffefa;
-  --prh-border: #d7dad4;
-  --prh-text: #152e33;
-  --prh-muted: #526268;
-  --prh-incoming: #0d6b70;
-  --prh-outgoing: #205361;
-  --prh-pass: #19664e;
-  --prh-warn: #8a4f07;
-  --prh-fail: #ab392a;
-  --h-brand-wave: #087179;
-  --h-accent-fill: #85ced1;
-  --h-accent-ink: #0b3439;
+  --prh-canvas: #f7f8f7;
+  --prh-surface: #ffffff;
+  --prh-border: #dce2e2;
+  --prh-border-control: #647377;
+  --prh-text: #11272c;
+  --prh-muted: #3d4d52;
+  --prh-incoming: #0a5d63;
+  --prh-outgoing: #563ea1;
+  --prh-pass: #145a41;
+  --prh-warn: #784305;
+  --prh-fail: #9e2a20;
+  --h-brand-wave: #0a5d63;
+  --h-accent-fill: #0a5d63;
+  --h-accent-ink: #ffffff;
 }
 
 /* Legato UI 1.7 theme tokens and compatibility aliases used by local controls.
@@ -168,7 +171,66 @@
    scrollbar color never animates during theme switches. */
 [data-wl-theme='horizon-cloud'],
 [data-wl-theme='horizon-night'] {
-  scrollbar-color: var(--prh-border) var(--prh-canvas);
+  scrollbar-color: var(--prh-border-control) var(--prh-canvas);
+}
+
+/* High-clarity reinforcement for users who ask for more contrast. */
+@media (prefers-contrast: more) {
+  [data-wl-theme='horizon-cloud'] {
+    --prh-muted: var(--prh-text);
+    --prh-border-control: #3d4d52;
+    --prh-border: var(--prh-border-control);
+    scrollbar-color: var(--prh-text) var(--prh-canvas);
+  }
+
+  [data-wl-theme='horizon-night'],
+  :root:not([data-wl-theme]) {
+    --prh-muted: var(--prh-text);
+    --prh-border-control: #c0d1d6;
+    --prh-border: var(--prh-border-control);
+    scrollbar-color: var(--prh-text) var(--prh-canvas);
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root:not([data-wl-theme]) {
+      --prh-muted: var(--prh-text);
+      --prh-border-control: #3d4d52;
+      --prh-border: var(--prh-border-control);
+      scrollbar-color: var(--prh-text) var(--prh-canvas);
+    }
+  }
+
+  :focus-visible {
+    outline-width: 3px;
+  }
+}
+
+/* Forced colors mode maps stateful surfaces and controls to system colors. */
+@media (forced-colors: active) {
+  :root,
+  body {
+    scrollbar-color: auto;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight;
+  }
+
+  .wl-segmented__item.is-active,
+  .wl-segmented__item[aria-pressed='true'] {
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  .wl-btn,
+  .wl-input,
+  .wl-select {
+    border-color: ButtonText;
+  }
+
+  .avatar {
+    border: 1px solid CanvasText;
+  }
 }
 
 @media (max-width: 720px) {
@@ -252,7 +314,7 @@
     padding: 0.5rem 0.75rem;
     background: var(--prh-surface);
     color: var(--prh-text);
-    border: 1px solid var(--prh-border);
+    border: 2px solid var(--prh-border-control);
     border-radius: 6px;
     transform: translateY(-200%);
   }
@@ -284,7 +346,7 @@
 
   .prh-table tbody tr:hover,
   .prh-table tbody tr:focus-within {
-    background: color-mix(in srgb, var(--prh-text) 5%, var(--prh-surface));
+    background: var(--wl-bg-hover);
   }
 
   .prh-role-incoming {
@@ -293,6 +355,46 @@
 
   .prh-role-outgoing {
     color: var(--prh-outgoing);
+  }
+
+  /* Horizon high-clarity overrides for Legato UI controls. Scoped to the
+     Horizon themes only, no !important, so the library cascade stays intact. */
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-btn:where(:not(.wl-btn--primary, .wl-btn--danger, .wl-btn--danger-quiet, .wl-btn--ghost, .wl-btn--link, .wl-btn--soft, .wl-btn--soft-danger, [data-tone]:not([data-tone='neutral']))) {
+    background: var(--prh-surface);
+    border-color: var(--prh-border-control);
+  }
+
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-btn:where(:not(.wl-btn--primary, .wl-btn--danger, .wl-btn--danger-quiet, .wl-btn--ghost, .wl-btn--link, .wl-btn--soft, .wl-btn--soft-danger, [data-tone]:not([data-tone='neutral']))):hover {
+    border-color: var(--prh-muted);
+  }
+
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-input:where(:not(:focus, :focus-within, .is-open, [aria-expanded='true'], .is-invalid, [aria-invalid='true'], :disabled, .is-disabled)),
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-select:where(:not(:focus, :focus-within, .is-open, [aria-expanded='true'], .is-invalid, [aria-invalid='true'], :disabled, .is-disabled)) {
+    background: var(--prh-surface);
+    border-color: var(--prh-border-control);
+  }
+
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-input:where(:not(:focus, :focus-within, .is-open, [aria-expanded='true'], .is-invalid, [aria-invalid='true'], :disabled, .is-disabled)):hover,
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-select:where(:not(:focus, :focus-within, .is-open, [aria-expanded='true'], .is-invalid, [aria-invalid='true'], :disabled, .is-disabled)):hover {
+    border-color: var(--prh-muted);
+  }
+
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-segmented__item.is-active,
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-segmented__item[aria-pressed='true'],
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-segmented__indicator {
+    background: var(--prh-surface);
+    box-shadow: inset 0 0 0 1px var(--prh-border-control), var(--wl-segmented-shadow);
+  }
+
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-dialog,
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-drawer {
+    background: var(--prh-surface);
+    border: 1px solid var(--prh-border);
+  }
+
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-dialog__content,
+  :is([data-wl-theme='horizon-cloud'], [data-wl-theme='horizon-night'], :root:not([data-wl-theme])) .wl-drawer__content {
+    color: var(--prh-text);
   }
 }
 

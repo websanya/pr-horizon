@@ -132,17 +132,17 @@ onMounted(() => { void load() })
 </template>
 
 <style scoped>
-.sync { display: grid; gap: var(--wl-space-8); min-width: 0; padding-top: var(--wl-space-12); border-top: 1px solid var(--wl-color-border, var(--prh-border)); }
+.sync { display: grid; gap: var(--wl-space-8); min-width: 0; padding-top: var(--wl-space-12); border-top: 1px solid var(--prh-border); }
 h3, p { margin: 0; }
 fieldset { min-width: 0; margin: 0; display: flex; flex-wrap: wrap; gap: var(--wl-space-12); padding: 0; border: 0; }
 fieldset label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--wl-space-8); }
 .interval { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--wl-space-4) var(--wl-space-12); }
 .interval label { grid-row: 1; }
-.interval input { min-width: 0; width: 100%; box-sizing: border-box; padding: var(--wl-space-8); background: var(--wl-color-surface, var(--prh-surface)); color: var(--wl-color-text, var(--prh-text)); border: 1px solid var(--wl-color-border, var(--prh-border)); border-radius: var(--wl-radius-md, 8px); }
+.interval input { min-width: 0; width: 100%; box-sizing: border-box; padding: var(--wl-space-8); background: var(--prh-surface); color: var(--prh-text); border: 1px solid var(--prh-border-control); border-radius: var(--wl-radius, 8px); }
 dl { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: var(--wl-space-4) var(--wl-space-12); margin: 0; }
-dt { opacity: 0.75; }
+dt { color: var(--prh-muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
-.overview { padding: var(--wl-space-8); background: var(--wl-color-surface, var(--prh-surface)); border: 1px solid var(--wl-color-border, var(--prh-border)); border-radius: var(--wl-radius-md, 8px); }
+.overview { padding: var(--wl-space-8); background: var(--wl-bg-soft); border: 1px solid var(--prh-border); border-radius: var(--wl-radius, 8px); }
 summary { cursor: pointer; }
 details dl, details p { margin-top: var(--wl-space-8); }
 </style>

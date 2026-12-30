@@ -140,7 +140,24 @@ const rate = computed<string | null>(() => {
         :aria-pressed="view === tab.key"
         @click="emit('update:view', tab.key)"
       >
-        <span>{{ roleLabel(tab.key) }}</span>
+        <span class="role-head">
+          <svg
+            class="role-icon"
+            viewBox="0 0 24 24"
+            width="14"
+            height="14"
+            aria-hidden="true"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path v-if="tab.key === 'maintainer'" d="M12 3v10m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+            <path v-else d="M7 17 17 7m0 0H9m8 0v8" />
+          </svg>
+          <span>{{ roleLabel(tab.key) }}</span>
+        </span>
         <small v-if="kind === 'issues'">{{ issueCount(tab.key) }} open</small>
         <small v-else>{{ openCount(tab.key) }} open · {{ counts[tab.key]?.needs_attention ?? '?' }} to triage</small>
       </button>
@@ -273,7 +290,7 @@ const rate = computed<string | null>(() => {
   border: 0;
   cursor: pointer;
 }
-.tab:focus-visible { outline: 2px solid var(--prh-incoming, #087179); outline-offset: -2px; border-radius: 999px; }
+.tab:focus-visible { outline: 2px solid var(--wl-focus-color, var(--prh-incoming)); outline-offset: -2px; border-radius: 999px; }
 .tab.active { font-weight: 700; }
 
 .tabs-kind {
@@ -285,8 +302,8 @@ const rate = computed<string | null>(() => {
 }
 .tabs-kind .tab { justify-content: center; gap: 6px; white-space: nowrap; color: var(--prh-muted); border-radius: 999px; }
 .tabs-kind .tab:hover { color: var(--prh-text); }
-.tabs-kind .tab.active { background: var(--h-accent-fill, #85ced1); color: var(--h-accent-ink, #0b3439); }
-.tabs-kind .tab.active:focus-visible { outline-color: var(--h-accent-ink, #0b3439); }
+.tabs-kind .tab.active { background: var(--h-accent-fill); color: var(--h-accent-ink); }
+.tabs-kind .tab.active:focus-visible { outline-color: var(--h-accent-ink); }
 
 .badge {
   display: inline-flex;
@@ -299,19 +316,21 @@ const rate = computed<string | null>(() => {
   font-weight: 700;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  color: var(--h-accent-ink, #0b3439);
-  background: var(--h-accent-fill, #85ced1);
+  color: var(--h-accent-ink);
+  background: var(--h-accent-fill);
   border-radius: 999px;
 }
 .tabs-kind .tab.active .badge {
-  color: var(--h-accent-ink, #0b3439);
-  background: color-mix(in srgb, var(--h-accent-ink, #0b3439) 20%, transparent);
+  background: var(--h-accent-ink, #082429);
+  color: var(--h-accent-fill, #82d4d7);
 }
 
-.tabs-role .tab { flex-direction: column; align-items: flex-start; border-bottom: 2px solid transparent; }
+.tabs-role .tab { flex-direction: column; align-items: flex-start; border-bottom: 2px solid transparent; color: var(--prh-muted); }
 .tabs-role .tab-maintainer { --role: var(--prh-incoming); }
 .tabs-role .tab-mine { --role: var(--prh-outgoing); }
-.tabs-role .tab.active { color: var(--role); border-color: var(--role); }
+.tabs-role .tab.active { color: var(--prh-text); border-bottom-width: 3px; border-color: var(--role); }
+.role-head { display: inline-flex; align-items: center; gap: 5px; }
+.role-icon { color: var(--role); flex: none; }
 .tabs-role small { font-size: var(--wl-font-small-size); font-weight: 400; font-variant-numeric: tabular-nums; color: var(--prh-muted); }
 
 .status, .actions { flex-wrap: wrap; gap: var(--wl-space-8); margin-left: auto; font-size: var(--wl-font-label-size); }
@@ -349,11 +368,11 @@ const rate = computed<string | null>(() => {
 .bottom-nav-icon { display: flex; align-items: center; justify-content: center; }
 .bottom-nav-icon svg { display: block; }
 .bottom-nav-label { display: inline-flex; align-items: center; gap: 4px; }
-.bottom-nav-item:focus-visible { outline: 2px solid var(--prh-incoming, #087179); outline-offset: -3px; }
+.bottom-nav-item:focus-visible { outline: 2px solid var(--wl-focus-color, var(--prh-incoming)); outline-offset: -3px; }
 .bottom-nav-item.active {
   font-weight: 700;
-  color: var(--prh-incoming, #0d6b70);
-  background: color-mix(in srgb, var(--h-accent-fill, #85ced1) 18%, transparent);
+  color: var(--prh-incoming);
+  background: color-mix(in srgb, var(--h-accent-fill) 14%, transparent);
 }
 .bottom-nav-item.active::before {
   content: "";
@@ -364,7 +383,7 @@ const rate = computed<string | null>(() => {
   height: 3px;
   margin-left: -17px;
   border-radius: 0 0 3px 3px;
-  background: var(--h-accent-fill, #85ced1);
+  background: var(--h-accent-fill);
 }
 
 .sr-only { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
@@ -402,14 +421,43 @@ const rate = computed<string | null>(() => {
   .status { flex: 1 1 100%; justify-content: space-between; }
   .actions { width: 100%; margin-left: 0; }
   .actions-summary { margin-left: auto; }
-  .tabs-kind { margin-left: auto; }
   .status { margin-left: 0; font-size: var(--wl-font-small-size); }
   .actions-summary {
     display: inline-flex; align-items: center; padding: var(--wl-space-4) var(--wl-space-12);
-    cursor: pointer; background: none; color: inherit;
-    border: 1px solid var(--prh-border); border-radius: var(--wl-radius);
+    cursor: pointer; background: var(--prh-surface); color: inherit;
+    border: 1px solid var(--prh-border-control); border-radius: var(--wl-radius);
   }
   .actions-more > .actions-inner { display: none; }
   .actions-more.expanded > .actions-inner { display: flex; flex-wrap: wrap; gap: var(--wl-space-8); }
+}
+
+@media (prefers-contrast: more) {
+  .tab:focus-visible,
+  .bottom-nav-item:focus-visible {
+    outline-width: 3px;
+  }
+}
+
+@media (forced-colors: active) {
+  .tabs-kind .tab.active,
+  .bottom-nav-item.active {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+
+  .tabs-kind .tab.active .badge {
+    background: HighlightText;
+    color: Highlight;
+  }
+
+  .bottom-nav-item.active::before {
+    background: Highlight;
+  }
+
+  .tabs-role .tab.active {
+    color: Highlight;
+    border-bottom-color: Highlight;
+  }
 }
 </style>

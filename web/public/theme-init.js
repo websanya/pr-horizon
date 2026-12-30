@@ -33,7 +33,7 @@
   function syncMeta() {
     var themeColor = document.querySelector('meta[name="theme-color"]')
     if (themeColor) {
-      themeColor.setAttribute('content', theme === 'horizon-night' ? '#0E1D25' : '#F0EEE9')
+      themeColor.setAttribute('content', theme === 'horizon-night' ? '#0A171E' : '#F7F8F7')
     }
 
     var colorScheme = document.querySelector('meta[name="color-scheme"]')

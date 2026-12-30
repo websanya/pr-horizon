@@ -80,11 +80,11 @@ function openParent(edge: DependencyEdgeItem): void {
 .graph { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr); gap: 8px; align-items: center; margin-bottom: 10px; }
 h4 { margin: 0 0 6px; font-size: 12px; }
 ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
-.node { display: grid; gap: 4px; justify-items: start; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 8px; padding: 8px; overflow-wrap: anywhere; }
+.node { display: grid; gap: 4px; justify-items: start; border: 1px solid var(--prh-border-control); background: var(--prh-surface); border-radius: 8px; padding: 8px; overflow-wrap: anywhere; }
 .unverified { border-style: dashed; }
 .current { border-width: 2px; border-color: currentColor; font-weight: 600; }
 button { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; text-decoration: underline; cursor: pointer; }
-.muted { opacity: 0.72; font-size: 12px; }
+.muted { color: var(--prh-muted); font-size: 12px; }
 .arrow { justify-self: center; }
 @media (max-width: 639px) {
   .graph { grid-template-columns: minmax(0, 1fr); }

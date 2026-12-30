@@ -25,7 +25,7 @@ export default defineNuxtConfig({
         { name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' },
         { name: 'description', content: 'Self-hosted pull request dashboard for maintainers and contributors.' },
         { name: 'color-scheme', content: 'light dark', tagPriority: 'critical' },
-        { name: 'theme-color', content: '#0E1D25', tagPriority: 'critical' },
+        { name: 'theme-color', content: '#0A171E', tagPriority: 'critical' },
         { name: 'referrer', content: 'no-referrer' },
       ],
       link: [
@@ -76,8 +76,8 @@ export default defineNuxtConfig({
       start_url: '/',
       scope: '/',
       display: 'standalone',
-      background_color: '#0E1D25',
-      theme_color: '#0E1D25',
+      background_color: '#0A171E',
+      theme_color: '#0A171E',
       icons: [
         { src: '/icons/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
         { src: '/icons/icon-maskable.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'maskable' },

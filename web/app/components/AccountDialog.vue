@@ -144,7 +144,7 @@ function when(value: string | null | undefined): string {
 <style scoped>
 .account { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; box-sizing: border-box; width: min(440px, 82vw); max-width: 100%; font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
 dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; }
-dt { opacity: 0.75; }
+dt { color: var(--prh-muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
 p { margin: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 ul { margin: 4px 0 0; padding-left: 20px; }
@@ -155,6 +155,6 @@ ul { margin: 4px 0 0; padding-left: 20px; }
 .appearance :deep(.wl-segmented__item) { flex: 1; justify-content: center; }
 .details > :not(summary) { margin-top: var(--wl-space-8); }
 summary { cursor: pointer; }
-.danger { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; justify-items: start; min-width: 0; padding-top: 12px; border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); }
+.danger { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; justify-items: start; min-width: 0; padding-top: 12px; border-top: 1px solid var(--prh-border); }
 .danger :deep(button) { max-width: 100%; white-space: normal; }
 </style>

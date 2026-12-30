@@ -138,7 +138,7 @@ const ARCHIVED: UiMeta = { label: 'Archived', icon: 'lucide:archive', tone: 'war
 <style scoped>
 .mode { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--wl-space-8); padding-bottom: var(--wl-space-12); }
 ul { list-style: none; margin: 0; padding: 0; }
-li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent); }
+li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--prh-border); }
 .controls { display: flex; gap: 8px; margin-left: auto; }
-.muted { opacity: 0.72; font-size: 12px; }
+.muted { color: var(--prh-muted); font-size: 12px; }
 </style>

@@ -334,12 +334,13 @@ function snoozeFor(hours: number): void {
 
 <style scoped>
 .body { display: grid; gap: var(--wl-space-12); min-width: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+h2, h3 { font-weight: 600; }
 h2 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
 h3 { font-size: 14px; margin: 14px 0 6px; }
 .row, li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
-.banner { border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 8px; padding: 10px; }
-.muted { opacity: 0.72; font-size: 12px; }
+.banner { border: 1px solid var(--prh-border); background: var(--wl-bg-soft); border-radius: 8px; padding: 10px; }
+.muted { color: var(--prh-muted); font-size: 12px; }
 .excerpt { flex-basis: 100%; margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .initials { display: inline-grid; place-items: center; width: 24px; height: 24px; border: 1px solid currentColor; border-radius: 50%; font-size: 10px; }
 :deep(.wl-tabs__list) { flex-wrap: wrap; row-gap: var(--wl-space-4); }

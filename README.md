@@ -8,7 +8,7 @@ PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use M
 
 ## Status
 
-Version `v0.8.0` opens the dashboard on a unified `Inbox` view, adds the `horizon-cloud` and `horizon-night` themes with a `Light`/`Dark`/`System` appearance selector, and shows the `Horizon` display name. The `pr-horizon` package name, the binary name and the `PR_HORIZON_*` environment identifiers stay unchanged. The license is MIT.
+Version `v0.8.1` raises contrast across the near-white `horizon-cloud` and dark `horizon-night` themes with two-tier control borders, role hue and icon separation, `prefers-contrast: more` and `forced-colors: active` support, and pure vector brand icons and scene illustrations. It keeps the unified `Inbox` view and the `Horizon` display name. The `pr-horizon` package name, the binary name and the `PR_HORIZON_*` identifiers stay unchanged. The license is MIT.
 
 ## What works now
 
@@ -124,7 +124,7 @@ If a repository disappears from a complete discovery, its data becomes unavailab
 
 Use **Views** to save filters for pull requests or issues. Press `j` or `k` to move between rows, `Enter` to open the focused row and `Escape` to close the details.
 
-If you have an older version open, refresh the tab to load `v0.7.2` and enable automatic updates. The dashboard checks for a new build when it reconnects, when you return to the tab and once a minute while the tab is visible. After a deployment, it waits for a pause in activity with no open dialogs or pending edits, then reloads the page automatically.
+If your open tab runs a version older than `v0.7.2`, refresh it once to enable automatic updates. The dashboard checks for a new build when it reconnects, when you return to the tab and once a minute while the tab is visible. After a deployment, it waits for a pause in activity with no open dialogs or pending edits, then reloads the page automatically.
 
 The URL keeps your filters. PR Horizon fetches the previously loaded pages again, up to 5,000 rows, and returns to the same pull request or issue. If that row has left the queue, the dashboard uses the previous scroll position. Keyboard navigation resumes from the focused row.
 

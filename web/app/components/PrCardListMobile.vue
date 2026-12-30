@@ -45,7 +45,7 @@ const DUAL: UiMeta = { label: 'Both roles', icon: 'lucide:users', tone: 'accent'
 .row:focus-visible { outline: 2px solid currentColor; outline-offset: -1px; }
 .line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--wl-space-4) var(--wl-space-8); min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
 .title { font-size: 14px; font-weight: 600; }
-.mono { font-family: var(--prh-mono, ui-monospace, monospace); overflow-wrap: anywhere; }
+.mono { font-family: var(--font-mono); overflow-wrap: anywhere; }
 .author { color: var(--prh-muted); }
 .chip { padding: 1px 6px; border: 1px solid var(--prh-border); border-radius: var(--wl-radius-full); font-size: 11px; white-space: nowrap; }
 .action { overflow-wrap: anywhere; }

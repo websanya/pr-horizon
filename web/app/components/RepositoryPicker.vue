@@ -172,26 +172,29 @@ defineExpose({ refresh: () => load() })
 .bulk { display: flex; flex-wrap: wrap; align-items: center; gap: var(--wl-space-8); }
 .list { display: grid; gap: var(--wl-space-8); list-style: none; margin: 0; padding: 0; max-height: min(35dvh, calc(5 * var(--wl-space-64))); overflow-y: auto; overflow-wrap: anywhere; }
 .search { display: grid; gap: var(--wl-space-8); min-width: 0; }
-.search > label { font-size: var(--wl-text-sm, 0.875rem); color: var(--wl-color-text-muted, var(--prh-muted)); }
+.search > label { font-size: var(--wl-font-label-size, 0.8125rem); color: var(--prh-muted); }
 .search > input {
   box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px;
   padding: var(--wl-space-8) var(--wl-space-12);
-  background: var(--wl-color-surface, var(--prh-surface));
-  color: var(--wl-color-text, var(--prh-text));
-  border: 1px solid var(--wl-color-border, var(--prh-border));
-  border-radius: var(--wl-radius-md, 8px);
+  background: var(--prh-surface);
+  color: var(--prh-text);
+  border: 1px solid var(--prh-border-control);
+  border-radius: var(--wl-radius, 8px);
   font: inherit;
 }
-.search > input::placeholder { color: var(--wl-color-text-muted, var(--prh-muted)); }
+.search > input::placeholder { color: var(--prh-muted); opacity: 1; }
 .search > input:focus-visible {
   outline: 2px solid var(--prh-incoming);
   outline-offset: 1px;
-  border-color: var(--wl-color-focus, var(--prh-incoming));
+  border-color: var(--wl-focus-color, var(--prh-incoming));
 }
-.current-mode { display: flex; align-items: center; flex-wrap: wrap; gap: var(--wl-space-8); font-size: var(--wl-text-sm, 0.875rem); color: var(--wl-color-text-muted, var(--prh-muted)); }
+.current-mode { display: flex; align-items: center; flex-wrap: wrap; gap: var(--wl-space-8); font-size: var(--wl-font-label-size, 0.8125rem); color: var(--prh-muted); }
 label:has(> input[type='radio']) { display: flex; align-items: center; gap: var(--wl-space-8); min-height: 44px; }
 .list > li > label { display: flex; align-items: center; gap: var(--wl-space-8); min-height: 44px; }
 @media (min-width: 960px) {
   .repos { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (prefers-contrast: more) {
+  .search > input:focus-visible { outline-width: 3px; }
 }
 </style>

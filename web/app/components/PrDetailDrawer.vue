@@ -197,7 +197,7 @@ function snoozeFor(hours: number): void {
       <WlTabs v-model="tab" :items="tabs">
         <template #panel="{ item }">
           <div v-if="item.key === 'summary'">
-            <p>+{{ pr.additions }} / -{{ pr.deletions }} in {{ pr.changed_files }} files, {{ pr.commits }} commits</p>
+            <p>+{{ pr.additions }} / -{{ pr.deletions }} in {{ pr.changed_files }} {{ pr.changed_files === 1 ? 'file' : 'files' }}, {{ pr.commits }} {{ pr.commits === 1 ? 'commit' : 'commits' }}</p>
             <p>
               Base <code>{{ pr.repo_full_name }}:{{ pr.base_ref }}</code> at <code>{{ shortSha(detail.base_sha) }}</code><br>
               Head <code>{{ pr.head_repo_full_name ?? 'repository unavailable' }}:{{ pr.head_ref }}</code>

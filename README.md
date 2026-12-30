@@ -8,7 +8,7 @@ PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use M
 
 ## Status
 
-Version `v0.8.1` raises contrast across the near-white `horizon-cloud` and dark `horizon-night` themes with two-tier control borders, role hue and icon separation, `prefers-contrast: more` and `forced-colors: active` support, and pure vector brand icons and scene illustrations. It keeps the unified `Inbox` view and the `Horizon` display name. The `pr-horizon` package name, the binary name and the `PR_HORIZON_*` identifiers stay unchanged. The license is MIT.
+Version `v0.8.2` keeps the contrast themes, vector brand icons and unified `Inbox` from `v0.8.1`. It fixes the mobile More menu focus behavior, adds singular and plural grammar for files, commits and open threads, and tightens filter bar sizing and search placeholders. It keeps the `Horizon` display name. The `pr-horizon` package name, the binary name and the `PR_HORIZON_*` identifiers stay unchanged. The license is MIT.
 
 ## What works now
 

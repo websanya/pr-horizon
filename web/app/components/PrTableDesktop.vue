@@ -57,8 +57,8 @@ function detailText(row: PrListItem): string {
     row.title,
     `${row.repo_full_name} #${row.number}`,
     row.author_login + (row.author_is_bot ? ' (bot)' : ''),
-    `+${row.additions}/-${row.deletions} · ${row.changed_files} files`,
-    `${reviewMeta(row).label} · ${row.unresolved_threads} open threads`,
+    `+${row.additions}/-${row.deletions} · ${row.changed_files} ${row.changed_files === 1 ? 'file' : 'files'}`,
+    `${reviewMeta(row).label} · ${row.unresolved_threads} ${row.unresolved_threads === 1 ? 'open thread' : 'open threads'}`,
     checkMeta(row.check_state).label,
     artifactMeta(row.artifact_freshness).label,
     row.triage.action_label || 'No action suggested',
@@ -128,7 +128,7 @@ function onRowClick(detail: object): void {
       <template #cell-size="{ row }">
         <div class="cell">
           <span class="mono truncate">+{{ row.additions }}/-{{ row.deletions }}</span>
-          <span class="muted">{{ row.changed_files }} files</span>
+          <span class="muted">{{ row.changed_files }} {{ row.changed_files === 1 ? 'file' : 'files' }}</span>
         </div>
       </template>
 

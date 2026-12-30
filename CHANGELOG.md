@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-30
+
+### Fixed
+
+- The mobile More menu closes without pulling focus back when Refresh, Scopes, Commands or Account is chosen, and it closes on Escape and when the kind or view changes (#32, @websanya).
+- Pull request rows and the detail drawer say `1 file`, `1 commit` and `1 open thread` in singular and keep plural forms for larger counts (#32, @websanya).
+- Filter bars fit at 744px and 320px viewports, and the Issues and Pull requests search placeholders are shorter (#32, @websanya).
+
 ## [0.8.1] - 2026-12-30
 
 This release adds no migration. Upgrading from 0.7.x still runs migration 9, so back up SQLite first.

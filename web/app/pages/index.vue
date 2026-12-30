@@ -27,12 +27,14 @@ import ScopesDialog from '../components/ScopesDialog.vue'
 import AnalyticsPanel from '../components/AnalyticsPanel.vue'
 import HorizonCommandPalette from '../components/HorizonCommandPalette.vue'
 import IssuesPanel from '../components/IssuesPanel.vue'
+import InboxPanel from '../components/InboxPanel.vue'
+import IssueDrawer from '../components/IssueDrawer.vue'
 import CoverageDiagnostics from '../components/CoverageDiagnostics.vue'
 
 const api = usePrApi()
 const route = useRoute()
 const router = useRouter()
-const { theme, toggleTheme } = useTheme()
+const { theme, isDark, toggleTheme } = useTheme()
 
 const authStatus = ref<AuthStatusResponse | null>(null)
 const authBusy = ref(false)
@@ -44,7 +46,7 @@ const accountBusy = ref(false)
 const accountError = ref<string | null>(null)
 
 const view = ref<PrView>('maintainer')
-const kind = ref<'pulls' | 'issues'>('pulls')
+const kind = ref<'inbox' | 'pulls' | 'issues'>('inbox')
 const selectedIssueId = ref<string | null>(null)
 const issueCounts = ref<{ maintainer?: number; mine?: number }>()
 const scopeRevision = ref(0)
@@ -53,6 +55,13 @@ const issueFilter = ref(issueFilters())
 const filters = ref<PrFilters>(defaultFilters())
 const selectedId = ref<string | null>(null)
 const cursorId = ref<string | null>(null)
+
+const inboxTab = ref<'unread' | 'all'>('unread')
+const inboxRepo = ref('')
+const inboxQ = ref('')
+const inboxUnread = ref<number | null>(null)
+const inboxPrView = ref<PrView>('maintainer')
+const inboxPanel = ref<InstanceType<typeof InboxPanel> | null>(null)
 
 const items = ref<PrListItem[]>([])
 const counts = ref<BucketCounts | null>(null)
@@ -127,7 +136,7 @@ const AUTH_ERRORS: Record<string, string> = {
   oauth_denied: 'GitHub authorization was cancelled.',
   invalid_state: 'The GitHub sign-in request expired. Start it again.',
   state_mismatch: 'The GitHub sign-in request expired. Start it again.',
-  session_required: 'Sign in to PR Horizon first, then connect GitHub again.',
+  session_required: 'Sign in to Horizon first, then connect GitHub again.',
   exchange_failed: 'GitHub did not complete the connection. Try again.',
   not_configured: 'GitHub App sign-in is not configured on the server.',
 }
@@ -138,29 +147,57 @@ function queryString(key: string): string {
 }
 
 function readQuery(): void {
-  kind.value = queryString('kind') === 'issues' ? 'issues' : 'pulls'
-  view.value = queryString('view') === 'mine' ? 'mine' : 'maintainer'
-  if (kind.value === 'issues') {
+  const rawKind = queryString('kind')
+  if (rawKind === 'issues' || (rawKind !== 'inbox' && queryString('issue'))) {
+    kind.value = 'issues'
+    view.value = queryString('view') === 'mine' ? 'mine' : 'maintainer'
     const nextIssue = issueFilters(route.query)
     if (JSON.stringify(nextIssue) !== JSON.stringify(issueFilter.value)) issueFilter.value = nextIssue
+    selectedIssueId.value = queryString('issue') || null
+    selectedId.value = null
+  } else if (rawKind === 'pulls' || (rawKind !== 'inbox' && (queryString('pr') || queryString('view') || queryString('bucket') || queryString('blocker') || queryString('state') || queryString('snoozed')))) {
+    kind.value = 'pulls'
+    view.value = queryString('view') === 'mine' ? 'mine' : 'maintainer'
+    const state = queryString('state')
+    const next: PrFilters = {
+      bucket: BUCKET_KEYS.find((k) => k === queryString('bucket')) ?? null,
+      q: queryString('q'),
+      repo: queryString('repo'),
+      state: (['open', 'merged', 'closed'] as PrState[]).find((s) => s === state) ?? 'open',
+      blocker: BLOCKER_KINDS.find((k) => k === queryString('blocker')) ?? null,
+      snoozed: queryString('snoozed') === '1',
+    }
+    if (JSON.stringify(next) !== JSON.stringify(filters.value)) filters.value = next
+    selectedId.value = queryString('pr') || null
+    selectedIssueId.value = null
+  } else {
+    kind.value = 'inbox'
+    inboxTab.value = queryString('tab') === 'all' ? 'all' : 'unread'
+    inboxRepo.value = queryString('repo')
+    inboxQ.value = queryString('q')
+    selectedId.value = queryString('pr') || null
+    selectedIssueId.value = queryString('issue') || null
+    inboxPrView.value = queryString('view') === 'mine' ? 'mine' : 'maintainer'
   }
-  const state = queryString('state')
-  const next: PrFilters = {
-    bucket: BUCKET_KEYS.find((k) => k === queryString('bucket')) ?? null,
-    q: queryString('q'),
-    repo: queryString('repo'),
-    state: (['open', 'merged', 'closed'] as PrState[]).find((s) => s === state) ?? 'open',
-    blocker: BLOCKER_KINDS.find((k) => k === queryString('blocker')) ?? null,
-    snoozed: queryString('snoozed') === '1',
-  }
-  if (kind.value === 'pulls' && JSON.stringify(next) !== JSON.stringify(filters.value)) filters.value = next
-  selectedId.value = kind.value === 'pulls' ? (queryString('pr') || null) : null
-  selectedIssueId.value = kind.value === 'issues' ? (queryString('issue') || null) : null
 }
 
 function writeQuery(): void {
   // Outside a session the URL is left alone, so a sign-out keeps it empty.
   if (!active) return
+  if (kind.value === 'inbox') {
+    const query: Record<string, string> = {}
+    if (inboxTab.value === 'all' || inboxRepo.value || inboxQ.value || selectedId.value || selectedIssueId.value) {
+      query.kind = 'inbox'
+      if (inboxTab.value === 'all') query.tab = 'all'
+      if (inboxRepo.value) query.repo = inboxRepo.value
+      if (inboxQ.value) query.q = inboxQ.value
+      if (selectedId.value) query.pr = selectedId.value
+      if (selectedId.value) query.view = inboxPrView.value
+      if (selectedIssueId.value) query.issue = selectedIssueId.value
+    }
+    void router.replace({ query })
+    return
+  }
   const f = filters.value
   const query: Record<string, string> = { view: view.value }
   if (kind.value === 'issues') {
@@ -172,6 +209,7 @@ function writeQuery(): void {
     void router.replace({ query })
     return
   }
+  query.kind = 'pulls'
   query.state = f.state
   if (f.bucket) query.bucket = f.bucket
   if (f.q) query.q = f.q
@@ -187,9 +225,8 @@ readQuery()
 let listController: AbortController | null = null
 
 async function loadList(keep: boolean): Promise<void> {
-  // PR list fetches are skipped while Issues is active; onKind refetches on return.
-  if (kind.value === 'issues') return
-  if (!active) return
+  // PR list fetches are skipped while Inbox or Issues is active; onKind refetches on return.
+  if (kind.value !== 'pulls' || !active) return
   listController?.abort()
   const current = new AbortController()
   listController = current
@@ -327,7 +364,7 @@ async function loadDetail(): Promise<void> {
   if (detail.value?.pr.id !== id) detail.value = null
   detailLoading.value = true
   try {
-    const response = await api.getPrDetail(id, view.value, current.signal)
+    const response = await api.getPrDetail(id, kind.value === 'inbox' ? inboxPrView.value : view.value, current.signal)
     if (current.signal.aborted) return
     detail.value = response
   } catch {
@@ -360,6 +397,7 @@ async function loadTimeline(): Promise<void> {
 
 function refreshAll(refreshAuth = true): void {
   if (!active) return
+  if (kind.value !== 'inbox') inboxUnread.value = null
   revision.value += 1
   if (refreshAuth) void refreshStatus()
   void loadList(true)
@@ -454,9 +492,8 @@ function open(id: string): void {
   selectedId.value = id
 }
 
-function onKind(next: 'pulls' | 'issues'): void {
+function onKind(next: 'inbox' | 'pulls' | 'issues'): void {
   if (kind.value === next) return
-  kind.value = next
   selectedId.value = null
   cursorId.value = null
   detail.value = null
@@ -465,6 +502,19 @@ function onKind(next: 'pulls' | 'issues'): void {
   listController?.abort()
   detailController?.abort()
   issueCounts.value = undefined
+  kind.value = next
+}
+
+function openFromInbox(id: string, preferredView: PrView): void {
+  inboxPrView.value = preferredView
+  selectedIssueId.value = null
+  cursorId.value = id
+  selectedId.value = id
+}
+
+function onInboxIssueSelect(id: string | null): void {
+  if (id) selectedId.value = null
+  selectedIssueId.value = id
 }
 
 function onIssueSelect(id: string | null): void {
@@ -475,12 +525,24 @@ function onIssueCounts(value: { maintainer?: number; mine?: number }): void {
   issueCounts.value = value
 }
 
-function onCommand(command: 'maintainer' | 'mine' | 'theme' | 'scopes' | 'analytics' | 'sync' | 'kind-pulls' | 'kind-issues'): void {
-  if (command === 'kind-pulls' || command === 'kind-issues') onKind(command === 'kind-pulls' ? 'pulls' : 'issues')
-  else if (command === 'maintainer' || command === 'mine') view.value = command
-  else if (command === 'theme') toggleTheme()
+function onAnalyticsToggle(): void {
+  if (kind.value !== 'pulls') {
+    onKind('pulls')
+    analyticsOpen.value = true
+  } else {
+    analyticsOpen.value = !analyticsOpen.value
+  }
+}
+
+function onCommand(command: 'maintainer' | 'mine' | 'theme' | 'scopes' | 'analytics' | 'sync' | 'kind-inbox' | 'kind-pulls' | 'kind-issues'): void {
+  if (command === 'kind-inbox' || command === 'kind-pulls' || command === 'kind-issues') {
+    onKind(command === 'kind-inbox' ? 'inbox' : command === 'kind-pulls' ? 'pulls' : 'issues')
+  } else if (command === 'maintainer' || command === 'mine') {
+    if (kind.value === 'inbox') onKind('pulls')
+    view.value = command
+  } else if (command === 'theme') toggleTheme()
   else if (command === 'scopes') scopesOpen.value = true
-  else if (command === 'analytics') analyticsOpen.value = !analyticsOpen.value
+  else if (command === 'analytics') onAnalyticsToggle()
   else void sync()
 }
 
@@ -507,6 +569,7 @@ function clearScopeData(): void {
   detail.value = null
   selectedId.value = null
   selectedIssueId.value = null
+  inboxUnread.value = null
   issueCounts.value = undefined
   timelineLoading.value = false
   detailError.value = null
@@ -535,6 +598,7 @@ function canUpdate(): boolean {
   if (!active || !queue.value || resume.value || hasPendingWrites() || authBusy.value || accountBusy.value
     || issuesBlocked.value || analyticsOpen.value || selectedId.value || selectedIssueId.value
     || syncRequested.value || initialSyncPending.value || queue.value.querySelector('details[open]')) return false
+  if (kind.value === 'inbox') return !!inboxPanel.value && !inboxPanel.value.loading
   if (kind.value === 'issues') return !!issuePanel.value && !issuePanel.value.loading && !issuePanel.value.viewName
   return !loading.value && !loadingMore.value && !filterBar.value?.viewName
 }
@@ -545,7 +609,7 @@ async function savePosition(target: string, stillIdle: () => boolean): Promise<b
   if (!status) return false
   const scope = await queueScope(status)
   if (status !== authStatus.value || location.href !== path || !stillIdle() || !queue.value) return false
-  const count = issuePanel.value?.loadedCount ?? items.value.length
+  const count = kind.value === 'inbox' ? (inboxPanel.value?.loadedCount ?? 0) : kind.value === 'issues' ? (issuePanel.value?.loadedCount ?? 0) : items.value.length
   return saveQueue(captureQueue(queue.value, count, hiddenColumns.value), scope, target)
 }
 
@@ -625,7 +689,8 @@ function onKey(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
   if (paletteOpen.value || scopesOpen.value) return
   if (event.key === 'Escape') {
-    if (kind.value === 'pulls') selectedId.value = null
+    if (kind.value === 'pulls' || kind.value === 'inbox') selectedId.value = null
+    if (kind.value === 'inbox') selectedIssueId.value = null
     return
   }
   const element = event.target instanceof HTMLElement ? event.target : null
@@ -635,8 +700,8 @@ function onKey(event: KeyboardEvent): void {
     paletteOpen.value = true
     return
   }
-  // PR cursor/selection shortcuts are inert while Issues is shown.
-  if (kind.value === 'issues') return
+  // PR cursor/selection shortcuts are inert while Inbox or Issues is shown.
+  if (kind.value !== 'pulls') return
   if (event.key === 'j') moveCursor(1)
   else if (event.key === 'k') moveCursor(-1)
   else if (event.key === 'Enter' && cursorId.value && !element?.closest('button, a, summary')) open(cursorId.value)
@@ -799,7 +864,7 @@ async function loadAuth(): Promise<void> {
     applyStatus(status)
     if (oauthError.value && !gated.value) actionError.value = oauthError.value
   } catch {
-    if (auth === authEpoch) bootError.value = 'Could not reach the PR Horizon server'
+    if (auth === authEpoch) bootError.value = 'Could not reach the Horizon server'
   }
 }
 
@@ -939,7 +1004,12 @@ async function handleForgetManifest(): Promise<void> {
 
 // Filters, selection and the URL belong to the identity that just left.
 async function resetWorkspace(): Promise<void> {
-  kind.value = 'pulls'
+  kind.value = 'inbox'
+  inboxTab.value = 'unread'
+  inboxRepo.value = ''
+  inboxQ.value = ''
+  inboxUnread.value = null
+  inboxPrView.value = 'maintainer'
   selectedIssueId.value = null
   issueCounts.value = undefined
   view.value = 'maintainer'
@@ -1005,13 +1075,16 @@ watch(listKey, () => {
   filterTimer = setTimeout(() => { void loadList(false) }, 250)
 })
 watch(kind, (next) => {
-  if (next === 'pulls' && active) {
+  if (!active) return
+  if (next === 'pulls') {
     void loadList(false)
+    void loadHeader()
+  } else if (next === 'inbox') {
     void loadHeader()
   }
 })
-watch([kind, view, filters, issueFilter, selectedId, selectedIssueId], writeQuery)
-watch([kind, view, filters, issueFilter], cancelRestore)
+watch([kind, view, filters, issueFilter, inboxTab, inboxRepo, inboxQ, selectedId, selectedIssueId, inboxPrView], writeQuery)
+watch([kind, view, filters, issueFilter, inboxTab, inboxRepo, inboxQ], cancelRestore)
 watch(() => route.query, () => {
   if (route.path !== '/') return
   readQuery()
@@ -1030,7 +1103,7 @@ watch(selectedId, (id, previous) => {
     void focusCursor(previous, index)
   })
 })
-watch([selectedId, view], () => { if (kind.value === 'pulls') void loadDetail() })
+watch([selectedId, view, inboxPrView], () => { if (kind.value === 'pulls' || kind.value === 'inbox') void loadDetail() })
 
 onMounted(() => {
   if (build) updates = watchDashboardBuild(build, canUpdate, savePosition)
@@ -1082,7 +1155,7 @@ onBeforeUnmount(() => {
       :status="authStatus"
       :busy="authBusy"
       :error="authError ?? oauthError"
-      :dark="theme === 'legato-dark'"
+      :dark="isDark"
       @login="handleLogin"
       @connect-pat="handleConnectPat"
       @connect-app="handleConnectApp"
@@ -1113,17 +1186,18 @@ onBeforeUnmount(() => {
         :view="view"
         :counts="roleCounts"
         :issue-counts="issueCounts"
+        :inbox-unread="inboxUnread"
         :me="me"
         :syncing="syncing"
         :sync-phase="syncEvent?.phase ?? null"
         :auth-status="authStatus"
         :analytics-open="analyticsOpen"
-        :dark="theme === 'legato-dark'"
-        @update:kind="(value: 'pulls' | 'issues') => onKind(value)"
+        :dark="isDark"
+        @update:kind="(value: 'inbox' | 'pulls' | 'issues') => onKind(value)"
         @update:view="(value: PrView) => (view = value)"
         @sync="sync"
         @scopes="scopesOpen = true"
-        @analytics="analyticsOpen = !analyticsOpen"
+        @analytics="onAnalyticsToggle"
         @palette="paletteOpen = true"
         @theme="toggleTheme"
         @account="openAccount"
@@ -1141,7 +1215,7 @@ onBeforeUnmount(() => {
           @save-view="saveView"
         />
 
-        <div v-if="listError" class="banner" role="alert">
+        <div v-if="kind === 'pulls' && listError" class="banner" role="alert">
           ✕ {{ listError }}.
           <span v-if="items.length">Showing previously loaded data.</span>
           <WlButton size="sm" @click="loadList(true)">Retry</WlButton>
@@ -1156,7 +1230,7 @@ onBeforeUnmount(() => {
           <WlButton size="sm" @click="refreshStatus()">Retry</WlButton>
         </div>
         <div v-else-if="initialSyncPending" class="banner" role="status" aria-busy="true">
-          Syncing {{ kind === 'pulls' ? 'pull requests' : 'issues' }} from GitHub…
+          Syncing {{ kind === 'issues' ? 'issues' : 'pull requests' }} from GitHub…
         </div>
         <div v-if="authStatus.sync_error && authStatus.sync_error !== 'some GitHub data could not be read'" class="banner" role="alert">
           Last sync: {{ authStatus.sync_error }}
@@ -1167,7 +1241,30 @@ onBeforeUnmount(() => {
           :omitted="authStatus.coverage_omitted ?? 0"
         />
 
-        <div v-if="kind === 'issues'" class="issues-pane">
+        <InboxPanel
+          v-if="kind === 'inbox'"
+          :key="scopeRevision"
+          ref="inboxPanel"
+          v-model:tab="inboxTab"
+          v-model:repo="inboxRepo"
+          v-model:q="inboxQ"
+          :me="me"
+          :dark="isDark"
+          :revision="revision"
+          :coverage-complete="authStatus.coverage_complete"
+          :syncing="syncing"
+          :blocked="issuesBlocked || selectedId !== null || selectedIssueId !== null"
+          :repos="repos"
+          :selected-pr-id="selectedId"
+          :selected-issue-id="selectedIssueId"
+          :restore-count="resume?.loaded"
+          @select-pr="openFromInbox"
+          @select-issue="onInboxIssueSelect"
+          @unread-count="inboxUnread = $event"
+          @changed="refreshAll(false)"
+          @loaded="restorePosition"
+        />
+        <div v-else-if="kind === 'issues'" class="issues-pane">
           <IssuesPanel
             :key="scopeRevision"
             ref="issuePanel"
@@ -1208,7 +1305,7 @@ onBeforeUnmount(() => {
       </main>
 
       <PrDetailDrawer
-        :visible="kind === 'pulls' && selectedId !== null"
+        :visible="(kind === 'pulls' || kind === 'inbox') && selectedId !== null"
         :detail="detail"
         :loading="detailLoading"
         :error="detailError"
@@ -1220,6 +1317,7 @@ onBeforeUnmount(() => {
         @load-timeline="loadTimeline"
         @open-pr="open"
       />
+      <IssueDrawer v-if="kind === 'inbox'" :id="selectedIssueId" :revision="revision" @select="onInboxIssueSelect" @changed="refreshAll(false)" />
       <ScopesDialog v-model:visible="scopesOpen" :selected-mode="!authStatus.demo_mode && authStatus.repository_mode === 'selected'" :generation="authStatus.demo_mode ? undefined : authStatus.selection_generation" @changed="onScopesChanged" @conflict="refreshStatus" />
       <HorizonCommandPalette v-model:visible="paletteOpen" :kind="kind" :items="items" @command="onCommand" @jump="open" />
       <AccountDialog
@@ -1247,4 +1345,7 @@ onBeforeUnmount(() => {
 .banner { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 16px; padding: 8px 12px; border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-radius: 8px; }
 .pad { display: grid; gap: 8px; padding: 8px 16px; justify-items: stretch; }
 .issues-pane { padding: var(--wl-space-8) var(--wl-space-12); min-width: 0; }
+@media (max-width: 767px) {
+  main { padding-bottom: calc(4.25rem + env(safe-area-inset-bottom, 0px)); }
+}
 </style>

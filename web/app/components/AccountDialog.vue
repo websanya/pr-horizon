@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { AuthStatusResponse, MeResponse } from '../types/api'
 import SyncSettingsPanel from './SyncSettingsPanel.vue'
 import { safeInstallUrl } from '../utils/githubManifest'
+import { useTheme, type AppearanceMode } from '../composables/useTheme'
 
 const props = defineProps<{
   visible: boolean
@@ -19,6 +20,19 @@ const emit = defineEmits<{
   disconnect: []
   sync: []
 }>()
+
+const { appearance, setAppearance } = useTheme()
+
+const appearanceOptions: Array<{ value: AppearanceMode; label: string }> = [
+  { value: 'cloud', label: 'Light' },
+  { value: 'night', label: 'Dark' },
+  { value: 'system', label: 'System' },
+]
+
+function onAppearance(value: string | number | boolean | null | undefined): void {
+  if (value !== 'cloud' && value !== 'night' && value !== 'system') return
+  setAppearance(value)
+}
 
 const confirming = ref(false)
 const nowMs = ref(Date.now())
@@ -70,6 +84,19 @@ function when(value: string | null | undefined): string {
         <WlButton size="sm" :disabled="busy || syncing" @click="emit('sync')">Sync now</WlButton>
         <WlButton v-if="status?.local_auth_required" size="sm" :disabled="busy" @click="emit('logout')">Sign out</WlButton>
       </div>
+
+      <section class="appearance" aria-label="Appearance">
+        <span class="appearance-label">Appearance</span>
+        <WlSegmented
+          aria-label="Appearance"
+          :model-value="appearance"
+          :options="appearanceOptions"
+          :block="true"
+          :animated-indicator="false"
+          @update:model-value="onAppearance"
+        />
+      </section>
+
       <p v-if="status?.sync_error" role="status">! {{ status.sync_error }}</p>
       <p v-if="error" role="alert">✕ {{ error }}</p>
       <p v-if="backoff && !status?.demo_mode" role="status">! Backing off from GitHub until {{ when(backoff) }}.</p>
@@ -122,6 +149,10 @@ dd { margin: 0; overflow-wrap: anywhere; }
 p { margin: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 ul { margin: 4px 0 0; padding-left: 20px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
+.appearance { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.appearance-label { color: var(--prh-muted); font-size: 12px; }
+.appearance :deep(.wl-segmented) { display: flex; width: 100%; }
+.appearance :deep(.wl-segmented__item) { flex: 1; justify-content: center; }
 .details > :not(summary) { margin-top: var(--wl-space-8); }
 summary { cursor: pointer; }
 .danger { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; justify-items: start; min-width: 0; padding-top: 12px; border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); }

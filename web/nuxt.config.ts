@@ -19,20 +19,20 @@ export default defineNuxtConfig({
     head: {
       // Do not set data-wl-theme here: /theme-init.js owns that attribute.
       htmlAttrs: { lang: 'en' },
-      title: 'PR Horizon',
+      title: 'Horizon',
       meta: [
         { charset: 'utf-8' },
         { name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' },
         { name: 'description', content: 'Self-hosted pull request dashboard for maintainers and contributors.' },
-        { name: 'color-scheme', content: 'dark light' },
-        { name: 'theme-color', content: '#10141C' },
+        { name: 'color-scheme', content: 'light dark', tagPriority: 'critical' },
+        { name: 'theme-color', content: '#0E1D25', tagPriority: 'critical' },
         { name: 'referrer', content: 'no-referrer' },
       ],
       link: [
         { rel: 'icon', type: 'image/svg+xml', href: '/icons/icon.svg' },
         { rel: 'apple-touch-icon', sizes: '180x180', href: '/icons/apple-touch-icon.png' },
       ],
-      script: [{ src: '/theme-init.js', tagPosition: 'head', tagPriority: 'critical' }],
+      script: [{ src: '/theme-init.js', tagPosition: 'head', tagPriority: 'high' }],
     },
   },
 
@@ -69,15 +69,15 @@ export default defineNuxtConfig({
     injectRegister: false,
     manifest: {
       id: '/',
-      name: 'PR Horizon',
-      short_name: 'PR Horizon',
+      name: 'Horizon',
+      short_name: 'Horizon',
       description: 'Self-hosted pull request dashboard for maintainers and contributors.',
       lang: 'en',
       start_url: '/',
       scope: '/',
       display: 'standalone',
-      background_color: '#10141C',
-      theme_color: '#10141C',
+      background_color: '#0E1D25',
+      theme_color: '#0E1D25',
       icons: [
         { src: '/icons/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
         { src: '/icons/icon-maskable.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'maskable' },
@@ -86,6 +86,7 @@ export default defineNuxtConfig({
         { src: '/icons/pwa-maskable-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
       ],
       shortcuts: [
+        { name: 'Inbox', url: '/?kind=inbox' },
         { name: 'Maintainer', url: '/?view=maintainer' },
         { name: 'My PRs', url: '/?view=mine' },
       ],

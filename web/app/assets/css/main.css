@@ -7,6 +7,8 @@
 @import 'legato-ui/styles/base.css';
 @import 'legato-ui/themes/legato.css';
 @import 'legato-ui/themes/legato-dark.css';
+@import '../themes/horizon-cloud.css';
+@import '../themes/horizon-night.css';
 
 @font-face {
   font-family: 'JetBrains Mono';
@@ -62,7 +64,89 @@
   --prh-fail: #a91e31;
 }
 
-/* Legato UI 1.7 theme tokens and compatibility aliases used by local controls. */
+/* Horizon default theme. Same tokens as horizon-night, applied when no theme attribute is set. */
+:root {
+  color-scheme: light dark;
+  --prh-canvas: #0e1d25;
+  --prh-surface: #172b35;
+  --prh-border: #2d444e;
+  --prh-text: #f0eee9;
+  --prh-muted: #acc0c6;
+  --prh-incoming: #85ced1;
+  --prh-outgoing: #9fd8cb;
+  --prh-pass: #8edaba;
+  --prh-warn: #f7c86c;
+  --prh-fail: #ff9f8d;
+  --h-brand-wave: #85ced1;
+  --h-accent-fill: #85ced1;
+  --h-accent-ink: #0b3439;
+}
+
+/* Map the meta color-scheme hint back to the CSS property for UAs that honour it. */
+:root:has(> head > meta[name='color-scheme'][content='dark']) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name='color-scheme'][content='light']) {
+  color-scheme: light;
+}
+
+/* Optional light fallback when no theme attribute is set and the OS prefers light. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-wl-theme]) {
+    --prh-canvas: #f0eee9;
+    --prh-surface: #fffefa;
+    --prh-border: #d7dad4;
+    --prh-text: #152e33;
+    --prh-muted: #526268;
+    --prh-incoming: #0d6b70;
+    --prh-outgoing: #205361;
+    --prh-pass: #19664e;
+    --prh-warn: #8a4f07;
+    --prh-fail: #ab392a;
+    --h-brand-wave: #087179;
+    --h-accent-fill: #85ced1;
+    --h-accent-ink: #0b3439;
+  }
+}
+
+[data-wl-theme='horizon-night'] {
+  color-scheme: dark;
+  --prh-canvas: #0e1d25;
+  --prh-surface: #172b35;
+  --prh-border: #2d444e;
+  --prh-text: #f0eee9;
+  --prh-muted: #acc0c6;
+  --prh-incoming: #85ced1;
+  --prh-outgoing: #9fd8cb;
+  --prh-pass: #8edaba;
+  --prh-warn: #f7c86c;
+  --prh-fail: #ff9f8d;
+  --h-brand-wave: #85ced1;
+  --h-accent-fill: #85ced1;
+  --h-accent-ink: #0b3439;
+}
+
+[data-wl-theme='horizon-cloud'] {
+  color-scheme: light;
+  --prh-canvas: #f0eee9;
+  --prh-surface: #fffefa;
+  --prh-border: #d7dad4;
+  --prh-text: #152e33;
+  --prh-muted: #526268;
+  --prh-incoming: #0d6b70;
+  --prh-outgoing: #205361;
+  --prh-pass: #19664e;
+  --prh-warn: #8a4f07;
+  --prh-fail: #ab392a;
+  --h-brand-wave: #087179;
+  --h-accent-fill: #85ced1;
+  --h-accent-ink: #0b3439;
+}
+
+/* Legato UI 1.7 theme tokens and compatibility aliases used by local controls.
+   Scoped strictly to the legacy themes so they never mask the Legato UI
+   generated palette tokens on horizon-cloud and horizon-night. */
 [data-wl-theme='legato-dark'],
 [data-wl-theme='legato'] {
   --wl-bg: var(--prh-canvas);
@@ -78,6 +162,13 @@
   --wl-color-success: var(--prh-pass);
   --wl-color-warning: var(--prh-warn);
   --wl-color-danger: var(--prh-fail);
+}
+
+/* Subtle scrollbars that match the Horizon palette. No transition so the
+   scrollbar color never animates during theme switches. */
+[data-wl-theme='horizon-cloud'],
+[data-wl-theme='horizon-night'] {
+  scrollbar-color: var(--prh-border) var(--prh-canvas);
 }
 
 @media (max-width: 720px) {
@@ -117,6 +208,12 @@
     -webkit-text-size-adjust: 100%;
   }
 
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
   a {
     color: inherit;
     text-underline-offset: 2px;
@@ -135,6 +232,13 @@
       animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
       scroll-behavior: auto !important;
+    }
+  }
+
+  /* Keep focused elements clear of the fixed mobile bottom bar. */
+  @media (max-width: 767px) {
+    html {
+      scroll-padding-bottom: calc(4.25rem + env(safe-area-inset-bottom, 0px));
     }
   }
 }

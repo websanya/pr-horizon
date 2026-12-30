@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 2,
+  "name": "horizon-night",
+  "baseTheme": "legato-dark",
+  "mode": "full",
+  "palette": {
+    "background": "#0E1D25",
+    "surface": "#172B35",
+    "softSurface": "#213841",
+    "text": "#F0EEE9",
+    "mutedText": "#ACC0C6",
+    "border": "#2D444E",
+    "primary": "#85CED1",
+    "link": "#85CED1"
+  },
+  "overrides": {
+    "--wl-action-primary-text": "#0B3439",
+    "--wl-action-primary-hover": "#9ADDE0",
+    "--wl-action-primary-active": "#71BEC2",
+    "--wl-bg-hover": "#213841",
+    "--wl-text-danger": "#FF9F8D",
+    "--wl-ok-text": "#8EDABA",
+    "--wl-accent-soft": "#1B414A",
+    "--wl-focus-color": "#85CED1",
+    "--wl-btn-radius": "11px",
+    "--wl-btn-radius-lg": "11px",
+    "--wl-text-3": "#ACC0C6",
+    "--wl-border-2": "#536C75"
+  }
+}

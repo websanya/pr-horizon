@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import type { AuthStatusResponse } from '../types/api'
 import { safeInstallUrl } from '../utils/githubManifest'
+import HorizonMark from './HorizonMark.vue'
 
 const props = defineProps<{
   status: AuthStatusResponse
@@ -74,12 +75,8 @@ function submitToken(): void {
   <main class="gate">
     <div class="top">
       <div class="brand">
-        <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-          <path d="M2 13h7M15 13h7" />
-          <circle cx="12" cy="13" r="2.5" />
-          <path d="M5 5c4 0 5 2 6 5M19 21c-4 0-5-2-6-5" />
-        </svg>
-        <h1>PR Horizon</h1>
+        <HorizonMark :size="30" />
+        <h1>Horizon</h1>
       </div>
       <div class="top-actions">
         <WlButton
@@ -178,21 +175,48 @@ function submitToken(): void {
 </template>
 
 <style scoped>
-.gate { box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; gap: 16px; width: 100%; max-width: 880px; min-height: 100vh; margin: 0 auto; padding: 16px; }
+.gate {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 16px;
+  width: 100%;
+  max-width: 880px;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 16px;
+}
 .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
 .top-actions { display: flex; align-items: center; gap: 8px; }
-.brand { display: flex; align-items: center; gap: 8px; }
-h1 { margin: 0; font-size: 20px; }
+.brand { display: flex; align-items: center; gap: 10px; }
+h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
 h2 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; font-size: 16px; }
 p { margin: 0; }
 ul { margin: 0; padding-left: 20px; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 16px; }
-.card { display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 16px; border: 1px solid color-mix(in srgb, currentColor 22%, transparent); border-radius: 10px; }
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  background: var(--prh-surface, #ffffff);
+  border: 1px solid var(--prh-border, color-mix(in srgb, currentColor 22%, transparent));
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(14, 29, 37, 0.06), 0 10px 26px rgba(14, 29, 37, 0.1);
+}
 .narrow { width: 100%; max-width: 380px; box-sizing: border-box; align-self: center; }
 .stack { display: grid; gap: 8px; margin-top: auto; }
 .field, .field :deep(input) { display: block; width: 100%; box-sizing: border-box; }
 .cta { margin-top: auto; }
 .note, .lead { font-size: 13px; opacity: 0.8; }
 code { overflow-wrap: anywhere; }
-.alert { padding: 8px 12px; border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-radius: 8px; }
+.alert {
+  padding: 8px 12px;
+  background: var(--prh-surface, #ffffff);
+  border: 1px solid var(--prh-border, color-mix(in srgb, currentColor 35%, transparent));
+  border-left: 3px solid var(--prh-warn, #c2410c);
+  border-radius: 8px;
+}
 </style>

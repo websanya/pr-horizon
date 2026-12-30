@@ -203,6 +203,10 @@ const legatoStubs = {
     template: '<div v-if="visible"><slot /></div>',
   }),
   WlPill: defineComponent({ template: '<span><slot /></span>' }),
+  WlSegmented: defineComponent({
+    props: { options: { type: Array, default: () => [] as unknown[] } },
+    template: '<div class="wl-segmented-stub"><span v-for="option in options" :key="String(option && typeof option === \'object\' ? option.value : option)">{{ typeof option === \'string\' ? option : option && option.label }}</span></div>',
+  }),
 }
 
 function authStatus(patch: Partial<AuthStatusResponse> = {}): AuthStatusResponse {

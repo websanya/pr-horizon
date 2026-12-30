@@ -32,6 +32,16 @@ export function formatRelativeTime(value: string | null | undefined, now: number
   return relative.format(Math.trunc(seconds / 31536000), 'year')
 }
 
+/** Missing or invalid input is reported as unavailable, never as zero. */
+export function formatDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return 'unavailable'
+  const total = Math.round(seconds)
+  if (total < 60) return `${total}s`
+  const pad = (value: number) => String(value).padStart(2, '0')
+  if (total < 3600) return `${Math.floor(total / 60)}m ${pad(total % 60)}s`
+  return `${Math.floor(total / 3600)}h ${pad(Math.floor((total % 3600) / 60))}m`
+}
+
 const AGE_LABELS: Record<string, string> = {
   lt_24h: '<24h',
   d1_3: '1-3d',
@@ -157,6 +167,7 @@ export function shortSha(sha: string | null | undefined): string {
 export function useFormat() {
   return {
     formatRelativeTime,
+    formatDuration,
     formatAgeBucket,
     blockerMeta,
     artifactMeta,

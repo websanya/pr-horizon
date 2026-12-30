@@ -27,6 +27,7 @@ The dashboard opens GitHub access verification in a separate tab before issuing 
 - Issues
 - Checks
 - Commit statuses
+- Actions
 
 The sync reads `default_branch` from the REST repository list and scopes the saved value to the account and repository ID. A missing branch keeps the graph incomplete. The app does not request Contents permission.
 
@@ -42,6 +43,7 @@ This is the fast-start mode. It has limitations that the interface must state.
 - Repositories where the user is an outside collaborator may be inaccessible.
 - Organization policy may require approval or block the token.
 - Some endpoints, including the Checks API, may not accept this token type. CI state that cannot be read is reported as unknown.
+- Step timings need the Actions read permission. Without it they are reported as unavailable.
 
 ### Startup invariant
 
@@ -65,6 +67,16 @@ Migration 7 stores issues and local triage by account, with a cascading reposito
 - `GET /api/v1/issues` accepts `view`, `state`, `bucket`, `repo`, `label`, `q`, `limit` and `cursor`. The response includes role totals, filter counts, the next offset and a completeness flag.
 - `GET /api/v1/issues/{id}` adds the description and recent comments. Out-of-scope issues return 404.
 - `PATCH /api/v1/issues/{id}` accepts `version` and a local action of `seen`, `pin`, `unpin`, `day`, `week` or `unsnooze`. A stale version returns 409. This endpoint never writes to GitHub.
+
+#### CI queue wait and step timings
+
+Migration `0009` adds `ci_workflow_runs`, `ci_workflow_jobs` and `pr_ci_fetch_state`. `GET /api/v1/prs/{id}/checks` returns `ci_details`, and the dashboard requests it only while the Checks tab is open. Collection is read-only. The `runner_name` and `runner_group_name` fields are dropped before storage.
+
+- Each queue wait carries its basis: the queued timestamp, job creation, run start or first observation. Only the queued timestamp is exact. A wait that cannot be established is null and is never shown as zero.
+- Workflow execution time is the union of job intervals, so parallel jobs count once. Total wall-clock time is reported separately.
+- The baseline uses successful comparable runs from the last 30 days and needs at least three samples. Failed, cancelled and skipped runs are counted apart. A job is longer than usual when it exceeds both 1.5 times the median and the median plus 60 seconds.
+- Results are separated into `current_head`, `prior_attempt`, `merge_queue` and `older_commit`. Results from one revision are never carried over to another.
+- The fetch state is `fresh`, `stale`, `partial`, `unavailable` or `unknown`. A stale snapshot shows when it was last fetched. Degraded states keep check runs visible and never imply success.
 
 #### Maintainer view
 

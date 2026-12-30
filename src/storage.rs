@@ -1973,9 +1973,19 @@ pub async fn get_pr_checks(
             head_sha: None,
             state: CheckSummaryState::Unknown,
             items: Vec::new(),
+            ci_details: crate::ci_timings::CiDetailsView::unknown(),
         });
     };
     let items = fetch_check_items(&mut tx, account_id, pr_id, head_sha.as_deref()).await?;
+    let ci_details = get_pr_ci_details(
+        &mut tx,
+        account_id,
+        pr_id,
+        head_sha.as_deref(),
+        &items,
+        Utc::now(),
+    )
+    .await?;
     tx.commit().await?;
     let inputs: Vec<CheckInput> = items
         .iter()
@@ -1998,6 +2008,7 @@ pub async fn get_pr_checks(
         head_sha,
         state,
         items,
+        ci_details,
     })
 }
 
@@ -2590,3 +2601,7 @@ pub use selection::*;
 #[path = "storage_issues.rs"]
 mod issue_storage;
 pub use issue_storage::*;
+
+#[path = "storage_ci.rs"]
+mod ci_storage;
+pub use ci_storage::*;

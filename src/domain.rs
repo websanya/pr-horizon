@@ -292,6 +292,7 @@ pub struct ChecksResponse {
     pub head_sha: Option<String>,
     pub state: CheckSummaryState,
     pub items: Vec<CheckRunItem>,
+    pub ci_details: crate::ci_timings::CiDetailsView,
 }
 
 /// Artifact metadata only; the report body is never represented.

@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type {
-  ArtifactVersionItem, CheckRunItem, DependencyEdgeItem, IssueLinkKind,
+  ArtifactVersionItem, DependencyEdgeItem, IssueLinkKind,
   PrDetailResponse, ReviewItem, TimelineEventItem,
 } from '../types/api'
 import {
-  artifactMeta, attentionMeta, blockerMeta, checkMeta, checkRunState, formatRelativeTime,
+  artifactMeta, attentionMeta, blockerMeta, formatRelativeTime,
   safeExternalUrl, shortSha, type UiMeta,
 } from '../composables/useFormat'
 import StatusChip from './StatusChip.vue'
 import ExternalLink from './ExternalLink.vue'
+import CiChecksPanel from './CiChecksPanel.vue'
 import DependencyGraph, { DEPENDENCY_KINDS } from './DependencyGraph.vue'
 
 const props = defineProps<{
@@ -54,9 +55,6 @@ const latestReviews = computed<ReviewItem[]>(() => {
   }
   return [...latest.values()]
 })
-
-const headChecks = computed<CheckRunItem[]>(() => props.detail?.checks.filter((c) => c.on_current_head) ?? [])
-const oldChecks = computed<CheckRunItem[]>(() => props.detail?.checks.filter((c) => !c.on_current_head) ?? [])
 
 const artifacts = computed<ArtifactVersionItem[]>(() =>
   [...(props.detail?.artifacts ?? [])].sort((a, b) => a.artifact_id.localeCompare(b.artifact_id) || b.number - a.number),
@@ -118,12 +116,6 @@ function relatedId(edge: DependencyEdgeItem): string | null {
 
 function roleMeta(role: string): UiMeta {
   return { label: role === 'maintainer' ? 'Maintainer' : 'Author', icon: 'lucide:users', tone: 'accent' }
-}
-
-function requiredMeta(required: boolean | null): UiMeta {
-  if (required === true) return { label: 'Required', icon: 'lucide:circle-alert', tone: 'warning' }
-  if (required === false) return { label: 'Optional', icon: 'lucide:circle-minus', tone: 'neutral' }
-  return { label: 'Requirement unknown', icon: 'lucide:circle-help', tone: 'neutral' }
 }
 
 function versionMeta(version: ArtifactVersionItem): UiMeta {
@@ -291,28 +283,12 @@ function snoozeFor(hours: number): void {
           </div>
 
           <div v-else-if="item.key === 'checks'">
-            <h3>Current HEAD {{ shortSha(pr.head_sha) }}</h3>
-            <ul>
-              <li v-for="check in headChecks" :key="check.id">
-                <StatusChip :meta="checkMeta(checkRunState(check))" />
-                <ExternalLink :url="safeExternalUrl(check.details_url)" :label="check.name" />
-                <StatusChip :meta="requiredMeta(check.is_required)" />
-                <span class="muted">{{ check.provider }}, attempt {{ check.attempt }}</span>
-              </li>
-              <li v-if="!headChecks.length">No checks reported for this commit</li>
-            </ul>
-            <template v-if="oldChecks.length">
-              <h3>Older commits</h3>
-              <p class="muted">These results are never carried over to the current HEAD.</p>
-              <ul>
-                <li v-for="check in oldChecks" :key="check.id">
-                  <code>{{ shortSha(check.head_sha) }}</code>
-                  <StatusChip :meta="checkMeta(checkRunState(check))" />
-                  <ExternalLink :url="safeExternalUrl(check.details_url)" :label="check.name" />
-                </li>
-              </ul>
-            </template>
-            <p class="muted">Deployment status may be missing if the token lacks the deployments read permission.</p>
+            <CiChecksPanel
+              :pr-id="pr.id"
+              :head-sha="pr.head_sha"
+              :fallback-checks="detail.checks"
+              :active="visible && tab === 'checks'"
+            />
           </div>
 
           <div v-else-if="item.key === 'timeline'">

@@ -48,7 +48,7 @@ async fn login(app: &Router) -> (String, String) {
 }
 
 fn permissions() -> Value {
-    json!({"checks":"read","statuses":"read","pull_requests":"read","issues":"read","metadata":"read"})
+    json!({"checks":"read","statuses":"read","pull_requests":"read","issues":"read","metadata":"read","actions":"read"})
 }
 
 async fn register(app: &Router, auth: &[(&str, &str)]) -> String {

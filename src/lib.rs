@@ -4,6 +4,7 @@
 
 pub mod assets;
 pub mod auth;
+pub mod ci_timings;
 pub mod demo;
 pub mod domain;
 pub mod github;

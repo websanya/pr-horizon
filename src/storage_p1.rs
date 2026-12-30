@@ -771,6 +771,36 @@ pub async fn upsert_rate_budget_guarded(
     Ok(true)
 }
 
+/// Updates only REST rate-limit columns without touching GraphQL budget or backoff fields.
+pub async fn update_rest_rate_budget_guarded(
+    pool: &SqlitePool,
+    account_id: &str,
+    expected_generation: i64,
+    budget: &RateBudgetView,
+) -> Result<bool> {
+    let Some(mut tx) = begin_guarded(pool, account_id, expected_generation).await? else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "INSERT INTO rate_budgets (account_id, rest_remaining, rest_limit, rest_reset_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(account_id) DO UPDATE SET
+           rest_remaining = coalesce(excluded.rest_remaining, rate_budgets.rest_remaining),
+           rest_limit = coalesce(excluded.rest_limit, rate_budgets.rest_limit),
+           rest_reset_at = coalesce(excluded.rest_reset_at, rate_budgets.rest_reset_at),
+           updated_at = excluded.updated_at",
+    )
+    .bind(account_id)
+    .bind(budget.rest_remaining)
+    .bind(budget.rest_limit)
+    .bind(budget.rest_reset_at)
+    .bind(chrono::Utc::now())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn get_preferences(pool: &SqlitePool, account_id: &str) -> Result<PreferencesPayload> {
     let row = sqlx::query(
         "SELECT saved_views_json FROM local_preferences

@@ -1,4 +1,4 @@
-// Mirrors src/domain.rs. Rust Option<T> is serialized as null.
+// Mirrors src/domain.rs and src/ci_timings.rs. Rust Option<T> is serialized as null.
 
 export type RoleKind = 'maintainer' | 'authored'
 export type PrView = 'maintainer' | 'mine'
@@ -247,10 +247,101 @@ export interface CheckRunItem {
   on_current_head: boolean
 }
 
+export type CiFetchState = 'fresh' | 'stale' | 'partial' | 'unavailable' | 'unknown'
+
+export type CiRevisionScope = 'current_head' | 'prior_attempt' | 'merge_queue' | 'older_commit'
+
+export type CiJobPhase = 'queued' | 'waiting' | 'running' | 'completed' | 'skipped' | 'unknown'
+
+export type CiWaitBasis =
+  | 'exact_queued'
+  | 'approx_job_created'
+  | 'approx_run_started'
+  | 'approx_first_observed'
+  | 'unavailable'
+
+export type CiWaitReason = 'approval_or_protection' | 'dependencies' | 'runner' | 'unknown'
+
+export type CiBaselineDeviation = 'within_usual_range' | 'longer_than_usual' | 'insufficient_history'
+
+export interface CiStepTimingView {
+  name: string
+  number: number
+  status: string
+  conclusion: string | null
+  started_at: string | null
+  completed_at: string | null
+  duration_seconds: number | null
+}
+
+export interface CiJobBaselineView {
+  window_days: number
+  /** Successful samples only. */
+  sample_size: number
+  failed_count: number
+  cancelled_count: number
+  skipped_count: number
+  median_run_seconds: number | null
+  deviation: CiBaselineDeviation
+}
+
+export interface CiJobTimingView {
+  job_id: number
+  name: string
+  status: string
+  conclusion: string | null
+  phase: CiJobPhase
+  is_required: boolean | null
+  runner_profile: string
+  html_url: string | null
+  created_at: string | null
+  queued_at: string | null
+  first_observed_at: string
+  started_at: string | null
+  completed_at: string | null
+  wait_seconds: number | null
+  wait_basis: CiWaitBasis
+  wait_reason: CiWaitReason
+  run_seconds: number | null
+  active_step: CiStepTimingView | null
+  steps: CiStepTimingView[]
+  baseline: CiJobBaselineView
+}
+
+export interface CiWorkflowAttemptView {
+  run_id: number
+  attempt: number
+  latest_attempt: number
+  workflow_id: number | null
+  workflow_name: string
+  head_sha: string
+  event: string
+  revision_scope: CiRevisionScope
+  status: string
+  conclusion: string | null
+  html_url: string | null
+  created_at: string | null
+  run_started_at: string | null
+  updated_at: string | null
+  fetched_at: string
+  execution_wall_seconds: number | null
+  total_wall_seconds: number | null
+  jobs_complete: boolean
+  jobs: CiJobTimingView[]
+}
+
+export interface CiDetailsView {
+  fetch_state: CiFetchState
+  reason: string | null
+  last_fetched_at: string | null
+  workflows: CiWorkflowAttemptView[]
+}
+
 export interface ChecksResponse {
   head_sha: string | null
   state: CheckSummaryState
   items: CheckRunItem[]
+  ci_details?: CiDetailsView | null
 }
 
 export interface ArtifactVersionItem {

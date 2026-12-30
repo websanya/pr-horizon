@@ -1,37 +1,32 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { AuthStatusResponse, MeResponse, PrView } from '../types/api'
+import HorizonMark from './HorizonMark.vue'
+
+type Kind = 'inbox' | 'pulls' | 'issues'
 
 interface RoleCount { open: number; needs_attention: number }
 
-const showMore = ref(false)
-const moreBtn = ref<HTMLButtonElement>()
-const today = ref(new Date().toDateString())
-let clock: ReturnType<typeof setInterval> | undefined
-onMounted(() => { clock = setInterval(() => { today.value = new Date().toDateString() }, 60_000) })
-onBeforeUnmount(() => clearInterval(clock))
-
-function closeMore(): void {
-  if (!showMore.value) return
-  moreBtn.value?.focus()
-  showMore.value = false
-}
-
 const props = withDefaults(defineProps<{
-  kind: 'pulls' | 'issues'
+  kind: Kind
   view: PrView
   counts: Partial<Record<PrView, RoleCount>>
   issueCounts?: { maintainer?: number; mine?: number }
+  inboxUnread?: number | null
   me: MeResponse | null
   syncing: boolean
   analyticsOpen: boolean
   dark: boolean
   authStatus?: AuthStatusResponse | null
   syncPhase?: string | null
-}>(), { authStatus: null, syncPhase: null })
+}>(), {
+  authStatus: null,
+  syncPhase: null,
+  inboxUnread: null,
+})
 
 const emit = defineEmits<{
-  'update:kind': [kind: 'pulls' | 'issues']
+  'update:kind': [kind: Kind]
   'update:view': [view: PrView]
   sync: []
   scopes: []
@@ -41,7 +36,22 @@ const emit = defineEmits<{
   account: []
 }>()
 
-const kinds: readonly { key: 'pulls' | 'issues'; label: string }[] = [
+const showMore = ref(false)
+const moreBtn = ref<HTMLButtonElement>()
+const today = ref(new Date().toDateString())
+let clock: ReturnType<typeof setInterval> | undefined
+
+onMounted(() => { clock = setInterval(() => { today.value = new Date().toDateString() }, 60_000) })
+onBeforeUnmount(() => clearInterval(clock))
+
+function closeMore(): void {
+  if (!showMore.value) return
+  moreBtn.value?.focus()
+  showMore.value = false
+}
+
+const kinds: readonly { key: Kind; label: string }[] = [
+  { key: 'inbox', label: 'Inbox' },
   { key: 'pulls', label: 'Pull requests' },
   { key: 'issues', label: 'Issues' },
 ]
@@ -50,6 +60,14 @@ const tabs: readonly { key: PrView; label: string }[] = [
   { key: 'maintainer', label: 'Maintainer' },
   { key: 'mine', label: 'My PRs' },
 ]
+
+const unread = computed(() => {
+  const value = props.inboxUnread
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0
+  return Math.floor(value)
+})
+
+const unreadLabel = computed(() => (unread.value > 99 ? '99+' : String(unread.value)))
 
 function roleLabel(key: PrView): string {
   if (props.kind !== 'issues') return tabs.find((t) => t.key === key)?.label ?? key
@@ -88,16 +106,10 @@ const rate = computed<string | null>(() => {
 </script>
 
 <template>
-  <header class="hdr" :data-view="view">
+  <header class="hdr" :data-view="view" :data-kind="kind">
     <div class="brand">
-      <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke-width="1.8" stroke-linecap="round">
-        <path d="M2 13h7" class="incoming" />
-        <path d="M5 5c4 0 5 2 6 5" class="incoming" />
-        <circle cx="12" cy="13" r="2.5" stroke="currentColor" />
-        <path d="M15 13h7" class="outgoing" />
-        <path d="M19 21c-4 0-5-2-6-5" class="outgoing" />
-      </svg>
-      <h1>PR Horizon</h1>
+      <HorizonMark :size="28" />
+      <component :is="kind === 'inbox' ? 'span' : 'h1'" class="brand-name">Horizon</component>
     </div>
 
     <nav class="tabs tabs-kind" aria-label="Kind">
@@ -110,11 +122,15 @@ const rate = computed<string | null>(() => {
         :aria-pressed="kind === item.key"
         @click="emit('update:kind', item.key)"
       >
-        <span>{{ item.label }}</span>
+        <span class="tab-label">{{ item.label }}</span>
+        <span v-if="item.key === 'inbox' && unread > 0" class="badge">
+          <span class="sr-only">{{ unread }} unread</span>
+          <span aria-hidden="true">{{ unreadLabel }}</span>
+        </span>
       </button>
     </nav>
 
-    <nav class="tabs tabs-role" aria-label="Role">
+    <nav v-if="kind !== 'inbox'" class="tabs tabs-role" aria-label="Role">
       <button
         v-for="tab in tabs"
         :key="tab.key"
@@ -161,6 +177,72 @@ const rate = computed<string | null>(() => {
         </div>
       </div>
     </div>
+
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button
+        v-for="item in kinds"
+        :key="item.key"
+        type="button"
+        class="bottom-nav-item"
+        :class="[`bottom-nav-${item.key}`, { active: kind === item.key }]"
+        :aria-pressed="kind === item.key"
+        @click="emit('update:kind', item.key)"
+      >
+        <span class="bottom-nav-icon" aria-hidden="true">
+          <svg
+            v-if="item.key === 'inbox'"
+            viewBox="0 0 24 24"
+            width="20"
+            height="20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M5.4 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.4-6.9A2 2 0 0 0 16.8 4H7.2a2 2 0 0 0-1.8 1.1z" />
+            <path d="M2 12h6l2 3h4l2-3h6" />
+          </svg>
+          <svg
+            v-else-if="item.key === 'pulls'"
+            viewBox="0 0 24 24"
+            width="20"
+            height="20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="6" cy="6" r="2.6" />
+            <circle cx="18" cy="18" r="2.6" />
+            <path d="M6 8.6v6.9a3 3 0 0 0 3 3h6.4" />
+            <path d="M18 15.4V9a3 3 0 0 0-3-3H8.6" />
+          </svg>
+          <svg
+            v-else
+            viewBox="0 0 24 24"
+            width="20"
+            height="20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="12" cy="12" r="9" />
+            <circle cx="12" cy="12" r="3.2" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
+        <span class="bottom-nav-label">
+          <span>{{ item.label }}</span>
+          <span v-if="item.key === 'inbox' && unread > 0" class="badge">
+            <span class="sr-only">{{ unread }} unread</span>
+            <span aria-hidden="true">{{ unreadLabel }}</span>
+          </span>
+        </span>
+      </button>
+    </nav>
   </header>
 </template>
 
@@ -175,28 +257,63 @@ const rate = computed<string | null>(() => {
   border-bottom: 2px solid var(--role);
 }
 .hdr[data-view="mine"] { --role: var(--prh-outgoing); }
+.hdr[data-kind="inbox"] { border-bottom-width: 1px; border-bottom-color: var(--prh-border); }
+
 .brand, .tabs, .tab, .status, .actions, .cmd { display: flex; align-items: center; }
 .brand { gap: var(--wl-space-8); }
-.brand .incoming { stroke: var(--prh-incoming); }
-.brand .outgoing { stroke: var(--prh-outgoing); }
-h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+.brand-name { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+
 .tabs { min-width: 0; }
 .tab {
   padding: var(--wl-space-4) var(--wl-space-8);
+  font-family: inherit;
   font-size: var(--wl-font-label-size);
   background: none;
   color: inherit;
   border: 0;
   cursor: pointer;
 }
-.tab:focus-visible { outline-offset: -2px; }
+.tab:focus-visible { outline: 2px solid var(--prh-incoming, #087179); outline-offset: -2px; border-radius: 999px; }
 .tab.active { font-weight: 700; }
-.tabs-kind { border: 1px solid var(--prh-border); border-radius: var(--wl-radius); overflow: hidden; }
-.tabs-kind .tab { justify-content: center; white-space: nowrap; color: var(--prh-muted); }
-.tabs-kind .tab.active { background: var(--wl-bg-soft); color: var(--prh-text); box-shadow: inset 0 -2px currentColor; }
+
+.tabs-kind {
+  gap: 2px;
+  padding: 3px;
+  background: var(--prh-surface);
+  border: 1px solid var(--prh-border);
+  border-radius: 999px;
+}
+.tabs-kind .tab { justify-content: center; gap: 6px; white-space: nowrap; color: var(--prh-muted); border-radius: 999px; }
+.tabs-kind .tab:hover { color: var(--prh-text); }
+.tabs-kind .tab.active { background: var(--h-accent-fill, #85ced1); color: var(--h-accent-ink, #0b3439); }
+.tabs-kind .tab.active:focus-visible { outline-color: var(--h-accent-ink, #0b3439); }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--h-accent-ink, #0b3439);
+  background: var(--h-accent-fill, #85ced1);
+  border-radius: 999px;
+}
+.tabs-kind .tab.active .badge {
+  color: var(--h-accent-ink, #0b3439);
+  background: color-mix(in srgb, var(--h-accent-ink, #0b3439) 20%, transparent);
+}
+
 .tabs-role .tab { flex-direction: column; align-items: flex-start; border-bottom: 2px solid transparent; }
+.tabs-role .tab-maintainer { --role: var(--prh-incoming); }
+.tabs-role .tab-mine { --role: var(--prh-outgoing); }
 .tabs-role .tab.active { color: var(--role); border-color: var(--role); }
 .tabs-role small { font-size: var(--wl-font-small-size); font-weight: 400; font-variant-numeric: tabular-nums; color: var(--prh-muted); }
+
 .status, .actions { flex-wrap: wrap; gap: var(--wl-space-8); margin-left: auto; font-size: var(--wl-font-label-size); }
 .freshness { color: var(--prh-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .coverage { white-space: nowrap; }
@@ -204,10 +321,58 @@ h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
 .cmd { gap: var(--wl-space-4); }
 .actions-more, .actions-inner { display: contents; }
 .actions-summary { display: none; }
+
+.bottom-nav {
+  display: none;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  background: var(--prh-surface);
+  border-top: 1px solid var(--prh-border);
+}
+.bottom-nav-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 44px;
+  padding: 6px 4px 8px;
+  font-family: inherit;
+  font-size: var(--wl-font-small-size, 12px);
+  line-height: 1.2;
+  color: var(--prh-muted);
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.bottom-nav-icon { display: flex; align-items: center; justify-content: center; }
+.bottom-nav-icon svg { display: block; }
+.bottom-nav-label { display: inline-flex; align-items: center; gap: 4px; }
+.bottom-nav-item:focus-visible { outline: 2px solid var(--prh-incoming, #087179); outline-offset: -3px; }
+.bottom-nav-item.active {
+  font-weight: 700;
+  color: var(--prh-incoming, #0d6b70);
+  background: color-mix(in srgb, var(--h-accent-fill, #85ced1) 18%, transparent);
+}
+.bottom-nav-item.active::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 34px;
+  height: 3px;
+  margin-left: -17px;
+  border-radius: 0 0 3px 3px;
+  background: var(--h-accent-fill, #85ced1);
+}
+
 .sr-only { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
+
 @media (max-width: 1679px) {
   .pill-desktop, .kbd-desktop { display: none; }
 }
+
 @media (min-width: 721px) and (max-width: 1279px) {
   .hdr { display: grid; grid-template-columns: auto auto minmax(0, 1fr); grid-template-areas: "brand kind role" "status actions actions"; }
   .brand { grid-area: brand; }
@@ -216,8 +381,22 @@ h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
   .status { grid-area: status; margin-left: 0; min-width: 185px; }
   .actions { grid-area: actions; }
 }
+
+@media (max-width: 767px) {
+  .tabs-kind { display: none; }
+  .bottom-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    display: grid;
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
+  }
+}
+
 @media (max-width: 720px) {
-  h1 { font-size: 14px; }
+  .brand-name { font-size: 14px; }
   .tabs-role { width: 100%; align-items: stretch; }
   .tabs-role .tab { flex: 1; text-align: left; }
   .status { flex: 1 1 100%; justify-content: space-between; }

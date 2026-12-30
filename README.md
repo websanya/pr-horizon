@@ -8,10 +8,11 @@ PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use M
 
 ## Status
 
-Version `v0.7.2` keeps your place in the queue when the dashboard updates. The license is MIT.
+Version `v0.8.0` opens the dashboard on a unified `Inbox` view, adds the `horizon-cloud` and `horizon-night` themes with a `Light`/`Dark`/`System` appearance selector, and shows the `Horizon` display name. The `pr-horizon` package name, the binary name and the `PR_HORIZON_*` environment identifiers stay unchanged. The license is MIT.
 
 ## What works now
 
+- A unified `Inbox` landing view merges unread and recent pull requests and issues with repository filtering, text search, mark-read actions and local initials badges. A bottom navigation bar covers phones. The `horizon-cloud` and `horizon-night` themes provide `Light`, `Dark` and `System` appearance modes
 - A single Rust/Axum binary with an embedded Nuxt 4.7.1 PWA, built with Legato UI 1.7.0 and ECharts 6.1
 - SQLite storage in WAL mode
 - Synthetic data through `--demo` and `--demo-scale 5000`

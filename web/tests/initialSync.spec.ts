@@ -32,7 +32,16 @@ vi.mock('../app/composables/usePrApi', () => ({
   setUnauthorizedHandler: (fn: (() => void) | null) => { api.unauthorized = fn },
   usePrApi: () => api,
 }))
-vi.mock('../app/composables/useTheme', () => ({ useTheme: () => ({ theme: 'legato', toggleTheme: vi.fn() }) }))
+vi.mock('../app/composables/useTheme', () => ({
+  useTheme: () => ({
+    theme: 'horizon-cloud',
+    appearance: 'system',
+    isDark: false,
+    setAppearance: vi.fn(),
+    setTheme: vi.fn(),
+    toggleTheme: vi.fn(),
+  }),
+}))
 
 class FakeEventSource {
   static instances: FakeEventSource[] = []

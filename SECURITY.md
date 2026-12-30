@@ -10,7 +10,7 @@ A useful report includes the affected commit, steps to reproduce, the expected i
 
 ## Supported versions
 
-Security fixes apply to the latest `0.7.x` release and the default branch.
+Security fixes apply to the latest `0.8.x` release and the default branch.
 
 ## Scope and design boundaries
 

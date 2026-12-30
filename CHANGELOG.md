@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-30
+
+Back up SQLite before upgrading. Migration 9 adds CI workflow, job and fetch-state tables for GitHub Actions timings. Restore the matching backup before running an older binary.
+
+Existing GitHub App installations need the `Actions: Read` permission approved on GitHub to populate workflow queue wait and step timings.
+
+### Added
+
+- Unified Inbox landing view merging unread or recent pull requests and issues with repository filtering, text search, inline mark-read actions, keyboard navigation (`j`, `k`, `m`), and deterministic local initials badges instead of remote avatar images (#30, @websanya).
+- Legato UI `horizon-cloud` and `horizon-night` themes inspired by warm off-white and aqua tones, with a three-state Appearance selector (`Light`, `Dark`, `System`) in Account settings and an instant theme toggle in the header (#30, @websanya).
+- Responsive mobile bottom navigation (`Inbox`, `Pull requests`, `Issues`) with safe-area inset padding (#30, @websanya).
+- GitHub Actions queue wait, execution wall time (interval union across parallel jobs), step timings, 30-day median baselines, and separate sections for prior attempts, merge queue runs and older commits in the lazy `Checks` tab (#29, closes #17, @websanya).
+
+### Changed
+
+- Updated UI display branding, PWA manifest title and icons to `Horizon`. Existing repository slug, binary name, environment variables (`PR_HORIZON_*`), cookies and GitHub App identifiers remain unchanged (#30, @websanya).
+- Direct links and shortcuts with `?view=`, `?bucket=`, `?blocker=`, `?state=`, `?snoozed=`, `?pr=`, `?issue=`, or `?kind=pulls|issues` continue opening their target `Pull requests` or `Issues` views directly (#30, @websanya).
+- The empty Inbox state shows `You're all caught up` only when unread is empty, coverage is complete, no sync is active, and issues loaded cleanly. Partial coverage reports `No unread updates in the available data` (#30, @websanya).
+
 ## [0.7.2] - 2026-12-29
 
 ### Changed

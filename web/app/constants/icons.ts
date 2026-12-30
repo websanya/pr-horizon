@@ -19,6 +19,7 @@ export const BUNDLED_ICONS = [
   'lucide:circle-alert',
   'lucide:circle-check',
   'lucide:circle-dashed',
+  'lucide:circle-dot',
   'lucide:circle-help',
   'lucide:circle-minus',
   'lucide:circle-x',

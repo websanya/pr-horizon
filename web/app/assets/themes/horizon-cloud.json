@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 2,
+  "name": "horizon-cloud",
+  "baseTheme": "legato",
+  "mode": "full",
+  "palette": {
+    "background": "#F0EEE9",
+    "surface": "#FFFEFA",
+    "softSurface": "#E6E7E1",
+    "text": "#152E33",
+    "mutedText": "#526268",
+    "border": "#D7DAD4",
+    "primary": "#85CED1",
+    "link": "#106166"
+  },
+  "overrides": {
+    "--wl-action-primary-text": "#0B3439",
+    "--wl-action-primary-hover": "#9ADDE0",
+    "--wl-action-primary-active": "#71BEC2",
+    "--wl-bg-hover": "#E3EAE5",
+    "--wl-text-danger": "#AB392A",
+    "--wl-ok-text": "#19664E",
+    "--wl-accent-soft": "#D1EBE8",
+    "--wl-focus-color": "#106166",
+    "--wl-btn-radius": "11px",
+    "--wl-btn-radius-lg": "11px",
+    "--wl-text-3": "#526268",
+    "--wl-border-2": "#B3C7C4"
+  }
+}

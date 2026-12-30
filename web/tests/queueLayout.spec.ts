@@ -47,9 +47,16 @@ describe('AppHeader', () => {
     const wrapper = render()
     const kindNav = wrapper.get('.tabs-kind')
     const buttons = kindNav.findAll('button')
-    expect(buttons).toHaveLength(2)
-    expect(buttons[0]!.attributes('aria-pressed')).toBe('true')
-    expect(buttons[1]!.attributes('aria-pressed')).toBe('false')
+    expect(buttons).toHaveLength(3)
+    expect(buttons[0]!.attributes('aria-pressed')).toBe('false')
+    expect(buttons[1]!.attributes('aria-pressed')).toBe('true')
+    expect(buttons[2]!.attributes('aria-pressed')).toBe('false')
+
+    const bottomNav = wrapper.get('.bottom-nav')
+    const navButtons = bottomNav.findAll('button')
+    expect(navButtons).toHaveLength(3)
+    expect(navButtons.map((button) => button.text())).toEqual(['Inbox', 'Pull requests', 'Issues'])
+    expect(navButtons.map((button) => button.attributes('aria-pressed'))).toEqual(['false', 'true', 'false'])
   })
 
   it('emits update:kind and update:view on click', async () => {

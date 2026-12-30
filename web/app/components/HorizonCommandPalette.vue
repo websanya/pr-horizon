@@ -2,14 +2,15 @@
 import { computed } from 'vue'
 import type { PrListItem } from '../types/api'
 
-const props = defineProps<{ visible: boolean; kind: 'pulls' | 'issues'; items: readonly PrListItem[] }>()
+const props = defineProps<{ visible: boolean; kind: 'inbox' | 'pulls' | 'issues'; items: readonly PrListItem[] }>()
 const emit = defineEmits<{
   'update:visible': [visible: boolean]
-  command: [command: 'maintainer' | 'mine' | 'theme' | 'scopes' | 'analytics' | 'sync' | 'kind-pulls' | 'kind-issues']
+  command: [command: 'kind-inbox' | 'kind-pulls' | 'kind-issues' | 'maintainer' | 'mine' | 'theme' | 'scopes' | 'analytics' | 'sync']
   jump: [id: string]
 }>()
 
 const COMMANDS = [
+  { id: 'kind-inbox', label: 'Show Inbox' },
   { id: 'kind-pulls', label: 'Show Pull requests' },
   { id: 'kind-issues', label: 'Show Issues' },
   { id: 'maintainer', label: 'Switch to Maintainer' },
@@ -25,9 +26,16 @@ function entry(id: string, label: string) {
 }
 
 const groups = computed(() => [
-  { id: 'commands', key: 'commands', label: 'Commands', items: COMMANDS.map((c) => entry(c.id, c.id === 'mine' && props.kind === 'issues' ? 'Switch to My Issues' : c.label)) },
+  {
+    id: 'commands',
+    key: 'commands',
+    label: 'Commands',
+    items: COMMANDS.map((c) => entry(c.id, c.id === 'mine' && props.kind === 'issues' ? 'Switch to My Issues' : c.label)),
+  },
   ...(props.kind === 'pulls' ? [{
-    id: 'prs', key: 'prs', label: 'Jump to pull request',
+    id: 'prs',
+    key: 'prs',
+    label: 'Jump to pull request',
     items: props.items.map((pr) => entry(`pr:${pr.id}`, `${pr.repo_full_name} #${pr.number} ${pr.title}`)),
   }] : []),
 ])

@@ -642,6 +642,19 @@ describe('High-Clarity theme parity and WCAG 2.2 contrast', () => {
     expect(tokenFromRule(lightFallback!, 'prh-incoming')?.toUpperCase()).toBe(cloud.incoming.toUpperCase())
   })
 
+  it('defines high-contrast --prh-border-control in legacy legato themes', () => {
+    for (const selector of ["[data-wl-theme='legato']", "[data-wl-theme='legato-dark']"]) {
+      const rule = ruleBody(mainCssSource, selector)
+      expect(rule).not.toBeNull()
+      const canvas = tokenFromRule(rule!, 'prh-canvas')!
+      const surface = tokenFromRule(rule!, 'prh-surface')!
+      const control = tokenFromRule(rule!, 'prh-border-control')
+      expect(control).toBeTruthy()
+      expect(contrastRatio(control!, canvas)).toBeGreaterThanOrEqual(3.0)
+      expect(contrastRatio(control!, surface)).toBeGreaterThanOrEqual(3.0)
+    }
+  })
+
   it('raises border control contrast under prefers-contrast: more for both themes', () => {
     const contrastBlock = mediaBlock(mainCssSource, '(prefers-contrast: more)')
 

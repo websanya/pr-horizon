@@ -92,7 +92,7 @@ export default defineNuxtConfig({
       ],
     },
     // Shell only. API and private data must never be cached.
-    workbox: {
+    generateSW: {
       globPatterns: ['**/*.{js,css,html,svg,png,ttf}'],
       navigateFallback: '/',
       navigateFallbackDenylist: [

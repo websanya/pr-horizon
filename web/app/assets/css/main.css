@@ -49,6 +49,7 @@
   --prh-canvas: #10141c;
   --prh-surface: #171d27;
   --prh-border: #30394b;
+  --prh-border-control: #7d8da3;
   --prh-text: #eaf0f7;
   --prh-muted: #a1aec1;
   --prh-incoming: #4dd8c7;
@@ -63,6 +64,7 @@
   --prh-canvas: #f5f7fa;
   --prh-surface: #ffffff;
   --prh-border: #d6dee8;
+  --prh-border-control: #526276;
   --prh-text: #172033;
   --prh-muted: #526276;
   --prh-incoming: #087c72;

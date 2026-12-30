@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-30
+
+### Added
+
+- Issue descriptions, issue comments, pull request review summaries, review thread comments and loose pull request comments now render Markdown headings, fenced code blocks, lists, task items, blockquotes, inline formatting and validated external links without `v-html` or raw HTML sinks. Remote Markdown images render as explicit links or plain text instead of loading external images automatically (<PR>, @websanya).
+- Synthetic `--demo` screenshots in `docs/assets/` with light and dark `<picture>` previews in `README.md` (<PR>, @websanya).
+
+### Fixed
+
+- Defined `--prh-border-control` on the legacy `legato` and `legato-dark` themes so fallback controls keep high-clarity borders before theme migration runs (<PR>, @websanya).
+
+### Changed
+
+- Updated `web/nuxt.config.ts` from `pwa.workbox` to `pwa.generateSW` while keeping the existing service worker navigation denylist (<PR>, @websanya).
+
 ## [0.8.2] - 2026-12-30
 
 ### Fixed

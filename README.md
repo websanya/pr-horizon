@@ -6,13 +6,26 @@
 
 PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use Maintainer to follow work in repositories you manage. My PRs and My Issues show the work you opened. Pins, read status and snoozes stay local.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/horizon-inbox-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/horizon-inbox-light.webp">
+  <img alt="Horizon Inbox view in synthetic demo mode" src="docs/assets/horizon-inbox-light.webp" width="1024" height="576">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/horizon-pulls-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/horizon-pulls-light.webp">
+  <img alt="Horizon Pull requests queue in synthetic demo mode" src="docs/assets/horizon-pulls-light.webp" width="1024" height="576">
+</picture>
+
 ## Status
 
-Version `v0.8.2` keeps the contrast themes, vector brand icons and unified `Inbox` from `v0.8.1`. It fixes the mobile More menu focus behavior, adds singular and plural grammar for files, commits and open threads, and tightens filter bar sizing and search placeholders. It keeps the `Horizon` display name. The `pr-horizon` package name, the binary name and the `PR_HORIZON_*` identifiers stay unchanged. The license is MIT.
+Version `v0.8.3` keeps the contrast themes, vector brand icons and unified `Inbox` from `v0.8.2`. It renders issue descriptions, issue comments and pull request review and discussion excerpts as structured Markdown without raw HTML sinks, defines `--prh-border-control` on the legacy themes, and adds synthetic `--demo` previews. It keeps the `Horizon` display name. The `pr-horizon` package name, the binary name and the `PR_HORIZON_*` identifiers stay unchanged. The license is MIT.
 
 ## What works now
 
 - A unified `Inbox` landing view merges unread and recent pull requests and issues with repository filtering, text search, mark-read actions and local initials badges. A bottom navigation bar covers phones. The `horizon-cloud` and `horizon-night` themes provide `Light`, `Dark` and `System` appearance modes
+- Issue descriptions, issue comments and pull request review and discussion excerpts render as structured Markdown through Vue virtual nodes, with no raw HTML sinks or automatic remote image loads
 - A single Rust/Axum binary with an embedded Nuxt 4.7.1 PWA, built with Legato UI 1.7.0 and ECharts 6.1
 - SQLite storage in WAL mode
 - Synthetic data through `--demo` and `--demo-scale 5000`

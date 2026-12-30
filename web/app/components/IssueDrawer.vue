@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { usePrApi } from '../composables/usePrApi'
 import { formatRelativeTime, safeExternalUrl } from '../composables/useFormat'
+import SafeMarkdown from './SafeMarkdown.vue'
 import type { IssueAction, IssueItem } from '../types/issues'
 
 const props = defineProps<{ id: string | null; revision: number }>()
@@ -102,7 +103,8 @@ watch([() => props.id, () => props.revision], () => { void fetchDetail() }, { im
 
       <section class="block">
         <h3>Description</h3>
-        <p class="desc">{{ item.description || 'No description provided' }}</p>
+        <SafeMarkdown v-if="item.description" :source="item.description" :external-url="url" />
+        <p v-else class="desc muted">No description provided</p>
       </section>
 
       <section v-if="item.linked_prs.length" class="block">
@@ -117,7 +119,7 @@ watch([() => props.id, () => props.revision], () => { void fetchDetail() }, { im
         <ul v-if="recent.length" class="comments">
           <li v-for="comment in recent" :key="comment.id">
             <span class="muted">{{ comment.author ?? 'unknown' }} · {{ formatRelativeTime(comment.created_at) }}</span>
-            <p class="desc">{{ comment.text }}</p>
+            <SafeMarkdown :source="comment.text" :external-url="url" />
           </li>
         </ul>
         <p v-else class="muted">No comments</p>

@@ -84,6 +84,11 @@
 - Контрастные палитры `horizon-cloud` (`#F7F8F7` / `#FFFFFF` / `#0A5D63`) и `horizon-night` (`#0A171E` / `#162C37` / `#82D4D7`) с двухуровневыми границами (`--prh-border` и `--prh-border-control`), разведением ролей `Maintainer` и `My PRs` / `My Issues` по тону и иконкам, компактным мобильным `Inbox` и правилами `prefers-contrast: more` / `forced-colors: active`.
 - Чистые векторные иллюстрации `horizon-cloud.svg`, `horizon-night.svg`, `horizon-cloud-clear.svg`, `horizon-night-clear.svg`, обновленный двухволновый знак `HorizonMark.vue`, `icon.svg`, `icon-maskable.svg` и пересобранные PNG-иконки PWA.
 
+## Сделано в v0.8.2
+
+- Мобильное меню More закрывается по Escape и при смене kind или view, а выбор Refresh, Scopes, Commands и Account не перехватывает фокус обратно на кнопку More.
+- Таблицы PR и панель деталей согласуют числа (`1 file`, `1 commit` и `1 open thread` для единицы против множественного числа). Панели фильтров умещаются при 744px и 320px, а плейсхолдеры поиска стали короче.
+
 ## Проверки
 
 Запускать из корня репозитория. Если путь или цель расходятся с `Makefile` или CI, верить им и исправить этот файл.

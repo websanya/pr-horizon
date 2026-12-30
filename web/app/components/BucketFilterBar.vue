@@ -103,7 +103,7 @@ function save(): void {
         class="search"
         size="sm"
         clearable
-        placeholder="Search PRs, #number, repo, author"
+        placeholder="Search PRs or #number"
         title="Search by repository, number, title, author, label or issue"
         aria-label="Search pull requests"
         :model-value="filters.q"

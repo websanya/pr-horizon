@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { AuthStatusResponse, MeResponse, PrView } from '../types/api'
 import HorizonMark from './HorizonMark.vue'
 
@@ -38,6 +38,7 @@ const emit = defineEmits<{
 
 const showMore = ref(false)
 const moreBtn = ref<HTMLButtonElement>()
+watch(() => [props.kind, props.view], () => { showMore.value = false })
 const today = ref(new Date().toDateString())
 let clock: ReturnType<typeof setInterval> | undefined
 
@@ -178,16 +179,16 @@ const rate = computed<string | null>(() => {
     </div>
 
     <div class="actions">
-      <WlButton size="sm" :loading="syncing" :disabled="syncing" @click="emit('sync')">Refresh</WlButton>
-      <WlButton size="sm" @click="emit('scopes')">Scopes</WlButton>
-      <div class="actions-more" :class="{ expanded: showMore }">
-        <button ref="moreBtn" type="button" class="actions-summary" :aria-expanded="showMore" @click="showMore = !showMore">More</button>
-        <div class="actions-inner">
+      <WlButton size="sm" :loading="syncing" :disabled="syncing" @click="showMore = false; emit('sync')">Refresh</WlButton>
+      <WlButton size="sm" @click="showMore = false; emit('scopes')">Scopes</WlButton>
+      <div class="actions-more" :class="{ expanded: showMore }" @keydown.escape.stop="closeMore">
+        <button ref="moreBtn" type="button" class="actions-summary" :aria-expanded="showMore" aria-controls="header-more-actions" @click="showMore = !showMore">More</button>
+        <div id="header-more-actions" class="actions-inner">
           <WlButton size="sm" :aria-pressed="analyticsOpen" @click="closeMore(); emit('analytics')">Analytics</WlButton>
-          <WlButton size="sm" @click="emit('palette')">
+          <WlButton size="sm" @click="showMore = false; emit('palette')">
             <span class="cmd">Commands <WlKbd :keys="['Ctrl/⌘', 'K']" class="kbd-desktop" /></span>
           </WlButton>
-          <WlButton size="sm" @click="emit('account')">Account</WlButton>
+          <WlButton size="sm" @click="showMore = false; emit('account')">Account</WlButton>
           <WlButton size="sm" :aria-label="dark ? 'Switch to light theme' : 'Switch to dark theme'" @click="closeMore(); emit('theme')">
             {{ dark ? '☾ Dark' : '☀ Light' }}
           </WlButton>

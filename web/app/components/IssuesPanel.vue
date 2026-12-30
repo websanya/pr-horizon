@@ -285,7 +285,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="panel" :class="view" aria-label="Issues">
     <div class="bar">
-      <input v-model="q" class="search" type="search" placeholder="Search issues, #number, author, label" maxlength="128" aria-label="Search issues" />
+      <input v-model="q" class="search" type="search" placeholder="Search issues or #number" title="Search by title, repository, number, author, label or assignee" maxlength="128" aria-label="Search issues" />
       <button type="button" class="fold" :aria-expanded="filtersOpen" aria-controls="issue-filters" @click="filtersOpen = !filtersOpen">
         {{ filtersOpen ? 'Hide filters' : 'Filters' }}
       </button>
@@ -371,12 +371,12 @@ onBeforeUnmount(() => {
 <style scoped>
 .panel { display: flex; flex-direction: column; gap: 8px; min-width: 0; color: var(--prh-text); }
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
-.search { flex: 1 1 160px; min-width: 0; padding: 6px 10px; min-height: 32px; background: var(--prh-surface); color: var(--prh-text); border: 1px solid var(--prh-border-control); border-radius: var(--wl-radius, 8px); accent-color: var(--prh-incoming); }
+.search { flex: 1 1 220px; min-width: 0; padding: 6px 10px; min-height: 32px; background: var(--prh-surface); color: var(--prh-text); border: 1px solid var(--prh-border-control); border-radius: var(--wl-radius, 8px); accent-color: var(--prh-incoming); }
 .search::placeholder { color: var(--prh-muted); opacity: 1; }
 .fold { padding: 6px 10px; min-height: 32px; background: var(--prh-surface); color: var(--prh-text); border: 1px solid var(--prh-border-control); border-radius: var(--wl-radius, 8px); accent-color: var(--prh-incoming); cursor: pointer; }
 .filters { display: none; flex: 1 1 100%; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .filters.open { display: flex; }
-.filters select { flex: 1 1 140px; min-width: 0; padding: 6px; min-height: 32px; background: var(--prh-surface); color: var(--prh-text); border: 1px solid var(--prh-border-control); border-radius: var(--wl-radius, 8px); accent-color: var(--prh-incoming); }
+.filters select { flex: 1 1 140px; min-width: 0; padding: 6px; min-height: 32px; background: var(--prh-surface); color: var(--prh-text); border: 1px solid var(--prh-border-control); border-radius: var(--wl-radius, 8px); accent-color: var(--prh-incoming); white-space: nowrap; text-overflow: ellipsis; }
 .saved { align-self: center; position: relative; }
 .saved summary { cursor: pointer; font-size: var(--wl-font-label-size, 13px); }
 .saved-controls { display: flex; flex-wrap: wrap; gap: var(--wl-space-8); padding: var(--wl-space-12); border-radius: var(--wl-radius, 8px); background: var(--prh-surface); border: 1px solid var(--prh-border); }
@@ -406,7 +406,7 @@ onBeforeUnmount(() => {
 .empty, .end { margin: 4px 0; font-size: 13px; color: var(--prh-muted); }
 .more { align-self: flex-start; padding: 6px 12px; min-height: 32px; background: var(--prh-surface); color: var(--prh-text); border: 1px solid var(--prh-border-control); border-radius: var(--wl-radius, 8px); accent-color: var(--prh-incoming); cursor: pointer; }
 @media (min-width: 720px) {
-  .filters { display: flex; flex: 3 1 490px; }
+  .filters { display: flex; flex: 3 1 540px; }
   .filters > select { flex-basis: 104px; }
   .saved-controls { position: absolute; right: 0; top: 100%; width: min(300px, 85vw); z-index: 1; }
   .row { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: center; gap: var(--wl-space-4) var(--wl-space-12); padding: var(--wl-space-8); }

@@ -12,6 +12,7 @@ import StatusChip from './StatusChip.vue'
 import ExternalLink from './ExternalLink.vue'
 import CiChecksPanel from './CiChecksPanel.vue'
 import DependencyGraph, { DEPENDENCY_KINDS } from './DependencyGraph.vue'
+import SafeMarkdown from './SafeMarkdown.vue'
 
 const props = defineProps<{
   visible: boolean
@@ -254,7 +255,7 @@ function snoozeFor(hours: number): void {
                 <StatusChip :meta="reviewStateMeta(review.state)" />
                 <StatusChip v-if="!review.on_current_head" :meta="OUTDATED" :label="`Outdated at ${shortSha(review.commit_sha)}`" />
                 <span class="muted">{{ formatRelativeTime(review.submitted_at) }}</span>
-                <p v-if="review.body_excerpt" class="excerpt">{{ review.body_excerpt }}</p>
+                <SafeMarkdown v-if="review.body_excerpt" :source="review.body_excerpt" :external-url="pr.url" compact class="excerpt" />
               </li>
               <li v-if="!latestReviews.length">No reviews</li>
             </ul>
@@ -265,9 +266,11 @@ function snoozeFor(hours: number): void {
                 <StatusChip :meta="thread.is_resolved ? RESOLVED : UNRESOLVED" />
                 <StatusChip :meta="thread.is_outdated ? OUTDATED_THREAD : CURRENT_THREAD" />
                 <span class="muted">{{ formatRelativeTime(thread.updated_at) }}</span>
-                <p v-for="comment in threadComments(thread.id)" :key="comment.id" class="excerpt">
-                  <strong>{{ comment.author_login }}{{ comment.author_is_bot ? ' (bot)' : '' }}:</strong> {{ comment.body_excerpt ?? 'No excerpt' }}
-                </p>
+                <div v-for="comment in threadComments(thread.id)" :key="comment.id" class="excerpt">
+                  <strong>{{ comment.author_login }}{{ comment.author_is_bot ? ' (bot)' : '' }}:</strong>
+                  <SafeMarkdown v-if="comment.body_excerpt" :source="comment.body_excerpt" :external-url="pr.url" compact />
+                  <span v-else class="muted">No excerpt</span>
+                </div>
               </li>
               <li v-if="!detail.threads.length">No review threads</li>
             </ul>
@@ -276,7 +279,8 @@ function snoozeFor(hours: number): void {
               <li v-for="comment in looseComments" :key="comment.id">
                 <strong>{{ comment.author_login }}{{ comment.author_is_bot ? ' (bot)' : '' }}</strong>
                 <span class="muted">{{ comment.kind }}, {{ formatRelativeTime(comment.created_at) }}</span>
-                <p class="excerpt">{{ comment.body_excerpt ?? 'No excerpt' }}</p>
+                <SafeMarkdown v-if="comment.body_excerpt" :source="comment.body_excerpt" :external-url="pr.url" compact class="excerpt" />
+                <span v-else class="excerpt muted">No excerpt</span>
               </li>
               <li v-if="!looseComments.length">No comments</li>
             </ul>

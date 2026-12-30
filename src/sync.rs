@@ -5,10 +5,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
+mod ci_details;
 mod issues;
 pub(crate) mod schedule;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -78,6 +79,14 @@ struct Inner {
     repo_cursor: AtomicUsize,
     /// Optional artifact requests pause until then, independently of the core sync.
     artifacts_backoff_until: Mutex<Option<DateTime<Utc>>>,
+    /// One CI detail refresh per pull request. A blocking mutex, so `Drop` can release it.
+    in_flight_ci: std::sync::Mutex<HashMap<String, Arc<Notify>>>,
+    /// CI detail requests pause until then after a rate limit.
+    ci_backoff_until: Mutex<Option<DateTime<Utc>>>,
+    /// Conditional request tags of CI resources, keyed by connection generation.
+    ci_etags: std::sync::Mutex<HashMap<(i64, String), String>>,
+    /// Cooldown map for 30-day CI baseline backfill checks, bounded to 512 entries.
+    ci_baseline_checked: std::sync::Mutex<HashMap<(i64, String, i64, String), std::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -178,6 +187,10 @@ fn rest_reserve_reached(pass: &Pass) -> bool {
     pass.budget
         .rest_remaining
         .is_some_and(|remaining| remaining < REST_BUDGET_RESERVE)
+        && pass
+            .budget
+            .rest_reset_at
+            .is_none_or(|reset| reset > Utc::now())
 }
 
 fn event(
@@ -233,6 +246,10 @@ impl SyncCoordinator {
                 pending_rotation: Mutex::new(None),
                 repo_cursor: AtomicUsize::new(0),
                 artifacts_backoff_until: Mutex::new(None),
+                in_flight_ci: std::sync::Mutex::default(),
+                ci_backoff_until: Mutex::new(None),
+                ci_etags: std::sync::Mutex::default(),
+                ci_baseline_checked: std::sync::Mutex::default(),
             }),
         }
     }

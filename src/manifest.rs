@@ -12,7 +12,7 @@ pub(crate) const OAUTH_PATH: &str = "/api/v1/auth/github/callback";
 const PURPOSE: &str = "manifest-registration";
 
 pub(crate) fn permissions() -> Value {
-    json!({"metadata":"read","pull_requests":"read","checks":"read","issues":"read","statuses":"read"})
+    json!({"metadata":"read","pull_requests":"read","checks":"read","issues":"read","statuses":"read","actions":"read"})
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]

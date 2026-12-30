@@ -4,8 +4,11 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
+use crate::ci_timings::{
+    CiFetchState, CiJobInput, CiRunInput, CiStepRecord, normalize_runner_profile,
+};
 use crate::domain::RepoPermission;
 use crate::storage::resolve_scope;
 
@@ -1083,6 +1086,9 @@ pub async fn seed_demo_data(
     )
     .await?;
     crate::storage::set_issues_complete(pool, account_id, generation, true).await?;
+    if scale.is_none() {
+        seed_demo_ci_timings(pool, account_id, generation, now).await?;
+    }
 
     Ok(DemoStats {
         repositories: batch.repos.len(),
@@ -1091,6 +1097,385 @@ pub async fn seed_demo_data(
         reviews: batch.reviews.len(),
         events: batch.events.len(),
     })
+}
+
+struct DemoCiPr {
+    id: &'static str,
+    repo_id: String,
+    full_name: String,
+    head_sha: String,
+    number: i64,
+    base_ref: String,
+}
+
+async fn demo_ci_pr(
+    pool: &SqlitePool,
+    account_id: &str,
+    pr_id: &'static str,
+) -> anyhow::Result<DemoCiPr> {
+    let row = sqlx::query(
+        "SELECT p.base_repo_id, r.full_name, p.head_sha, p.number, p.base_ref
+         FROM pull_requests p
+         JOIN repositories r ON r.account_id = p.account_id AND r.id = p.base_repo_id
+         WHERE p.account_id = ?1 AND p.id = ?2",
+    )
+    .bind(account_id)
+    .bind(pr_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(DemoCiPr {
+        id: pr_id,
+        repo_id: row.try_get("base_repo_id")?,
+        full_name: row.try_get("full_name")?,
+        head_sha: row.try_get("head_sha")?,
+        number: row.try_get("number")?,
+        base_ref: row.try_get("base_ref")?,
+    })
+}
+
+/// A completed, successful run.
+fn demo_run(
+    run_id: i64,
+    workflow_id: i64,
+    name: &str,
+    head_sha: &str,
+    started: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> CiRunInput {
+    CiRunInput {
+        run_id,
+        attempt: 1,
+        workflow_id: Some(workflow_id),
+        workflow_name: name.to_owned(),
+        head_branch: None,
+        head_sha: head_sha.to_owned(),
+        event: "pull_request".to_owned(),
+        status: "completed".to_owned(),
+        conclusion: Some("success".to_owned()),
+        html_url: None,
+        created_at: Some(started),
+        run_started_at: Some(started),
+        updated_at: Some(now),
+        jobs_complete: true,
+        fetched_at: now,
+    }
+}
+
+/// A completed, successful job that waited 30 seconds.
+fn demo_job(job_id: i64, name: &str, started: DateTime<Utc>, seconds: i64) -> CiJobInput {
+    CiJobInput {
+        job_id,
+        workflow_id: Some(7001),
+        event: "pull_request".to_owned(),
+        name: name.to_owned(),
+        status: "completed".to_owned(),
+        conclusion: Some("success".to_owned()),
+        runner_profile: normalize_runner_profile(&["ubuntu-24.04".to_owned()]),
+        html_url: None,
+        created_at: Some(started - Duration::seconds(30)),
+        queued_at: None,
+        first_observed_at: started,
+        started_at: Some(started),
+        completed_at: Some(started + Duration::seconds(seconds)),
+        steps: Vec::new(),
+    }
+}
+
+async fn demo_save_run(
+    pool: &SqlitePool,
+    account_id: &str,
+    generation: i64,
+    pr: &DemoCiPr,
+    mut run: CiRunInput,
+    mut jobs: Vec<CiJobInput>,
+) -> anyhow::Result<()> {
+    let url = format!(
+        "https://github.com/{}/actions/runs/{}",
+        pr.full_name, run.run_id
+    );
+    for job in &mut jobs {
+        job.html_url = Some(format!("{url}/job/{}", job.job_id));
+    }
+    run.html_url = Some(url);
+    let saved = crate::storage::upsert_ci_run_and_jobs_guarded(
+        pool,
+        account_id,
+        generation,
+        &pr.repo_id,
+        &run,
+        &jobs,
+    )
+    .await?;
+    anyhow::ensure!(saved, "demo connection changed while seeding CI timings");
+    Ok(())
+}
+
+async fn demo_link_check(
+    pool: &SqlitePool,
+    account_id: &str,
+    pr: &DemoCiPr,
+    head_sha: &str,
+    run_id: i64,
+    job_id: i64,
+) -> anyhow::Result<()> {
+    let url = format!(
+        "https://github.com/{}/actions/runs/{run_id}/job/{job_id}",
+        pr.full_name
+    );
+    sqlx::query(
+        "UPDATE check_runs SET details_url = ?4
+         WHERE account_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND name = 'build'",
+    )
+    .bind(account_id)
+    .bind(pr.id)
+    .bind(head_sha)
+    .bind(url)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn demo_ci_baseline(
+    pool: &SqlitePool,
+    account_id: &str,
+    generation: i64,
+    pr: &DemoCiPr,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let history = [
+        (1_i64, 300_i64, "success"),
+        (2, 320, "success"),
+        (3, 340, "success"),
+        (4, 360, "success"),
+        (5, 200, "failure"),
+        (6, 90, "cancelled"),
+    ];
+    for (n, seconds, conclusion) in history {
+        let run_id = 9_000_000 + n;
+        let job_id = 9_100_000 + n * 10;
+        let started = now - Duration::days(n * 3);
+        let sha = format!("{run_id:040x}");
+        let mut run = demo_run(run_id, 7001, "CI", &sha, started, now);
+        run.conclusion = Some(conclusion.to_owned());
+        let mut test = demo_job(job_id, "test (ubuntu-24.04)", started, seconds);
+        test.conclusion = Some(conclusion.to_owned());
+        let mut jobs = vec![test];
+        if conclusion == "success" {
+            jobs.push(demo_job(
+                job_id + 1,
+                "build (ubuntu-24.04)",
+                started,
+                seconds,
+            ));
+        }
+        if n == 1 {
+            let mut mac = demo_job(job_id + 2, "build (macos-15)", started, 400);
+            mac.runner_profile = normalize_runner_profile(&["macos-15".to_owned()]);
+            jobs.push(mac);
+        }
+        demo_save_run(pool, account_id, generation, pr, run, jobs).await?;
+    }
+    Ok(())
+}
+
+fn demo_active_jobs(now: DateTime<Utc>) -> Vec<CiJobInput> {
+    let ago = |seconds: i64| now - Duration::seconds(seconds);
+    let step = |number: i64, name: &str, from: i64, to: Option<i64>| CiStepRecord {
+        name: name.to_owned(),
+        number,
+        status: if to.is_some() {
+            "completed"
+        } else {
+            "in_progress"
+        }
+        .to_owned(),
+        conclusion: to.map(|_| "success".to_owned()),
+        started_at: Some(ago(from)),
+        completed_at: to.map(ago),
+    };
+    let mut test = demo_job(9_101_002, "test (ubuntu-24.04)", ago(720), 0);
+    "in_progress".clone_into(&mut test.status);
+    test.conclusion = None;
+    test.completed_at = None;
+    test.steps = vec![
+        step(1, "Set up job", 720, Some(700)),
+        step(2, "cargo test", 700, None),
+    ];
+    let mut deploy = demo_job(9_101_003, "deploy-preview", ago(540), 0);
+    "waiting".clone_into(&mut deploy.status);
+    deploy.conclusion = None;
+    deploy.runner_profile = String::new();
+    deploy.started_at = None;
+    deploy.completed_at = None;
+    let mut docs = demo_job(9_101_004, "docs", ago(890), 0);
+    docs.conclusion = Some("skipped".to_owned());
+    docs.runner_profile = String::new();
+    docs.started_at = None;
+    let mut mac = demo_job(9_101_006, "build (macos-15)", ago(860), 410);
+    mac.runner_profile = normalize_runner_profile(&["macos-15".to_owned()]);
+    vec![
+        demo_job(9_101_001, "build (ubuntu-24.04)", ago(870), 330),
+        test,
+        deploy,
+        docs,
+        mac,
+    ]
+}
+
+async fn demo_ci_active(
+    pool: &SqlitePool,
+    account_id: &str,
+    generation: i64,
+    pr: &DemoCiPr,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let started = now - Duration::minutes(15);
+    let mut run = demo_run(9_001_001, 7001, "CI", &pr.head_sha, started, now);
+    "in_progress".clone_into(&mut run.status);
+    run.conclusion = None;
+    demo_save_run(pool, account_id, generation, pr, run, demo_active_jobs(now)).await?;
+
+    // No run start and no job timestamps: the wait is measured from first observation.
+    let observed = now - Duration::minutes(4);
+    let mut queued = demo_run(
+        9_001_002,
+        7002,
+        "Release dry run",
+        &pr.head_sha,
+        observed,
+        now,
+    );
+    "queued".clone_into(&mut queued.status);
+    queued.conclusion = None;
+    queued.run_started_at = None;
+    let mut package = demo_job(9_101_005, "package", observed, 0);
+    package.workflow_id = Some(7002);
+    "queued".clone_into(&mut package.status);
+    package.conclusion = None;
+    package.created_at = None;
+    package.started_at = None;
+    package.completed_at = None;
+    demo_save_run(pool, account_id, generation, pr, queued, vec![package]).await?;
+    demo_ci_merge_group(pool, account_id, generation, pr, now).await?;
+    demo_link_check(pool, account_id, pr, &pr.head_sha, 9_001_001, 9_101_001).await
+}
+
+/// One finished merge queue run of the same pull request.
+async fn demo_ci_merge_group(
+    pool: &SqlitePool,
+    account_id: &str,
+    generation: i64,
+    pr: &DemoCiPr,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let started = now - Duration::minutes(10);
+    let merge_sha = format!("{:040x}", 9_001_003_i64);
+    let mut run = demo_run(9_001_003, 7003, "Merge Queue CI", &merge_sha, started, now);
+    "merge_group".clone_into(&mut run.event);
+    run.head_branch = Some(format!(
+        "gh-readonly-queue/{}/pr-{}-abc1234",
+        pr.base_ref, pr.number
+    ));
+    let mut check = demo_job(9_101_301, "merge-check", started, 180);
+    check.workflow_id = Some(7003);
+    demo_save_run(pool, account_id, generation, pr, run, vec![check]).await
+}
+
+async fn demo_ci_reruns(
+    pool: &SqlitePool,
+    account_id: &str,
+    generation: i64,
+    pr: &DemoCiPr,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let old_sha: String = sqlx::query(
+        "SELECT head_sha FROM check_runs
+         WHERE account_id = ?1 AND pr_id = ?2 AND head_sha <> ?3 AND conclusion = 'success'",
+    )
+    .bind(account_id)
+    .bind(pr.id)
+    .bind(pr.head_sha.as_str())
+    .fetch_one(pool)
+    .await?
+    .try_get("head_sha")?;
+
+    // (run, attempt, job, workflow, name, sha, minutes ago, conclusion)
+    let runs = [
+        (
+            9_006_001_i64,
+            1_i64,
+            9_106_001_i64,
+            7006_i64,
+            "CI",
+            &pr.head_sha,
+            80_i64,
+            "failure",
+        ),
+        (
+            9_006_001,
+            2,
+            9_106_002,
+            7006,
+            "CI",
+            &pr.head_sha,
+            40,
+            "failure",
+        ),
+        (
+            9_006_002,
+            1,
+            9_106_003,
+            7007,
+            "Security",
+            &pr.head_sha,
+            75,
+            "success",
+        ),
+        (
+            9_006_000, 1, 9_106_000, 7006, "CI", &old_sha, 300, "success",
+        ),
+    ];
+    for (run_id, attempt, job_id, workflow_id, name, sha, minutes, conclusion) in runs {
+        let started = now - Duration::minutes(minutes);
+        let mut run = demo_run(run_id, workflow_id, name, sha, started, now);
+        run.attempt = attempt;
+        run.conclusion = Some(conclusion.to_owned());
+        let job_name = if name == "Security" { "audit" } else { "build" };
+        let mut job = demo_job(job_id, job_name, started, 240);
+        job.workflow_id = Some(workflow_id);
+        job.conclusion = Some(conclusion.to_owned());
+        demo_save_run(pool, account_id, generation, pr, run, vec![job]).await?;
+    }
+    demo_link_check(pool, account_id, pr, &pr.head_sha, 9_006_001, 9_106_002).await?;
+    demo_link_check(pool, account_id, pr, &old_sha, 9_006_000, 9_106_000).await
+}
+
+async fn seed_demo_ci_timings(
+    pool: &SqlitePool,
+    account_id: &str,
+    generation: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let active = demo_ci_pr(pool, account_id, "PR_edge_01").await?;
+    demo_ci_baseline(pool, account_id, generation, &active, now).await?;
+    demo_ci_active(pool, account_id, generation, &active, now).await?;
+    let rerun = demo_ci_pr(pool, account_id, "PR_edge_06").await?;
+    demo_ci_reruns(pool, account_id, generation, &rerun, now).await?;
+    for pr in [active, rerun] {
+        crate::storage::upsert_pr_ci_fetch_state_guarded(
+            pool,
+            account_id,
+            generation,
+            pr.id,
+            Some(&pr.head_sha),
+            CiFetchState::Fresh,
+            None,
+            Some(now),
+            now,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// A second account with private data, including a PR ID that collides with the first one.

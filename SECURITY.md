@@ -21,6 +21,9 @@ Security fixes apply to the latest `0.7.x` release and the default branch.
 - The server binds to loopback by default. Exposure on any other address requires local authentication and an HTTPS reverse proxy.
 - Discovery can store metadata about repositories outside a saved selection. In selected mode, PR Horizon reads pull requests and issues only for the chosen repositories and skips the account-wide author search.
 - SQLite can hold private repository metadata, issue descriptions and recent comments. The dashboard renders issue text as plain text. Restrict access to the database and backups.
+- Actions collection reads run, job and step metadata only. It does not download job logs, artifacts or secrets.
+- The `runner_name` and `runner_group_name` fields are dropped before storage, so hostnames reported there never enter SQLite or the browser. Runner labels are stored as a normalized profile, so do not put internal hostnames in custom labels.
+- Workflow, job and step names can describe private systems. Protect them like other repository metadata.
 - Changing Scopes hides work outside the selection and keeps local history and preferences. Disconnect GitHub to clear local GitHub data. Existing backups may still contain this data.
 
 ## If a secret is exposed

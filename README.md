@@ -24,6 +24,7 @@ Version `v0.7.2` keeps your place in the queue when the dashboard updates. The l
 - Live read-only sync for the `Maintainer`, `My PRs`, and `My Issues` queues, with `ETag` caching on supported REST requests and a GraphQL budget reserve
 - If a sync stops before it can read every page, the dashboard shows `Partial coverage` and keeps previously fetched checks for the same commit
 - Expand `Partial coverage` after signing in to see which stage, repository, PR or field GitHub could not return. The server keeps up to 32 grouped entries in memory until the next sync, reconnection or restart. Repositories invisible to the connection can go undetected.
+- GitHub Actions queue wait, execution time and step timings in the Checks tab
 - Metadata-only PR Artifacts sync on API version `2026-03-10`, with `body` discarded during parsing and a `PR_HORIZON_ARTIFACTS_ENABLED` switch
 - An extended pull request timeline with `head_ref_deleted` detection
 - A dependency graph for stacked pull requests
@@ -95,7 +96,7 @@ Set `PR_HORIZON_PUBLIC_ORIGIN` to the origin you use to open the dashboard. Use 
 
 1. Sign in locally and choose **Set up GitHub App**.
 2. Choose **Verify access on GitHub**. Complete any sign-in challenge in the new tab. Leave the manual registration form blank and return to PR Horizon.
-3. Choose **Continue with manifest**. Review the [app registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) on GitHub and create the private app. It requests read access to metadata, pull requests, issues, checks and commit statuses.
+3. Choose **Continue with manifest**. Review the [app registration](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) on GitHub and create the private app. It requests read access to metadata, pull requests, issues, checks, commit statuses and Actions.
 4. Install the app on GitHub. Return to the dashboard and choose **Connect GitHub App** to authorize your account.
 5. Choose the repositories to monitor in PR Horizon and save the selection. The first sync starts automatically.
 
@@ -125,6 +126,20 @@ Use **Views** to save filters for pull requests or issues. Press `j` or `k` to m
 If you have an older version open, refresh the tab to load `v0.7.2` and enable automatic updates. The dashboard checks for a new build when it reconnects, when you return to the tab and once a minute while the tab is visible. After a deployment, it waits for a pause in activity with no open dialogs or pending edits, then reloads the page automatically.
 
 The URL keeps your filters. PR Horizon fetches the previously loaded pages again, up to 5,000 rows, and returns to the same pull request or issue. If that row has left the queue, the dashboard uses the previous scroll position. Keyboard navigation resumes from the focused row.
+
+## Read CI timings
+
+Open a pull request and choose **Checks**. Actions details are requested only when this tab is open, and **Refresh timings** asks for them again.
+
+Each job shows queue wait separately from execution time, with a note on how the wait was measured. Approximate values are labelled, and a missing timestamp appears as unavailable. Workflow execution time counts overlapping parallel jobs once. Total wall-clock time is shown next to it.
+
+A job is compared with the median of comparable successful runs from the last 30 days once at least three exist. Failed, cancelled and skipped runs are counted separately. Earlier attempts, merge queue runs and older commits are kept apart from the current HEAD.
+
+PR Horizon drops `runner_name` and `runner_group_name` before storage. If GitHub denies access, rate limits the request or returns part of the data, the tab says so and keeps the check runs visible.
+
+The timings need `Actions: Read`. An app registered before this permission was added must be updated in its GitHub settings, and the installation owner has to approve the change. A fine-grained token needs the same permission.
+
+This feature adds SQLite migration `0009`. Back up the database before upgrading.
 
 ## Track issues
 

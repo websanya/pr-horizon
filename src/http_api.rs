@@ -1463,11 +1463,24 @@ async fn pr_timeline(
     Ok(Json(page).into_response())
 }
 
+#[derive(Deserialize)]
+struct ChecksParams {
+    refresh: Option<bool>,
+}
+
 async fn pr_checks(
     State(state): State<AppState>,
+    Extension(services): Extension<P1Services>,
     Path(id): Path<String>,
+    params: Params<ChecksParams>,
 ) -> Result<Response, ApiError> {
+    let force_refresh = query(params)?.refresh.unwrap_or(false);
     require_pr(&state, &id).await?;
+    if !state.demo_mode
+        && let Some(sync) = &services.sync
+    {
+        sync.refresh_pr_ci_details(&id, force_refresh).await;
+    }
     let checks = storage::get_pr_checks(&state.pool, &state.account_id, &id)
         .await
         .map_err(internal)?;

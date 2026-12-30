@@ -5,8 +5,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::missing_errors_doc)]
 
+mod actions;
 mod issues;
 mod manifest_exchange;
+
+pub use actions::*;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;

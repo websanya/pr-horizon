@@ -140,8 +140,11 @@ export function usePrApi() {
     getTimeline: (id: string, cursor?: string, signal?: AbortSignal) =>
       request<TimelinePage>(`${prPath(id)}/timeline`, { query: { cursor }, signal }),
 
-    getChecks: (id: string, signal?: AbortSignal) =>
-      request<ChecksResponse>(`${prPath(id)}/checks`, { signal }),
+    getChecks: (id: string, signal?: AbortSignal, refresh?: boolean) =>
+      request<ChecksResponse>(`${prPath(id)}/checks`, {
+        query: refresh ? { refresh: true } : undefined,
+        signal,
+      }),
 
     getAnalytics: (days = 90, signal?: AbortSignal) =>
       request<AnalyticsResponse>('/analytics', { query: { days }, signal }),

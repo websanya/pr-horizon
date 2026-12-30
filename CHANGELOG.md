@@ -10,10 +10,10 @@ This release adds no migration. Upgrading from 0.7.x still runs migration 9, so 
 
 ### Changed
 
-- Raised contrast in both Horizon themes. `horizon-cloud` uses a `#F7F8F7` canvas, a `#FFFFFF` surface and a `#0A5D63` active fill, while `horizon-night` uses a `#0A171E` canvas, a `#162C37` surface and a `#82D4D7` accent. Borders now have two tiers. Table rows and dialogs use the lighter tier, while interactive controls, dependency graph nodes and scrollbars use the stronger `--prh-border-control`.
-- Restored role hue and icon separation between `Maintainer` (`--prh-incoming`) and `My PRs` / `My Issues` (`--prh-outgoing`), elevated the card containers in `Inbox` and `Issues`, and compacted the mobile `Inbox` header so it stays above the fold.
-- Removed opacity that dimmed text across the dashboard, corrected text color in drawers and dialogs, and replaced undefined font and border tokens. Added `prefers-contrast: more` and `forced-colors: active` media rules for users who request stronger contrast.
-- Redrew the brand assets as vector files (`HorizonMark`, standalone app and maskable icons, and daylight and night hero and clear-state illustrations, `horizon-cloud.svg`, `horizon-night.svg`, `horizon-cloud-clear.svg`, `horizon-night-clear.svg`). The PNG icons for the PWA are generated from them.
+- Raised contrast in both Horizon themes. `horizon-cloud` uses a `#F7F8F7` canvas, a `#FFFFFF` surface and a `#0A5D63` active fill, while `horizon-night` uses a `#0A171E` canvas, a `#162C37` surface and a `#82D4D7` accent. Borders now have two tiers. Table rows and dialogs use the lighter tier, while interactive controls, dependency graph nodes and scrollbars use the stronger `--prh-border-control` (#31, @websanya).
+- Restored role hue and icon separation between `Maintainer` (`--prh-incoming`) and `My PRs` / `My Issues` (`--prh-outgoing`), elevated the card containers in `Inbox` and `Issues`, and compacted the mobile `Inbox` header so it stays above the fold (#31, @websanya).
+- Removed opacity that dimmed text across the dashboard, corrected text color in drawers and dialogs, and replaced undefined font and border tokens. Added `prefers-contrast: more` and `forced-colors: active` media rules for users who request stronger contrast (#31, @websanya).
+- Redrew the brand assets as vector files (`HorizonMark`, standalone app and maskable icons, and daylight and night hero and clear-state illustrations, `horizon-cloud.svg`, `horizon-night.svg`, `horizon-cloud-clear.svg`, `horizon-night-clear.svg`). The PNG icons for the PWA are generated from them (#31, @websanya).
 
 ## [0.8.0] - 2026-12-30
 

@@ -25,8 +25,12 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 // True while the loaded response predates the check runs passed in by the parent.
 const checksDirty = ref(false)
+// True after a failed reload of a dirty snapshot, until a load succeeds or the PR or head changes.
+const staleSnapshot = ref(false)
 let controller: AbortController | null = null
 let sequence = 0
+// A forced refresh that has not finished yet; reloads that supersede it inherit it.
+let pendingRefresh = false
 
 const fallbackFingerprint = computed(() =>
   props.fallbackChecks
@@ -43,6 +47,8 @@ function cancel(): void {
 
 async function load(refresh = false): Promise<void> {
   if (!props.active || !props.prId) return
+  const force = refresh || pendingRefresh
+  pendingRefresh = force
   cancel()
   const request = new AbortController()
   const current = sequence
@@ -50,18 +56,23 @@ async function load(refresh = false): Promise<void> {
   loading.value = true
   error.value = null
   try {
-    const result = await api.getChecks(props.prId, request.signal, refresh)
+    const result = await api.getChecks(props.prId, request.signal, force)
     if (current !== sequence || request.signal.aborted) return
     response.value = result
     checksDirty.value = false
+    staleSnapshot.value = false
   } catch (cause) {
     if (current !== sequence || request.signal.aborted) return
     if (cause instanceof Error && cause.name === 'AbortError') return
+    staleSnapshot.value = checksDirty.value && response.value !== null
     error.value = response.value
       ? 'Could not refresh step timings. Showing the last loaded data.'
       : 'Could not load step timings. Showing the check runs loaded with this pull request.'
   } finally {
-    if (current === sequence) loading.value = false
+    if (current === sequence) {
+      loading.value = false
+      pendingRefresh = false
+    }
   }
 }
 
@@ -71,10 +82,12 @@ watch(
   [() => props.prId, () => props.headSha, () => props.active, fallbackFingerprint],
   ([id, sha, active, fingerprint], [oldId, oldSha, , oldFingerprint]) => {
     if (id !== oldId || sha !== oldSha) {
+      pendingRefresh = false
       cancel()
       response.value = null
       error.value = null
       checksDirty.value = false
+      staleSnapshot.value = false
     } else if (fingerprint !== oldFingerprint) {
       checksDirty.value = true
     }
@@ -115,18 +128,28 @@ interface Section {
 const sections = computed<Section[]>(() => {
   const list: Section[] = []
   const hasCurrent = currentHeadWorkflows.value.length > 0
+  const stale = checksDirty.value && staleSnapshot.value
   if (hasCurrent) {
-    list.push({ key: 'current', title: 'Actions workflows', collapsible: false, note: null, workflows: currentHeadWorkflows.value, checks: [] })
-  }
-  if (!hasCurrent || headChecks.value.length) {
     list.push({
+      key: 'current',
+      title: stale ? 'Actions workflows (stale snapshot)' : 'Actions workflows',
+      collapsible: stale,
+      note: null,
+      workflows: currentHeadWorkflows.value,
+      checks: [],
+    })
+  }
+  if (!hasCurrent || stale || headChecks.value.length) {
+    const runs: Section = {
       key: 'runs',
-      title: hasCurrent ? `Raw check runs (${headChecks.value.length})` : 'Check runs',
-      collapsible: hasCurrent,
+      title: stale ? 'Check runs (current)' : hasCurrent ? `Raw check runs (${headChecks.value.length})` : 'Check runs',
+      collapsible: hasCurrent && !stale,
       note: null,
       workflows: [],
       checks: headChecks.value,
-    })
+    }
+    if (stale) list.unshift(runs)
+    else list.push(runs)
   }
   if (priorAttempts.value.length) {
     list.push({

@@ -67,12 +67,16 @@ const busyKey = ref<string | null>(null)
 const filtersOpen = ref(false)
 
 let seq = 0
+// Bumped on tab or repo change so that older actions leave the new view alone.
+let navEpoch = 0
 let controller: AbortController | null = null
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
 const displayName = computed(() => props.me?.name?.trim() || props.me?.login || '')
 
 const activeRepoCount = computed(() => new Set(entries.value.map((entry) => entry.repo)).size)
+
+const currentKey = computed(() => `${tab.value}|${repo.value.trim()}|${q.value.trim()}`)
 
 const unreadDisplay = computed(() => {
   if (error.value || (!hasLoaded.value && !loading.value)) return props.restoreCount ?? entries.value.length
@@ -86,7 +90,7 @@ const coverageSuffix = computed(() => {
 })
 
 const subtitle = computed(() => {
-  if (loading.value && (!hasLoaded.value || loadedKey.value !== `${tab.value}|${repo.value.trim()}|${q.value.trim()}`)) return 'Loading updates\u2026'
+  if (loading.value && (!hasLoaded.value || loadedKey.value !== currentKey.value)) return 'Loading updates\u2026'
   if (error.value) return 'Unable to load updates.'
   if (tab.value === 'unread') {
     const count = unreadDisplay.value
@@ -120,7 +124,7 @@ const filterCount = computed(() => {
 
 const canClearFilters = computed(() => Boolean(repo.value.trim() || q.value.trim()))
 
-const filtersVisible = computed(() => filtersOpen.value || filterCount.value > 0)
+const filtersVisible = computed(() => filtersOpen.value)
 
 function initials(author: string, isBot = false): string {
   if (isBot) return 'BOT'
@@ -221,7 +225,7 @@ function mergePrs(current: Map<string, InboxEntry>, pr: PrListItem): void {
   current.set(pr.id, prEntry(merged, mergedRoles.includes('maintainer') ? 'maintainer' : 'mine'))
 }
 
-async function fetchInbox(): Promise<void> {
+async function fetchInbox(keepActionError = false): Promise<void> {
   controller?.abort()
   const next = new AbortController()
   controller = next
@@ -308,6 +312,7 @@ async function fetchInbox(): Promise<void> {
 
     loadedKey.value = `${tab.value}|${repoValue}|${qValue}`
     hasLoaded.value = true
+    if (!keepActionError) actionError.value = ''
     emit('loaded')
   } catch {
     if (next.signal.aborted) return
@@ -322,11 +327,12 @@ async function fetchInbox(): Promise<void> {
 
 function scheduleFetch(): void {
   if (debounceTimer) clearTimeout(debounceTimer)
-  debounceTimer = setTimeout(fetchInbox, 250)
+  debounceTimer = setTimeout(() => void fetchInbox(), 250)
 }
 
 async function markEntryRead(entry: InboxEntry): Promise<void> {
   if (busyKey.value) return
+  const startEpoch = navEpoch
   busyKey.value = entry.key
   actionError.value = ''
   const oldIndex = entries.value.findIndex((item) => item.key === entry.key)
@@ -341,11 +347,14 @@ async function markEntryRead(entry: InboxEntry): Promise<void> {
     emit('changed')
     await fetchInbox()
   } catch {
-    actionError.value = 'Could not mark item as read. Refreshing list.'
-    await fetchInbox()
+    // After navigation the watcher has already refetched, so the error is obsolete.
+    if (startEpoch === navEpoch) {
+      actionError.value = 'Could not mark item as read. Refreshing list.'
+      await fetchInbox(true)
+    }
   } finally {
     await nextTick()
-    restoreFocusAfterMark(oldIndex)
+    if (startEpoch === navEpoch) restoreFocusAfterMark(oldIndex)
     busyKey.value = null
   }
 }
@@ -424,12 +433,20 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
-watch(tab, () => void fetchInbox())
-watch(repo, () => void fetchInbox())
+watch(tab, () => {
+  navEpoch++
+  actionError.value = ''
+  void fetchInbox()
+})
+watch(repo, () => {
+  navEpoch++
+  void fetchInbox()
+})
 watch(q, scheduleFetch)
 watch(() => props.revision, () => void fetchInbox())
 
 onMounted(() => {
+  if (filterCount.value > 0) filtersOpen.value = true
   window.addEventListener('keydown', onKeydown)
   void fetchInbox()
 })
@@ -565,7 +582,7 @@ defineExpose({
       </li>
     </ul>
 
-    <div v-else-if="!loading && !error" class="done-view">
+    <div v-else-if="!loading && !error && loadedKey === currentKey" class="done-view">
       <template v-if="hasLoaded && !truncated && tab === 'unread' && !repo.trim() && !q.trim() && coverageComplete && !syncing && !issuesUnavailable">
         <HorizonScene variant="clear" :dark="dark" />
         <h2 tabindex="-1">You're all caught up</h2>

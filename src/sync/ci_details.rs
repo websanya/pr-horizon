@@ -1,6 +1,8 @@
 //! Lazy, coalesced refresh of the GitHub Actions details of one pull request.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -11,8 +13,8 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use super::{
-    Inner, Pass, PassError, REST_BUDGET_RESERVE, SyncCoordinator, merge_budget,
-    rest_reserve_reached, schedule, still_current,
+    BaselineEntry, FlightKey, FlightState, Inner, Pass, PassError, REST_BUDGET_RESERVE,
+    SyncCoordinator, merge_backoff, merge_budget, rest_reserve_reached, schedule, still_current,
 };
 use crate::ci_timings::{CiFetchState, CiJobInput, CiRunInput};
 use crate::domain::{CoverageReport, RateBudgetView};
@@ -37,7 +39,10 @@ const CI_MAX_BASELINE_FETCHES: usize = 5;
 const CI_FORBIDDEN_BACKOFF_SECS: i64 = 60;
 const CI_MAX_ETAGS: usize = 1000;
 const CI_BASELINE_COOLDOWN: Duration = Duration::from_secs(300);
+const CI_BASELINE_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
+const CI_TERMINAL_QUERY_CHUNK: usize = 500;
 const CI_MAX_BASELINE_CHECKS: usize = 512;
+const CI_MAX_FINGERPRINTS: usize = 1024;
 const CI_RETENTION_DAYS: i64 = 35;
 const MIN_BASELINE_JOBS: u32 = 3;
 
@@ -54,6 +59,7 @@ const REASON_TRUNCATED: &str = "truncated_runs";
 const REASON_REQUEST_FAILED: &str = "request_failed";
 const REASON_INTERNAL: &str = "internal";
 
+#[derive(Clone)]
 struct CiTarget {
     repo_id: String,
     owner: String,
@@ -65,7 +71,9 @@ struct CiTarget {
 }
 
 struct CiCheck {
+    id: String,
     head_sha: String,
+    attempt: Option<i64>,
     status: String,
     details_url: Option<String>,
 }
@@ -82,6 +90,11 @@ struct CiPr {
     run_ids: Vec<i64>,
     truncated: bool,
     head_has_checks: bool,
+    /// HEAD runs already stored as completed with all jobs.
+    cached_terminal: BTreeSet<i64>,
+    checks_fingerprint: u64,
+    /// The checks as read at the start of the pass.
+    checks: Vec<CiCheck>,
 }
 
 impl CiPr {
@@ -91,8 +104,12 @@ impl CiPr {
             .chain(&self.unfinished_run_ids)
             .copied()
             .collect();
-        (self.run_ids, self.truncated) =
-            prioritized_run_ids(&self.head_run_ids, &merge_ids, &self.older_run_ids);
+        (self.run_ids, self.truncated) = prioritized_run_ids(
+            &self.head_run_ids,
+            &merge_ids,
+            &self.older_run_ids,
+            &self.cached_terminal,
+        );
     }
 }
 
@@ -102,6 +119,14 @@ struct CiSession {
     deadline: Instant,
     /// Kept only once every discovered run was stored.
     merge_etag: Option<(String, Option<String>)>,
+}
+
+enum MetaUpdate {
+    Updated,
+    /// The stored row is newer than the fetched metadata.
+    Stale,
+    /// There is no complete stored attempt to update.
+    Missing,
 }
 
 #[derive(Default)]
@@ -182,18 +207,78 @@ impl CiError {
 /// Releases the per pull request flight, also on panic or cancellation.
 struct FlightGuard {
     inner: Arc<Inner>,
-    pr_id: String,
-    notify: Arc<Notify>,
+    key: FlightKey,
+    flight: Arc<FlightState>,
+    released: bool,
+}
+
+impl FlightGuard {
+    /// Returns `true` when a queued forced pass must run on this flight, otherwise releases it.
+    /// Both happen under the map lock that joining callers hold, so no request is lost.
+    fn next_forced_pass(&mut self, forced: bool) -> bool {
+        let mut flights = self
+            .inner
+            .in_flight_ci
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !forced && self.flight.force_pending.swap(false, Ordering::SeqCst) {
+            self.flight.forced.store(true, Ordering::SeqCst);
+            return true;
+        }
+        flights.remove(&self.key);
+        self.released = true;
+        drop(flights);
+        self.flight.notify.notify_waiters();
+        false
+    }
 }
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         self.inner
             .in_flight_ci
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.pr_id);
-        self.notify.notify_waiters();
+            .remove(&self.key);
+        self.flight.notify.notify_waiters();
+    }
+}
+
+type BaselineKey = (i64, String, i64, String);
+
+/// Holds the `InFlight` reservation of a baseline check. Dropping it unfinished releases it.
+struct BaselineGuard {
+    inner: Arc<Inner>,
+    key: BaselineKey,
+    finished: bool,
+}
+
+impl BaselineGuard {
+    fn finish(mut self, cooldown: Duration) {
+        self.inner
+            .ci_baseline_checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                self.key.clone(),
+                BaselineEntry::Until(std::time::Instant::now() + cooldown),
+            );
+        self.finished = true;
+    }
+}
+
+impl Drop for BaselineGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.inner
+                .ci_baseline_checked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.key);
+        }
     }
 }
 
@@ -240,13 +325,20 @@ fn linked_run_ids(checks: &[CiCheck], target: &CiTarget) -> (Vec<i64>, Vec<i64>)
 /// Orders the runs of one pass, and reports whether a HEAD or merge run was left out.
 ///
 /// Leaving out runs of older commits is not a truncation.
-fn prioritized_run_ids(head: &[i64], merge: &[i64], older: &[i64]) -> (Vec<i64>, bool) {
+fn prioritized_run_ids(
+    head: &[i64],
+    merge: &[i64],
+    older: &[i64],
+    cached_terminal: &BTreeSet<i64>,
+) -> (Vec<i64>, bool) {
     let mut seen = BTreeSet::new();
-    let head: Vec<i64> = head
+    let mut head: Vec<i64> = head
         .iter()
         .copied()
         .filter(|run_id| seen.insert(*run_id))
         .collect();
+    // Stable: unfinished and uncached runs first, original order within each group.
+    head.sort_by_key(|run_id| cached_terminal.contains(run_id));
     let merge: Vec<i64> = merge
         .iter()
         .copied()
@@ -259,6 +351,26 @@ fn prioritized_run_ids(head: &[i64], merge: &[i64], older: &[i64]) -> (Vec<i64>,
     ordered.extend(older.iter().copied().filter(|run_id| seen.insert(*run_id)));
     ordered.truncate(CI_MAX_RUNS_PER_PR);
     (ordered, truncated)
+}
+
+fn ci_fingerprint(head_sha: Option<&str>, checks: &[CiCheck]) -> u64 {
+    let mut entries: Vec<_> = checks
+        .iter()
+        .map(|check| {
+            (
+                check.head_sha.as_str(),
+                check.id.as_str(),
+                check.attempt,
+                check.status.as_str(),
+                check.details_url.as_deref(),
+            )
+        })
+        .collect();
+    entries.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    head_sha.hash(&mut hasher);
+    entries.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn has_active_head_check(checks: &[CiCheck], head_sha: Option<&str>) -> bool {
@@ -335,10 +447,15 @@ fn attempt_input(
 impl SyncCoordinator {
     /// Refreshes cached Actions details. Failures are recorded as fetch state, never returned.
     pub async fn refresh_pr_ci_details(&self, pr_id: &str, force_refresh: bool) {
-        let guard = match self.claim_ci_flight(pr_id) {
+        let Some((key, target)) = self.ci_flight_key(pr_id).await else {
+            return;
+        };
+        let generation = key.0;
+        let mut guard = match self.claim_ci_flight(key.clone(), force_refresh) {
             Ok(guard) => guard,
-            Err(notify) => {
-                self.follow_ci_flight(pr_id, &notify).await;
+            Err(flight) => {
+                // The claim has already queued a forced request on the flight.
+                self.follow_ci_flight(&key, &flight).await;
                 return;
             }
         };
@@ -346,9 +463,24 @@ impl SyncCoordinator {
         let id = pr_id.to_owned();
         // Detached from the request, so a rotated token is saved even if the client leaves.
         let task = tokio::spawn(async move {
-            let _guard = guard;
-            if let Err(error) = coordinator.run_ci_refresh(&id, force_refresh).await {
-                tracing::warn!(reason = error.reason(), "CI detail refresh stopped");
+            let mut forced = force_refresh;
+            let mut after_flight = false;
+            loop {
+                let pass = coordinator.run_ci_refresh(
+                    generation,
+                    &id,
+                    target.clone(),
+                    forced,
+                    after_flight,
+                );
+                if let Err(error) = pass.await {
+                    tracing::warn!(reason = error.reason(), "CI detail refresh stopped");
+                }
+                if !guard.next_forced_pass(forced) {
+                    break;
+                }
+                forced = true;
+                after_flight = true;
             }
         });
         if task.await.is_err() {
@@ -356,52 +488,83 @@ impl SyncCoordinator {
         }
     }
 
-    fn claim_ci_flight(&self, pr_id: &str) -> Result<FlightGuard, Arc<Notify>> {
+    /// The flight key and the work it stands for, read together so they always agree.
+    async fn ci_flight_key(&self, pr_id: &str) -> Option<(FlightKey, CiTarget)> {
+        match self.ci_target(pr_id).await {
+            Ok(found) => found.map(|(generation, target)| {
+                let key = (generation, pr_id.to_owned(), target.head_sha.clone());
+                (key, target)
+            }),
+            Err(error) => {
+                tracing::warn!(reason = error.reason(), "CI detail refresh stopped");
+                None
+            }
+        }
+    }
+
+    fn claim_ci_flight(
+        &self,
+        key: FlightKey,
+        forced: bool,
+    ) -> Result<FlightGuard, Arc<FlightState>> {
         let mut flights = self
             .inner
             .in_flight_ci
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(notify) = flights.get(pr_id) {
-            return Err(Arc::clone(notify));
+        if let Some(flight) = flights.get(&key) {
+            // Queued under the map lock, so the owner cannot release the flight in between.
+            if forced && !flight.forced.load(Ordering::SeqCst) {
+                flight.force_pending.store(true, Ordering::SeqCst);
+            }
+            return Err(Arc::clone(flight));
         }
-        let notify = Arc::new(Notify::new());
-        flights.insert(pr_id.to_owned(), Arc::clone(&notify));
+        let flight = Arc::new(FlightState {
+            notify: Notify::new(),
+            forced: AtomicBool::new(forced),
+            force_pending: AtomicBool::new(false),
+        });
+        flights.insert(key.clone(), Arc::clone(&flight));
         Ok(FlightGuard {
             inner: Arc::clone(&self.inner),
-            pr_id: pr_id.to_owned(),
-            notify,
+            key,
+            flight,
+            released: false,
         })
     }
 
-    fn ci_flight_is(&self, pr_id: &str, notify: &Arc<Notify>) -> bool {
+    fn ci_flight_is(&self, key: &FlightKey, flight: &Arc<FlightState>) -> bool {
         self.inner
             .in_flight_ci
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(pr_id)
-            .is_some_and(|current| Arc::ptr_eq(current, notify))
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
     }
 
-    async fn follow_ci_flight(&self, pr_id: &str, notify: &Arc<Notify>) {
+    async fn follow_ci_flight(&self, key: &FlightKey, flight: &Arc<FlightState>) {
         // Created before the re-check, so a release in between cannot be missed.
-        let notified = notify.notified();
-        if self.ci_flight_is(pr_id, notify) {
+        let notified = flight.notify.notified();
+        if self.ci_flight_is(key, flight) {
             notified.await;
         }
     }
 
-    async fn run_ci_refresh(&self, pr_id: &str, force_refresh: bool) -> Result<(), CiError> {
+    async fn run_ci_refresh(
+        &self,
+        generation: i64,
+        pr_id: &str,
+        target: CiTarget,
+        force_refresh: bool,
+        after_flight: bool,
+    ) -> Result<(), CiError> {
         let inner = &self.inner;
-        let generation = storage::get_connection_generation(&inner.pool, &inner.account_id).await?;
-        let Some(target) = self.ci_target(pr_id).await? else {
-            return Ok(());
-        };
         let checks = self.ci_checks(pr_id).await?;
         let (head_run_ids, older_run_ids) = linked_run_ids(&checks, &target);
         let head_has_checks = checks
             .iter()
             .any(|check| target.head_sha.as_deref() == Some(check.head_sha.as_str()));
+        let checks_fingerprint = ci_fingerprint(target.head_sha.as_deref(), &checks);
         let mut pr = CiPr {
             pr_id: pr_id.to_owned(),
             generation,
@@ -412,8 +575,14 @@ impl SyncCoordinator {
             run_ids: Vec::new(),
             truncated: false,
             head_has_checks,
+            cached_terminal: BTreeSet::new(),
+            checks_fingerprint,
+            checks,
         };
-        if self.ci_cache_current(&pr, &checks, force_refresh).await? {
+        if self
+            .ci_cache_current(&pr, &pr.checks, force_refresh, after_flight)
+            .await?
+        {
             return Ok(());
         }
         pr.unfinished_run_ids = self
@@ -422,6 +591,7 @@ impl SyncCoordinator {
             .into_iter()
             .filter_map(|(run_id, unfinished)| unfinished.then_some(run_id))
             .collect();
+        pr.cached_terminal = self.cached_terminal_ci_runs(&pr).await?;
         pr.prioritize(&[]);
         if pr.run_ids.is_empty() && !pr.target.in_merge_queue {
             return self.record_no_runs(&pr).await;
@@ -429,7 +599,7 @@ impl SyncCoordinator {
         let budget = storage::get_rate_budget(&inner.pool, &inner.account_id)
             .await?
             .unwrap_or_else(empty_budget);
-        if let Some(reason) = self.ci_blocked(&budget).await {
+        if let Some(reason) = self.ci_blocked(pr.generation, &budget).await {
             return self
                 .degrade_ci(&pr, CiFetchState::Unavailable, reason)
                 .await;
@@ -463,7 +633,9 @@ impl SyncCoordinator {
         else {
             return Ok(None);
         };
-        pr.generation = record.generation;
+        if record.generation != pr.generation {
+            return Err(CiError::Cancelled);
+        }
         let mut pass = ci_pass(record.generation, budget);
         match self.access_token(&record, &mut pass).await {
             Ok(()) => {}
@@ -490,14 +662,19 @@ impl SyncCoordinator {
             return Ok(());
         }
         if session.pr.run_ids.is_empty() && tally.failure.is_none() {
-            self.keep_merge_etag(&mut session);
+            if !session.pr.truncated && !tally.partial {
+                self.keep_merge_etag(&mut session);
+            }
             return self.record_no_runs(&session.pr).await;
         }
+        self.settle_ci_fingerprint(&mut session.pr).await?;
         self.record_ci_outcome(&session.pr, &tally).await?;
         if tally.failure.is_some() || tally.low_budget {
             return Ok(());
         }
-        self.keep_merge_etag(&mut session);
+        if !session.pr.truncated && !tally.partial {
+            self.keep_merge_etag(&mut session);
+        }
         for ((workflow_id, event), runs) in tally.workflows {
             self.backfill_ci_baseline(&mut session, workflow_id, &event, &runs)
                 .await?;
@@ -594,12 +771,14 @@ impl SyncCoordinator {
         }
     }
 
-    async fn ci_target(&self, pr_id: &str) -> Result<Option<CiTarget>, CiError> {
+    /// The connection generation and the target of a pull request, from one statement.
+    async fn ci_target(&self, pr_id: &str) -> Result<Option<(i64, CiTarget)>, CiError> {
         let row = sqlx::query(
-            "SELECT p.base_repo_id, r.owner, r.name, p.head_sha, p.number, p.base_ref,
-               p.in_merge_queue
+            "SELECT a.connection_generation, p.base_repo_id, r.owner, r.name, p.head_sha,
+               p.number, p.base_ref, p.in_merge_queue
              FROM pull_requests p
              JOIN repositories r ON r.account_id = p.account_id AND r.id = p.base_repo_id
+             JOIN accounts a ON a.id = p.account_id
              WHERE p.account_id = ?1 AND p.id = ?2",
         )
         .bind(&self.inner.account_id)
@@ -609,7 +788,7 @@ impl SyncCoordinator {
         let Some(row) = row else {
             return Ok(None);
         };
-        Ok(Some(CiTarget {
+        let target = CiTarget {
             repo_id: row.try_get("base_repo_id")?,
             owner: row.try_get("owner")?,
             name: row.try_get("name")?,
@@ -617,12 +796,13 @@ impl SyncCoordinator {
             number: row.try_get("number")?,
             base_ref: row.try_get("base_ref")?,
             in_merge_queue: row.try_get("in_merge_queue")?,
-        }))
+        };
+        Ok(Some((row.try_get("connection_generation")?, target)))
     }
 
     async fn ci_checks(&self, pr_id: &str) -> Result<Vec<CiCheck>, CiError> {
         let rows = sqlx::query(
-            "SELECT head_sha, status, details_url FROM check_runs
+            "SELECT id, head_sha, attempt, status, details_url FROM check_runs
              WHERE account_id = ?1 AND pr_id = ?2 ORDER BY id",
         )
         .bind(&self.inner.account_id)
@@ -632,7 +812,9 @@ impl SyncCoordinator {
         rows.iter()
             .map(|row| {
                 Ok(CiCheck {
+                    id: row.try_get("id")?,
                     head_sha: row.try_get("head_sha")?,
+                    attempt: row.try_get("attempt")?,
                     status: row.try_get("status")?,
                     details_url: row.try_get("details_url")?,
                 })
@@ -661,6 +843,153 @@ impl SyncCoordinator {
         Ok(runs)
     }
 
+    async fn cached_terminal_ci_runs(&self, pr: &CiPr) -> Result<BTreeSet<i64>, CiError> {
+        let mut terminal = BTreeSet::new();
+        for chunk in pr.head_run_ids.chunks(CI_TERMINAL_QUERY_CHUNK) {
+            let ids = serde_json::to_string(chunk).map_err(|_| CiError::Internal)?;
+            let found: Vec<i64> = sqlx::query_scalar(
+                "SELECT w.run_id FROM ci_workflow_runs w
+                 WHERE w.account_id = ?1 AND w.repo_id = ?2
+                   AND w.run_id IN (SELECT value FROM json_each(?3))
+                   AND w.status = 'completed' AND w.jobs_complete = 1
+                   AND w.attempt = (SELECT max(l.attempt) FROM ci_workflow_runs l
+                     WHERE l.account_id = w.account_id AND l.repo_id = w.repo_id
+                       AND l.run_id = w.run_id)",
+            )
+            .bind(&self.inner.account_id)
+            .bind(&pr.target.repo_id)
+            .bind(ids)
+            .fetch_all(&self.inner.pool)
+            .await?;
+            terminal.extend(found);
+        }
+        let target = &pr.target;
+        let unfinished = pr.checks.iter().filter(|check| {
+            target.head_sha.as_deref() == Some(check.head_sha.as_str())
+                && check.status != "completed"
+        });
+        for (run_id, _) in unfinished
+            .filter_map(|check| check.details_url.as_deref())
+            .filter_map(|url| parse_actions_run_url(url, &target.owner, &target.name))
+        {
+            terminal.remove(&run_id);
+        }
+        Ok(terminal)
+    }
+
+    /// A pass writes check attempts itself, which must not read as a check change afterwards.
+    /// Any other change meanwhile keeps the old fingerprint, so the next request refreshes.
+    async fn settle_ci_fingerprint(&self, pr: &mut CiPr) -> Result<(), CiError> {
+        let mut checks = self.ci_checks(&pr.pr_id).await?;
+        let head_sha = pr.target.head_sha.as_deref();
+        let settled = ci_fingerprint(head_sha, &checks);
+        for (check, before) in checks.iter_mut().zip(&pr.checks) {
+            check.attempt = before.attempt;
+        }
+        if ci_fingerprint(head_sha, &checks) == pr.checks_fingerprint {
+            pr.checks_fingerprint = settled;
+        }
+        Ok(())
+    }
+
+    fn ci_checks_changed(&self, pr: &CiPr) -> bool {
+        self.inner
+            .ci_checks_fingerprint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(pr.generation, pr.pr_id.clone()))
+            .is_some_and(|stored| *stored != pr.checks_fingerprint)
+    }
+
+    fn remember_ci_checks(&self, pr: &CiPr) {
+        let key = (pr.generation, pr.pr_id.clone());
+        let mut fingerprints = self
+            .inner
+            .ci_checks_fingerprint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if fingerprints.len() >= CI_MAX_FINGERPRINTS && !fingerprints.contains_key(&key) {
+            fingerprints.clear();
+        }
+        fingerprints.insert(key, pr.checks_fingerprint);
+    }
+
+    /// Updates the metadata of the latest attempt after its jobs answered `304`.
+    async fn update_ci_run_meta(
+        &self,
+        generation: i64,
+        repo_id: &str,
+        run: &ActionsRunMeta,
+    ) -> Result<MetaUpdate, CiError> {
+        let mut tx = self.inner.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current =
+            sqlx::query("SELECT 1 FROM accounts WHERE id = ?1 AND connection_generation = ?2")
+                .bind(&self.inner.account_id)
+                .bind(generation)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current.is_none() {
+            return Err(CiError::Cancelled);
+        }
+        let stored = sqlx::query(
+            "SELECT status, updated_at, jobs_complete FROM ci_workflow_runs
+             WHERE account_id = ?1 AND repo_id = ?2 AND run_id = ?3 AND attempt = ?4",
+        )
+        .bind(&self.inner.account_id)
+        .bind(repo_id)
+        .bind(run.run_id)
+        .bind(run.attempt)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(stored) = stored else {
+            return Ok(MetaUpdate::Missing);
+        };
+        if !stored.try_get::<bool, _>("jobs_complete")? {
+            return Ok(MetaUpdate::Missing);
+        }
+        let status: String = stored.try_get("status")?;
+        let updated_at: Option<DateTime<Utc>> = stored.try_get("updated_at")?;
+        let newer = (status == "completed" && run.status != "completed")
+            || updated_at
+                .zip(run.updated_at)
+                .is_some_and(|(stored_at, fetched_at)| fetched_at < stored_at);
+        if newer {
+            return Ok(MetaUpdate::Stale);
+        }
+        let updated = sqlx::query(
+            "UPDATE ci_workflow_runs SET workflow_id = ?5, workflow_name = ?6, head_sha = ?7,
+               head_branch = coalesce(?8, head_branch), event = ?9, status = ?10,
+               conclusion = ?11, html_url = ?12, created_at = coalesce(?13, created_at),
+               run_started_at = coalesce(?14, run_started_at),
+               updated_at = coalesce(?15, updated_at), fetched_at = ?16
+             WHERE account_id = ?1 AND repo_id = ?2 AND run_id = ?3 AND attempt = ?4",
+        )
+        .bind(&self.inner.account_id)
+        .bind(repo_id)
+        .bind(run.run_id)
+        .bind(run.attempt)
+        .bind(run.workflow_id)
+        .bind(run.workflow_name.as_str())
+        .bind(run.head_sha.as_str())
+        .bind(run.head_branch.as_deref())
+        .bind(run.event.as_str())
+        .bind(run.status.as_str())
+        .bind(run.conclusion.as_deref())
+        .bind(run.html_url.as_deref())
+        .bind(run.created_at)
+        .bind(run.run_started_at)
+        .bind(run.updated_at)
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            return Ok(MetaUpdate::Missing);
+        }
+        tx.commit().await?;
+        Ok(MetaUpdate::Updated)
+    }
+
     async fn has_cached_ci(&self, pr: &CiPr) -> Result<bool, CiError> {
         Ok(!self.stored_ci_runs(pr).await?.is_empty())
     }
@@ -670,6 +999,7 @@ impl SyncCoordinator {
         pr: &CiPr,
         checks: &[CiCheck],
         force_refresh: bool,
+        after_flight: bool,
     ) -> Result<bool, CiError> {
         let row = sqlx::query(
             "SELECT head_sha, state, reason, last_fetched_at, last_attempted_at
@@ -695,7 +1025,7 @@ impl SyncCoordinator {
         let refused = within(attempted, CI_FORBIDDEN_BACKOFF_SECS);
         if force_refresh {
             return Ok((reason == Some(REASON_FORBIDDEN) && refused)
-                || within(attempted, CI_FORCE_COOLDOWN_SECS));
+                || (!after_flight && within(attempted, CI_FORCE_COOLDOWN_SECS)));
         }
         if matches!(reason, Some(REASON_FORBIDDEN | REASON_NOT_FOUND)) && refused {
             return Ok(true);
@@ -713,6 +1043,9 @@ impl SyncCoordinator {
             ) || (state == CiFetchState::Unknown && reason.is_none());
             return Ok(retryable && within(attempted, CI_RETRY_THROTTLE_SECS));
         }
+        if self.ci_checks_changed(pr) {
+            return Ok(false);
+        }
         let active = has_active_head_check(checks, head.as_deref())
             || self
                 .stored_ci_runs(pr)
@@ -727,7 +1060,7 @@ impl SyncCoordinator {
         Ok(within(fetched, ttl))
     }
 
-    async fn ci_blocked(&self, budget: &RateBudgetView) -> Option<&'static str> {
+    async fn ci_blocked(&self, generation: i64, budget: &RateBudgetView) -> Option<&'static str> {
         let now = Utc::now();
         let paused = budget.backoff_until.is_some_and(|until| until > now)
             || self
@@ -735,7 +1068,7 @@ impl SyncCoordinator {
                 .ci_backoff_until
                 .lock()
                 .await
-                .is_some_and(|until| until > now);
+                .is_some_and(|(owner, until)| owner == generation && until > now);
         if paused {
             return Some(REASON_LIMITED);
         }
@@ -772,7 +1105,7 @@ impl SyncCoordinator {
     ) -> Result<(), CiError> {
         let now = Utc::now();
         let fetched = matches!(state, CiFetchState::Fresh | CiFetchState::Partial).then_some(now);
-        storage::upsert_pr_ci_fetch_state_guarded(
+        let written = storage::upsert_pr_ci_fetch_state_guarded(
             &self.inner.pool,
             &self.inner.account_id,
             pr.generation,
@@ -784,6 +1117,12 @@ impl SyncCoordinator {
             now,
         )
         .await?;
+        if !written {
+            return Err(CiError::Cancelled);
+        }
+        if fetched.is_some() {
+            self.remember_ci_checks(pr);
+        }
         Ok(())
     }
 
@@ -804,6 +1143,7 @@ impl SyncCoordinator {
     /// Applies the per request timeout and remembers rate limits.
     async fn ci_bounded<T>(
         &self,
+        generation: i64,
         deadline: Instant,
         request: impl Future<Output = Result<T, GitHubError>>,
     ) -> Result<T, CiError> {
@@ -820,8 +1160,12 @@ impl SyncCoordinator {
                         .and_then(|secs| i64::try_from(secs).ok())
                         .unwrap_or(CI_FORBIDDEN_BACKOFF_SECS)
                         .clamp(1, 86_400);
-                    *self.inner.ci_backoff_until.lock().await =
-                        Some(Utc::now() + TimeDelta::seconds(secs));
+                    let until = Utc::now() + TimeDelta::seconds(secs);
+                    merge_backoff(
+                        &mut *self.inner.ci_backoff_until.lock().await,
+                        generation,
+                        until,
+                    );
                 }
                 Err(error.into())
             }
@@ -859,7 +1203,10 @@ impl SyncCoordinator {
         }
         self.ensure_current(&session.pass).await?;
         let target = &session.pr.target;
-        let key = format!("ci_mg:{}:{}", target.repo_id, target.number);
+        let key = format!(
+            "ci_mg:{}:{}:{}",
+            target.repo_id, target.base_ref, target.number
+        );
         let cached = storage::cached_merge_group_run_ids(
             &self.inner.pool,
             &self.inner.account_id,
@@ -881,7 +1228,10 @@ impl SyncCoordinator {
             target.number,
             etag.as_deref(),
         );
-        let found = match self.ci_bounded(session.deadline, request).await? {
+        let found = match self
+            .ci_bounded(session.pr.generation, session.deadline, request)
+            .await?
+        {
             ActionsHistoryFetch::NotModified { rate_budget } => {
                 self.record_rest_budget(&mut session.pass, &rate_budget)
                     .await?;
@@ -964,7 +1314,10 @@ impl SyncCoordinator {
             run_id,
             etag.as_deref(),
         );
-        match self.ci_bounded(session.deadline, request).await? {
+        match self
+            .ci_bounded(session.pr.generation, session.deadline, request)
+            .await?
+        {
             ActionsRunFetch::NotModified { rate_budget } => {
                 self.record_rest_budget(&mut session.pass, &rate_budget)
                     .await?;
@@ -1060,21 +1413,36 @@ impl SyncCoordinator {
             Utc::now(),
             Some(REST_BUDGET_RESERVE),
         );
-        let complete = match self.ci_bounded(session.deadline, request).await? {
+        let complete = match self
+            .ci_bounded(session.pr.generation, session.deadline, request)
+            .await?
+        {
             ActionsJobsFetch::NotModified { rate_budget } => {
                 self.record_rest_budget(&mut session.pass, &rate_budget)
                     .await?;
-                let touched = storage::touch_ci_run_fetched_at_guarded(
-                    &self.inner.pool,
-                    &self.inner.account_id,
-                    generation,
-                    &session.pr.target.repo_id,
-                    run.run_id,
-                    attempt,
-                    Utc::now(),
-                )
-                .await?;
-                still_current(touched)?;
+                if attempt == run.attempt {
+                    let updated = self
+                        .update_ci_run_meta(generation, &session.pr.target.repo_id, run)
+                        .await?;
+                    if matches!(updated, MetaUpdate::Missing) {
+                        // No stored jobs stand behind this `304`, so ask without the tag next.
+                        self.set_ci_etag(generation, key, None);
+                        return Ok(false);
+                    }
+                } else {
+                    // Run metadata describes only the latest attempt.
+                    let touched = storage::touch_ci_run_fetched_at_guarded(
+                        &self.inner.pool,
+                        &self.inner.account_id,
+                        generation,
+                        &session.pr.target.repo_id,
+                        run.run_id,
+                        attempt,
+                        Utc::now(),
+                    )
+                    .await?;
+                    still_current(touched)?;
+                }
                 true
             }
             ActionsJobsFetch::Loaded {
@@ -1163,25 +1531,31 @@ impl SyncCoordinator {
         Ok(keys.into_iter().collect())
     }
 
-    fn ci_baseline_cooling(&self, key: &(i64, String, i64, String)) -> bool {
-        self.inner
-            .ci_baseline_checked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .is_some_and(|at| at.elapsed() < CI_BASELINE_COOLDOWN)
-    }
-
-    fn mark_ci_baseline(&self, key: (i64, String, i64, String)) {
+    /// Checks and reserves a baseline slot in one step. `None` means it is taken or cooling.
+    fn reserve_ci_baseline(&self, key: BaselineKey) -> Option<BaselineGuard> {
+        let now = std::time::Instant::now();
         let mut checked = self
             .inner
             .ci_baseline_checked
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if checked.len() >= CI_MAX_BASELINE_CHECKS {
-            checked.clear();
+        let cooling = checked.get(&key).is_some_and(|entry| match entry {
+            BaselineEntry::InFlight => true,
+            BaselineEntry::Until(until) => *until > now,
+        });
+        if cooling {
+            return None;
         }
-        checked.insert(key, std::time::Instant::now());
+        if checked.len() >= CI_MAX_BASELINE_CHECKS {
+            // Live reservations survive, so the bound cannot reopen the race.
+            checked.retain(|_, entry| matches!(entry, BaselineEntry::InFlight));
+        }
+        checked.insert(key.clone(), BaselineEntry::InFlight);
+        Some(BaselineGuard {
+            inner: Arc::clone(&self.inner),
+            key,
+            finished: false,
+        })
     }
 
     async fn backfill_ci_baseline(
@@ -1191,7 +1565,7 @@ impl SyncCoordinator {
         event: &str,
         runs: &[(i64, i64)],
     ) -> Result<(), CiError> {
-        if rest_reserve_reached(&session.pass) {
+        if rest_reserve_reached(&session.pass) || session.deadline <= Instant::now() {
             return Ok(());
         }
         let Some(&(exclude_run_id, _)) = runs.first() else {
@@ -1204,9 +1578,9 @@ impl SyncCoordinator {
             workflow_id,
             event.to_owned(),
         );
-        if self.ci_baseline_cooling(&cooldown) {
+        let Some(reservation) = self.reserve_ci_baseline(cooldown) else {
             return Ok(());
-        }
+        };
         let keys = self.ci_baseline_keys(&repo_id, runs).await?;
         let needed = storage::needs_ci_baseline_backfill(
             &self.inner.pool,
@@ -1223,8 +1597,12 @@ impl SyncCoordinator {
         if !needed {
             return Ok(());
         }
-        self.mark_ci_baseline(cooldown);
         let outcome = self.load_ci_history(session, workflow_id, event).await;
+        match &outcome {
+            Err(CiError::Cancelled) => drop(reservation),
+            Err(CiError::Timeout) => reservation.finish(CI_BASELINE_TIMEOUT_COOLDOWN),
+            _ => reservation.finish(CI_BASELINE_COOLDOWN),
+        }
         self.prune_ci_history(session.pr.generation).await;
         outcome
     }
@@ -1247,7 +1625,10 @@ impl SyncCoordinator {
             event,
             etag.as_deref(),
         );
-        let (runs, new_etag) = match self.ci_bounded(session.deadline, request).await? {
+        let (runs, new_etag) = match self
+            .ci_bounded(session.pr.generation, session.deadline, request)
+            .await?
+        {
             ActionsHistoryFetch::NotModified { rate_budget } => {
                 self.record_rest_budget(&mut session.pass, &rate_budget)
                     .await?;
@@ -1287,10 +1668,9 @@ impl SyncCoordinator {
                 run.run_id,
             )
             .await?;
-            if states
-                .iter()
-                .any(|(attempt, _, done)| *attempt == run.attempt && *done)
-            {
+            if states.iter().any(|(attempt, status, done)| {
+                *attempt == run.attempt && status == "completed" && *done
+            }) {
                 continue;
             }
             if fetched >= limit || rest_reserve_reached(&session.pass) {
@@ -1316,5 +1696,66 @@ impl SyncCoordinator {
         {
             tracing::warn!("old CI history could not be pruned");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(id: &str, attempt: Option<i64>) -> CiCheck {
+        CiCheck {
+            id: id.to_owned(),
+            head_sha: "head".to_owned(),
+            attempt,
+            status: "completed".to_owned(),
+            details_url: None,
+        }
+    }
+
+    #[test]
+    fn merge_backoff_keeps_the_longest_pause_of_the_newest_generation() {
+        let early = Utc::now();
+        let late = early + TimeDelta::seconds(60);
+        let mut slot = None;
+        merge_backoff(&mut slot, 2, late);
+        merge_backoff(&mut slot, 2, early);
+        merge_backoff(&mut slot, 1, late + TimeDelta::seconds(60));
+        assert_eq!(slot, Some((2, late)));
+        merge_backoff(&mut slot, 3, early);
+        assert_eq!(slot, Some((3, early)));
+    }
+
+    #[test]
+    fn prioritized_run_ids_orders_and_deduplicates() {
+        let cached = BTreeSet::from([1]);
+        let (ids, truncated) = prioritized_run_ids(&[1, 2], &[3], &[4, 2], &cached);
+        assert_eq!(ids, vec![2, 1, 3, 4]);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn prioritized_run_ids_reserves_merge_slots() {
+        let head: Vec<i64> = (1..=10).collect();
+        let (ids, truncated) = prioritized_run_ids(&head, &[11, 12, 13], &[], &BTreeSet::new());
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 11, 12]);
+        assert!(truncated);
+
+        let (ids, truncated) = prioritized_run_ids(&[], &[], &head, &BTreeSet::new());
+        assert_eq!(ids.len(), CI_MAX_RUNS_PER_PR);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn ci_fingerprint_ignores_order_and_tracks_changes() {
+        let base = ci_fingerprint(Some("head"), &[check("a", None), check("b", None)]);
+        let reordered = ci_fingerprint(Some("head"), &[check("b", None), check("a", None)]);
+        let rerun = ci_fingerprint(Some("head"), &[check("a", Some(2)), check("b", None)]);
+        let replaced = ci_fingerprint(Some("head"), &[check("c", None), check("b", None)]);
+        let moved = ci_fingerprint(Some("next"), &[check("a", None), check("b", None)]);
+        assert_eq!(base, reordered);
+        assert_ne!(base, rerun);
+        assert_ne!(base, replaced);
+        assert_ne!(base, moved);
     }
 }

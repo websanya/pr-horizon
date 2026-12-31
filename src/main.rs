@@ -23,7 +23,7 @@ use pr_horizon::http_api::{
 };
 use pr_horizon::sync::SyncCoordinator;
 use pr_horizon::telemetry::{AppMetrics, init_tracing};
-use pr_horizon::{assets, demo, storage};
+use pr_horizon::{assets, demo, query, storage};
 use secrecy::SecretString;
 use subtle::ConstantTimeEq;
 use tempfile::TempDir;
@@ -65,6 +65,8 @@ enum Command {
     HashPassword,
     /// Print a new random 32-byte master key (base64)
     GenerateMasterKey,
+    /// Read-only JSON queries for agents and scripts
+    Query(query::QueryArgs),
 }
 
 #[derive(Args)]
@@ -141,6 +143,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::SpikeGithub(args)) => spike(args).await,
         Some(Command::HashPassword) => hash_password(),
         Some(Command::GenerateMasterKey) => generate_master_key(),
+        Some(Command::Query(args)) => query::run_query(args).await,
     }
 }
 

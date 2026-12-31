@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- Read-only `pr-horizon query` subcommand with `status`, `prs`, `pr`, `issues`, `issue`, `scopes` and `analytics`, plus the `--demo`, `--demo-scale`, `--database-url`, `--account-id` and `--pretty` flags. A file database is opened read-only with `query_only=ON`, with no migrations, network requests or access to secrets and sessions.
+
+### Changed
+
+- Pull request and issue list endpoints (`PrQueryParams`, `IssueQuery`) now reject unknown query parameters.
+- Addressed CodeQL findings in `src/auth.rs` and `tests/api_and_triage.rs`.
+
+### Fixed
+
+- Triage scopes check run attempts to each GitHub Actions workflow run, and the compact check loader includes `details_url`.
+- `ci_authorize` checks `connection_generation` for cancellation. In-flight requests are keyed by generation, pull request ID and HEAD SHA while preserving `force_refresh`, and the maximum backoff is scoped to the generation.
+- The merge `ETag` key includes `base_ref`, and the validator is skipped for truncated or partial results.
+- Uncached and unfinished HEAD runs are processed before cached terminal runs.
+- A changed check set fingerprint invalidates the 300 second `Fresh` TTL, and a `304` for jobs updates metadata.
+- Added a completion check for baselines and an in-flight reservation with cooldown after each attempt (30 seconds on timeout, cleared on cancellation).
+- Errors other than `403` reset `consecutive_forbidden`, and `RunningGuard` wakes pending work.
+- Markdown truncation keeps UTF-16 surrogate pairs intact, and later blocks still render after the 200 list item limit.
+- Inbox shows its empty state only when `loadedKey` matches `currentKey`, clears action errors on tab switch and fetch, and lets the active Filter collapse.
+- The Checks tab keeps a pending forced refresh and, on dirty data with an error, places current Check runs above stale Actions workflows.
+
 ## [0.8.3] - 2026-12-30
 
 ### Added

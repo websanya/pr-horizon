@@ -44,6 +44,7 @@ Version `v0.8.3` keeps the contrast themes, vector brand icons and unified `Inbo
 - A dependency graph for stacked pull requests
 - Merge-latency analytics with `30d/90d/365d` windows and a blocker chart that filters the active queue and excludes snoozed pull requests
 - `hash-password` and `generate-master-key` subcommands
+- A read-only `query` subcommand for local data, with `status`, `prs`, `pr`, `issues`, `issue`, `scopes` and `analytics`
 - A preferences API at `/api/v1/preferences`
 - Fail-closed checks on non-loopback bind addresses and on `PR_HORIZON_PUBLIC_ORIGIN` for reverse-proxy deployments
 - CI, SecOps, Docker, release and deploy scaffolding on Debian 13
@@ -77,6 +78,14 @@ Start it with the larger dataset.
 ```sh
 cargo run --release -- --demo-scale 5000
 ```
+
+Query local data from the terminal.
+
+```sh
+cargo run --release -- query --demo --pretty status
+```
+
+The `query` subcommand accepts `--demo`, `--demo-scale`, `--database-url`, `--account-id` (placed before the subcommand) and `--pretty` (accepted anywhere). It opens a file database read-only with `query_only=ON`, runs no migrations, makes no network requests and reads no secrets or sessions. In WAL mode SQLite still needs existing `-wal`/`-shm` files or permission to create them.
 
 Start live mode. First create a master key and a password hash. Generate the key once and keep it outside the database and its backups.
 

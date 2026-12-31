@@ -87,7 +87,36 @@ fn count_u32(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
-/// Keeps every distinct run of the highest attempt for each (provider, name).
+/// Run id from `https://github.com/<owner>/<repo>/actions/runs/<run_id>[/...][?...][#...]`.
+fn actions_run_id(url: &str) -> Option<i64> {
+    // The parser strips or rewrites some of these, so reject them first.
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    // The literal prefix excludes other schemes and hosts, userinfo and any explicit port,
+    // including `:443`, which the parser would silently drop.
+    if !url.starts_with("https://github.com/") {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let mut parts = parsed.path_segments()?;
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if owner.is_empty() || repo.is_empty() || parts.next()? != "actions" || parts.next()? != "runs"
+    {
+        return None;
+    }
+    let run = parts.next()?;
+    if !run.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    run.parse().ok().filter(|id| *id > 0)
+}
+
+/// Drops earlier attempts and repeated ids only within one (provider, name, Actions run).
+/// Checks without an Actions run URL share one group per (provider, name).
 /// The result does not depend on the input order.
 fn latest_runs<'a>(checks: &'a [CheckInput], head: &str) -> Vec<&'a CheckInput> {
     let mut sorted: Vec<&CheckInput> = checks.iter().filter(|c| c.head_sha == head).collect();
@@ -95,14 +124,34 @@ fn latest_runs<'a>(checks: &'a [CheckInput], head: &str) -> Vec<&'a CheckInput> 
         (a.provider.as_str(), a.name.as_str())
             .cmp(&(b.provider.as_str(), b.name.as_str()))
             .then_with(|| (b.attempt, b.started_at, &b.id).cmp(&(a.attempt, a.started_at, &a.id)))
+            .then_with(|| {
+                (
+                    &b.status,
+                    &b.conclusion,
+                    &b.url,
+                    b.completed_at,
+                    b.is_required,
+                )
+                    .cmp(&(
+                        &a.status,
+                        &a.conclusion,
+                        &a.url,
+                        a.completed_at,
+                        a.is_required,
+                    ))
+            })
     });
     let mut kept: Vec<&CheckInput> = Vec::with_capacity(sorted.len());
     for check in sorted {
+        let run_id = check.url.as_deref().and_then(actions_run_id);
         let superseded = kept
             .iter()
             .rev()
             .take_while(|k| k.provider == check.provider && k.name == check.name)
-            .any(|k| k.attempt > check.attempt || (!check.id.is_empty() && k.id == check.id));
+            .any(|k| {
+                k.url.as_deref().and_then(actions_run_id) == run_id
+                    && (k.attempt > check.attempt || (!check.id.is_empty() && k.id == check.id))
+            });
         if !superseded {
             kept.push(check);
         }
@@ -1022,6 +1071,92 @@ mod tests {
         assert_eq!(f(Some("h"), true, &[v(None)]), ArtifactFreshness::Unbound);
         assert_eq!(f(Some("h"), false, &[]), ArtifactFreshness::Unknown);
         assert_eq!(f(Some("h"), true, &[]), ArtifactFreshness::Empty);
+    }
+
+    fn run_check(run_id: i64, attempt: i64, conclusion: &str) -> CheckInput {
+        let mut run = check("new", conclusion);
+        run.id = format!("{run_id}-{attempt}");
+        run.attempt = attempt;
+        run.url = Some(format!(
+            "https://github.com/o/r/actions/runs/{run_id}/job/{attempt}"
+        ));
+        run
+    }
+
+    #[test]
+    fn later_attempt_of_another_run_keeps_the_failure() {
+        let mut checks = [run_check(100, 2, "success"), run_check(101, 1, "failure")];
+        for _ in 0..2 {
+            let rollup = rollup_checks(&checks, Some("new"), true);
+            assert_eq!(rollup.state, CheckSummaryState::Failure);
+            assert_eq!(rollup.total, 2);
+            checks.reverse();
+        }
+    }
+
+    #[test]
+    fn later_attempt_of_the_same_run_supersedes_the_failure() {
+        let mut checks = [run_check(100, 1, "failure"), run_check(100, 2, "success")];
+        for _ in 0..2 {
+            let rollup = rollup_checks(&checks, Some("new"), true);
+            assert_eq!(rollup.state, CheckSummaryState::Success);
+            assert_eq!(rollup.total, 1);
+            checks.reverse();
+        }
+    }
+
+    #[test]
+    fn actions_run_id_ignores_query_and_fragment() {
+        for suffix in [
+            "",
+            "?check_suite_focus=true",
+            "#summary",
+            "/job/7?pr=1#step:2:3",
+        ] {
+            let url = format!("https://github.com/o/r/actions/runs/101{suffix}");
+            assert_eq!(actions_run_id(&url), Some(101), "{url}");
+        }
+    }
+
+    #[test]
+    fn actions_run_id_rejects_malformed_urls() {
+        for url in [
+            "http://github.com/o/r/actions/runs/101",
+            "https://user@github.com/o/r/actions/runs/101",
+            "https://@github.com/o/r/actions/runs/101",
+            "https://github.com:443/o/r/actions/runs/101",
+            "https://github.com:8443/o/r/actions/runs/101",
+            "https://example.com/o/r/actions/runs/101",
+            "https://github.com.example.com/o/r/actions/runs/101",
+            "https://github.com/o/r/actions/runs/101\n",
+            "https://github.com/o/r/actions/runs/1\t01",
+            "https://github.com/o/r/actions/runs/101?q=a b",
+            "https://github.com/o/r/actions/runs\\101",
+            "https://github.com//r/actions/runs/101",
+            "https://github.com/o/r/actions/runs/",
+            "https://github.com/o/r/actions/runs/0",
+            "https://github.com/o/r/actions/runs/+101",
+            "https://github.com/o/r/actions/runs/101abc",
+            "https://github.com/o/r/actions/runs/99999999999999999999",
+            "https://github.com/o/r/pull/101",
+        ] {
+            assert_eq!(actions_run_id(url), None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn distinct_runs_with_query_strings_keep_the_failure() {
+        let mut passed = run_check(100, 2, "success");
+        passed.url = Some("https://github.com/o/r/actions/runs/100?check_suite_focus=true".into());
+        let mut failed = run_check(101, 1, "failure");
+        failed.url = Some("https://github.com/o/r/actions/runs/101#summary".into());
+        let mut checks = [passed, failed];
+        for _ in 0..2 {
+            let rollup = rollup_checks(&checks, Some("new"), true);
+            assert_eq!(rollup.state, CheckSummaryState::Failure);
+            assert_eq!(rollup.total, 2);
+            checks.reverse();
+        }
     }
 
     #[test]

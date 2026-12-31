@@ -516,6 +516,35 @@ describe('parseSafeMarkdown DoS bounds', () => {
     expect(wrapper.find('.md-truncated').text()).toContain('Content truncated.')
   })
 
+  it('keeps the blocks that follow a list capped at MAX_LIST_ITEMS', () => {
+    const list = Array.from({ length: MAX_LIST_ITEMS + 5 }, (_, i) => `- item ${i}`).join('\n')
+    const doc = parseSafeMarkdownDoc([list, 'after paragraph', '```\nafter code\n```'].join('\n\n'))
+
+    expect(doc.truncated).toBe(true)
+    expect(doc.blocks.map((b) => b.kind)).toEqual(['list', 'paragraph', 'code'])
+
+    const [first, paragraph, code] = doc.blocks
+    expect(first?.kind === 'list' && first.items).toHaveLength(MAX_LIST_ITEMS)
+    expect(paragraph?.kind === 'paragraph' && collectText(paragraph.tokens)).toBe('after paragraph')
+    expect(code?.kind === 'code' && code.text).toBe('after code')
+  })
+
+  it('does not split a surrogate pair when truncating at MAX_MARKDOWN_CHARS', () => {
+    const input = 'x'.repeat(MAX_MARKDOWN_CHARS - 2) + '😀' + 'tail'
+    const doc = parseSafeMarkdownDoc(input)
+    expect(doc.truncated).toBe(true)
+
+    const block = doc.blocks[0]
+    expect(block?.kind).toBe('paragraph')
+    if (block?.kind !== 'paragraph') return
+
+    const text = collectText(block.tokens)
+    expect(text.endsWith('…')).toBe(true)
+    expect(text.length).toBeLessThanOrEqual(MAX_MARKDOWN_CHARS)
+    const beforeEllipsis = text.charCodeAt(text.length - 2)
+    expect(beforeEllipsis >= 0xd800 && beforeEllipsis <= 0xdbff).toBe(false)
+  })
+
   it('shows truncation footer with validated externalUrl and preserves parent strong node', () => {
     const tooManyChars = 'x'.repeat(MAX_MARKDOWN_CHARS + 50)
     const docChars = parseSafeMarkdownDoc(tooManyChars)

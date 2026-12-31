@@ -583,8 +583,11 @@ async fn accounts_are_isolated() {
     ] {
         let (status, _, text) = send(&app.router, Method::GET, uri, None).await;
         assert_eq!(status, StatusCode::OK);
-        for secret in ["PR_secret_01", "secret-org", "SECRET second account"] {
-            assert!(!text.contains(secret), "{uri} leaked {secret}");
+        for needle in ["PR_secret_01", "secret-org", "SECRET second account"] {
+            assert!(
+                !text.contains(needle),
+                "{uri} leaked an isolated account entry"
+            );
         }
     }
     let search = get_json(&app.router, "/api/v1/prs?q=secret%20second").await;

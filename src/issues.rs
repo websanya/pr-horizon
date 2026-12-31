@@ -138,6 +138,7 @@ pub struct IssueCounts {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueQuery {
     pub view: Option<String>,
     pub state: Option<String>,

@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file. The format foll
 
 - Pull request and issue list endpoints (`PrQueryParams`, `IssueQuery`) now reject unknown query parameters.
 - Addressed CodeQL findings in `src/auth.rs` and `tests/api_and_triage.rs`.
+- Overrode transitive `glob` to `^15.0.20` in `web/package.json` (`GHSA-ph72-6qx5-m2gq`, `GHSA-w4g8-mp59-hhc3`).
 
 ### Fixed
 

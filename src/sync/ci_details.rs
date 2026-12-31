@@ -473,14 +473,18 @@ impl SyncCoordinator {
                     forced,
                     after_flight,
                 );
-                if let Err(error) = pass.await {
-                    tracing::warn!(reason = error.reason(), "CI detail refresh stopped");
-                }
+                let attempted = match pass.await {
+                    Ok(ran) => ran,
+                    Err(error) => {
+                        tracing::warn!(reason = error.reason(), "CI detail refresh stopped");
+                        true
+                    }
+                };
                 if !guard.next_forced_pass(forced) {
                     break;
                 }
                 forced = true;
-                after_flight = true;
+                after_flight = attempted;
             }
         });
         if task.await.is_err() {
@@ -550,6 +554,7 @@ impl SyncCoordinator {
         }
     }
 
+    /// Returns `false` when the cache satisfied the request without updating `last_attempted_at`.
     async fn run_ci_refresh(
         &self,
         generation: i64,
@@ -557,7 +562,7 @@ impl SyncCoordinator {
         target: CiTarget,
         force_refresh: bool,
         after_flight: bool,
-    ) -> Result<(), CiError> {
+    ) -> Result<bool, CiError> {
         let inner = &self.inner;
         let checks = self.ci_checks(pr_id).await?;
         let (head_run_ids, older_run_ids) = linked_run_ids(&checks, &target);
@@ -583,7 +588,7 @@ impl SyncCoordinator {
             .ci_cache_current(&pr, &pr.checks, force_refresh, after_flight)
             .await?
         {
-            return Ok(());
+            return Ok(false);
         }
         pr.unfinished_run_ids = self
             .stored_ci_runs(&pr)
@@ -594,18 +599,19 @@ impl SyncCoordinator {
         pr.cached_terminal = self.cached_terminal_ci_runs(&pr).await?;
         pr.prioritize(&[]);
         if pr.run_ids.is_empty() && !pr.target.in_merge_queue {
-            return self.record_no_runs(&pr).await;
+            self.record_no_runs(&pr).await?;
+            return Ok(true);
         }
         let budget = storage::get_rate_budget(&inner.pool, &inner.account_id)
             .await?
             .unwrap_or_else(empty_budget);
         if let Some(reason) = self.ci_blocked(pr.generation, &budget).await {
-            return self
-                .degrade_ci(&pr, CiFetchState::Unavailable, reason)
-                .await;
+            self.degrade_ci(&pr, CiFetchState::Unavailable, reason)
+                .await?;
+            return Ok(true);
         }
         let Some(pass) = self.ci_authorize(&mut pr, budget).await? else {
-            return Ok(());
+            return Ok(true);
         };
         let session = CiSession {
             pr,
@@ -613,7 +619,8 @@ impl SyncCoordinator {
             deadline: Instant::now() + CI_PASS_DEADLINE,
             merge_etag: None,
         };
-        self.drive_ci(session).await
+        self.drive_ci(session).await?;
+        Ok(true)
     }
 
     /// `None` means no token was obtained. The selection lock is released on return.

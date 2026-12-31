@@ -106,6 +106,7 @@
 - `SafeMarkdown` не разрывает суррогатные пары UTF-16 и выводит следующие блоки после лимита в 200 пунктов списков. `InboxPanel` показывает пустое состояние только при `loadedKey===currentKey`, очищает `actionError` при смене вкладки и загрузке, позволяет свернуть активный Filter.
 - `CiChecksPanel` сохраняет ожидающее принудительное обновление, а при dirty и ошибке ставит актуальные Check runs выше устаревших workflows Actions.
 - Убраны замечания CodeQL в `src/auth.rs` и `tests/api_and_triage.rs`.
+- В `web/package.json` добавлен override `glob` до `^15.0.20` (`GHSA-ph72-6qx5-m2gq`, `GHSA-w4g8-mp59-hhc3`).
 
 ## Проверки
 

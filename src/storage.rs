@@ -488,7 +488,7 @@ const CHECKS_BY_IDS_SQL: &str = concat!(
     "WHERE account_id = ?1 AND pr_id IN (SELECT value FROM json_each(?2))"
 );
 
-/// Checks without the columns that only signal texts and links use.
+/// Checks without `completed_at`. `details_url` is kept so triage scopes attempts per run.
 const CHECKS_COMPACT_SQL: &str = "
 SELECT
   id, -- 0
@@ -500,7 +500,8 @@ SELECT
   conclusion, -- 6
   is_required, -- 7
   attempt, -- 8
-  started_at -- 9
+  started_at, -- 9
+  details_url -- 10
 FROM check_runs
 WHERE account_id = ?1
 ";
@@ -1064,7 +1065,7 @@ fn group_checks(
                 row.try_get(11)?,
             )
         } else {
-            (None, None)
+            (None, row.try_get(10)?)
         };
         let check = CheckInput {
             id: row.try_get(0)?,

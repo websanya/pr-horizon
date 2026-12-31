@@ -12,6 +12,7 @@ pub mod github_spike;
 pub mod http_api;
 pub mod issues;
 mod manifest;
+pub mod query;
 pub mod storage;
 pub mod sync;
 pub mod telemetry;

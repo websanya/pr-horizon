@@ -53,6 +53,24 @@ struct SyncFailure {
     report: CoverageReport,
 }
 
+/// `(connection generation, pull request id, head SHA)`.
+type FlightKey = (i64, String, Option<String>);
+
+struct FlightState {
+    notify: Notify,
+    /// Whether the pass now running, or about to run, is a forced one.
+    forced: AtomicBool,
+    /// A forced caller joined a non-forced pass and needs one more pass.
+    force_pending: AtomicBool,
+}
+
+/// State of one CI baseline backfill check.
+#[derive(Clone, Copy)]
+enum BaselineEntry {
+    InFlight,
+    Until(std::time::Instant),
+}
+
 struct Inner {
     pool: SqlitePool,
     account_id: String,
@@ -78,15 +96,17 @@ struct Inner {
     /// Index of the repository the next pass starts with.
     repo_cursor: AtomicUsize,
     /// Optional artifact requests pause until then, independently of the core sync.
-    artifacts_backoff_until: Mutex<Option<DateTime<Utc>>>,
-    /// One CI detail refresh per pull request. A blocking mutex, so `Drop` can release it.
-    in_flight_ci: std::sync::Mutex<HashMap<String, Arc<Notify>>>,
-    /// CI detail requests pause until then after a rate limit.
-    ci_backoff_until: Mutex<Option<DateTime<Utc>>>,
+    artifacts_backoff_until: Mutex<Option<(i64, DateTime<Utc>)>>,
+    /// One CI detail refresh per pull request head. A blocking mutex, so `Drop` can release it.
+    in_flight_ci: std::sync::Mutex<HashMap<FlightKey, Arc<FlightState>>>,
+    /// CI detail requests pause until then after a rate limit, per connection generation.
+    ci_backoff_until: Mutex<Option<(i64, DateTime<Utc>)>>,
+    /// Check-set fingerprints of the last fetched CI details, bounded to 1024 entries.
+    ci_checks_fingerprint: std::sync::Mutex<HashMap<(i64, String), u64>>,
     /// Conditional request tags of CI resources, keyed by connection generation.
     ci_etags: std::sync::Mutex<HashMap<(i64, String), String>>,
     /// Cooldown map for 30-day CI baseline backfill checks, bounded to 512 entries.
-    ci_baseline_checked: std::sync::Mutex<HashMap<(i64, String, i64, String), std::time::Instant>>,
+    ci_baseline_checked: std::sync::Mutex<HashMap<(i64, String, i64, String), BaselineEntry>>,
 }
 
 #[derive(Clone)]
@@ -104,11 +124,19 @@ impl fmt::Debug for SyncCoordinator {
 }
 
 /// Clears the running flag even if the pass is cancelled.
-struct RunningGuard<'a>(&'a AtomicBool);
+struct RunningGuard<'a> {
+    running: &'a AtomicBool,
+    pending: &'a AtomicBool,
+    notify: &'a Notify,
+}
 
 impl Drop for RunningGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.running.store(false, Ordering::SeqCst);
+        // A queued request may have had its wakeup consumed while this pass was running.
+        if self.pending.load(Ordering::SeqCst) {
+            self.notify.notify_one();
+        }
     }
 }
 
@@ -193,6 +221,17 @@ fn rest_reserve_reached(pass: &Pass) -> bool {
             .is_none_or(|reset| reset > Utc::now())
 }
 
+/// Keeps the longest pause of the newest generation; a stale generation cannot replace it.
+fn merge_backoff(slot: &mut Option<(i64, DateTime<Utc>)>, generation: i64, until: DateTime<Utc>) {
+    match *slot {
+        Some((current, _)) if current > generation => {}
+        Some((current, existing)) if current == generation => {
+            *slot = Some((generation, existing.max(until)));
+        }
+        _ => *slot = Some((generation, until)),
+    }
+}
+
 fn event(
     phase: &str,
     processed: u64,
@@ -250,6 +289,7 @@ impl SyncCoordinator {
                 ci_backoff_until: Mutex::new(None),
                 ci_etags: std::sync::Mutex::default(),
                 ci_baseline_checked: std::sync::Mutex::default(),
+                ci_checks_fingerprint: std::sync::Mutex::default(),
             }),
         }
     }
@@ -275,19 +315,19 @@ impl SyncCoordinator {
 
     /// Returns immediately and coalesces concurrent triggers.
     pub fn trigger_now(&self) {
-        self.inner.pending.store(true, Ordering::Release);
+        self.inner.pending.store(true, Ordering::SeqCst);
         self.inner.notify.notify_one();
     }
 
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.inner.running.load(Ordering::Acquire)
+        self.inner.running.load(Ordering::SeqCst)
     }
 
     /// Read pending first. The worker claims a pass before clearing its queued flag.
     #[must_use]
     pub fn is_sync_in_progress(&self) -> bool {
-        self.inner.pending.load(Ordering::Acquire) || self.is_running()
+        self.inner.pending.load(Ordering::SeqCst) || self.is_running()
     }
 
     pub async fn last_error(&self) -> Option<String> {
@@ -334,7 +374,7 @@ impl SyncCoordinator {
     }
 
     async fn run_pass(&self, manual: bool) -> anyhow::Result<SyncStatusEvent> {
-        if self.inner.running.swap(true, Ordering::AcqRel) {
+        if self.inner.running.swap(true, Ordering::SeqCst) {
             return Ok(event(
                 "running",
                 0,
@@ -343,9 +383,13 @@ impl SyncCoordinator {
                 Some("a sync pass is already running".to_owned()),
             ));
         }
-        let _guard = RunningGuard(&self.inner.running);
+        let _guard = RunningGuard {
+            running: &self.inner.running,
+            pending: &self.inner.pending,
+            notify: &self.inner.notify,
+        };
         let _selection = self.inner.selection.lock().await;
-        let requested = self.inner.pending.swap(false, Ordering::AcqRel);
+        let requested = self.inner.pending.swap(false, Ordering::SeqCst);
         let inner = &self.inner;
         if manual || requested {
             // Keep the request across rate-limit pauses and early failures.
@@ -923,7 +967,9 @@ impl SyncCoordinator {
             return Ok(());
         }
         let backoff_until = *inner.artifacts_backoff_until.lock().await;
-        if backoff_until.is_some_and(|until| until > Utc::now()) {
+        if backoff_until
+            .is_some_and(|(owner, until)| owner == pass.generation && until > Utc::now())
+        {
             return Ok(());
         }
         let candidates = storage::list_prs_needing_artifact_refresh(
@@ -1000,7 +1046,12 @@ impl SyncCoordinator {
                             .unwrap_or(DEFAULT_BACKOFF_SECS)
                             .clamp(1, MAX_BACKOFF_SECS);
                         let delta = TimeDelta::seconds(i64::try_from(secs).unwrap_or(60));
-                        *inner.artifacts_backoff_until.lock().await = Some(Utc::now() + delta);
+                        let until = Utc::now() + delta;
+                        merge_backoff(
+                            &mut *inner.artifacts_backoff_until.lock().await,
+                            pass.generation,
+                            until,
+                        );
                     }
                     self.mark_artifacts_unknown(pass, &candidate, fetched_at)
                         .await?;
@@ -1202,6 +1253,8 @@ impl SyncCoordinator {
                     pass.complete = false;
                     if matches!(error, GitHubError::Forbidden) {
                         consecutive_forbidden = consecutive_forbidden.saturating_add(1);
+                    } else {
+                        consecutive_forbidden = 0;
                     }
                     // Node reconciliation detects lost access to these.
                     missing.extend(open_before);
@@ -1315,7 +1368,7 @@ impl SyncCoordinator {
                 if *shutdown.borrow() {
                     break;
                 }
-                if !first && (!inner.pending.load(Ordering::Acquire) || coordinator.is_running()) {
+                if !first && (!inner.pending.load(Ordering::SeqCst) || coordinator.is_running()) {
                     let delay = match schedule::snapshot(
                         &inner.pool,
                         &inner.account_id,
@@ -1334,7 +1387,7 @@ impl SyncCoordinator {
                         }
                         () = inner.settings_notify.notified() => continue,
                         () = inner.notify.notified() => {
-                            if !inner.pending.load(Ordering::Acquire) { continue; }
+                            if !inner.pending.load(Ordering::SeqCst) { continue; }
                         }
                         () = tokio::time::sleep(delay) => {}
                     }

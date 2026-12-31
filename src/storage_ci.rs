@@ -238,7 +238,8 @@ pub async fn prune_old_ci_runs_guarded(
     Ok(deleted)
 }
 
-/// Returns `false` when the connection generation is stale.
+/// Returns `false` when the connection generation is stale, or the pull request is gone or has
+/// another HEAD.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_pr_ci_fetch_state_guarded(
     pool: &SqlitePool,
@@ -253,6 +254,17 @@ pub async fn upsert_pr_ci_fetch_state_guarded(
 ) -> Result<bool> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if !generation_current(&mut tx, account_id, generation).await? {
+        return Ok(false);
+    }
+    let same_head = sqlx::query(
+        "SELECT 1 FROM pull_requests WHERE account_id = ?1 AND id = ?2 AND head_sha IS ?3",
+    )
+    .bind(account_id)
+    .bind(pr_id)
+    .bind(head_sha)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if same_head.is_none() {
         return Ok(false);
     }
     sqlx::query(

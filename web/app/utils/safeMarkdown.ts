@@ -618,7 +618,10 @@ export function parseSafeMarkdownDoc(input: string | null | undefined): SafeMark
   let source = input.replace(/\r\n?/g, '\n')
   const budget: Budget = { blocks: 0, listItems: 0, inline: 0, truncated: false }
   if (source.length > MAX_MARKDOWN_CHARS) {
-    source = source.slice(0, MAX_MARKDOWN_CHARS - 1) + '…'
+    let cut = MAX_MARKDOWN_CHARS - 1
+    const last = source.charCodeAt(cut - 1)
+    if (last >= 0xd800 && last <= 0xdbff) cut--
+    source = source.slice(0, cut) + '…'
     budget.truncated = true
   }
 
@@ -634,7 +637,7 @@ export function parseSafeMarkdownDoc(input: string | null | undefined): SafeMark
       continue
     }
 
-    if (budget.blocks >= MAX_BLOCKS || budget.inline >= MAX_INLINE_TOKENS || budget.listItems >= MAX_LIST_ITEMS) {
+    if (budget.blocks >= MAX_BLOCKS || budget.inline >= MAX_INLINE_TOKENS) {
       budget.truncated = true
       break
     }
@@ -707,9 +710,15 @@ export function parseSafeMarkdownDoc(input: string | null | undefined): SafeMark
         const nextUl = ordered ? null : matchUl(rawLine)
         const nextOl = ordered ? matchOl(rawLine) : null
         if (ordered ? nextOl === null : nextUl === null) break
-        if (budget.listItems >= MAX_LIST_ITEMS || budget.inline >= MAX_INLINE_TOKENS) {
+        if (budget.inline >= MAX_INLINE_TOKENS) {
           budget.truncated = true
           break
+        }
+        // Consume lines past the cap: breaking here could leave i unchanged and loop forever.
+        if (budget.listItems >= MAX_LIST_ITEMS) {
+          budget.truncated = true
+          j++
+          continue
         }
         let content = ordered ? nextOl!.content : nextUl!
         let checked: boolean | null = null

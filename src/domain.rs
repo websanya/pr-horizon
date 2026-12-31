@@ -217,6 +217,7 @@ pub struct PrListResponse {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrQueryParams {
     pub view: Option<RoleKind>,
     pub state: Option<PrState>,

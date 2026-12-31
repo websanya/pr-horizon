@@ -95,6 +95,19 @@
 - В `web/nuxt.config.ts` секция `pwa.workbox` переименована в `pwa.generateSW` при прежнем `navigateFallbackDenylist`, а в `main.css` для legacy-тем `legato` и `legato-dark` задан токен `--prh-border-control`.
 - В `docs/assets/` добавлены четыре светлых и темных WebP-скриншота режима `--demo` (`1024x576`) и адаптивные `<picture>`-превью в `README.md`.
 
+## Сделано после v0.8.3
+
+- Read-only подкоманда `pr-horizon query` (`status`, `prs`, `pr`, `issues`, `issue`, `scopes`, `analytics`) с флагами `--demo`, `--demo-scale`, `--database-url`, `--account-id` и `--pretty`. Файл SQLite открывается строго на чтение с `query_only=ON`, без миграций и сети. Секреты и сессии не читаются.
+- Триаж разделяет попытки check runs по каждому workflow run GitHub Actions, компактный загрузчик проверок отдает `details_url`.
+- `ci_authorize` проверяет отмену по `connection_generation`. Ключ выполняющегося запроса состоит из `(generation, pr_id, head_sha)` с сохранением `force_refresh`, максимальный backoff привязан к поколению.
+- ETag для merge пропускается при усеченной или частичной выдаче. Незакешированные и незавершенные запуски HEAD обрабатываются раньше закешированных завершенных.
+- Изменение отпечатка набора проверок сбрасывает TTL `Fresh` в 300 секунд, ответ `304` по jobs обновляет метаданные с проверкой не-регрессии и существования строки. Для baseline есть проверка завершенности, резервирование `InFlight` и пауза (30 секунд при таймауте, снятие при отмене).
+- Ошибки, отличные от `403`, сбрасывают `consecutive_forbidden`, `RunningGuard` будит ожидающую работу. `PrQueryParams` и `IssueQuery` отклоняют неизвестные поля.
+- `SafeMarkdown` не разрывает суррогатные пары UTF-16 и выводит следующие блоки после лимита в 200 пунктов списков. `InboxPanel` показывает пустое состояние только при `loadedKey===currentKey`, очищает `actionError` при смене вкладки и загрузке, позволяет свернуть активный Filter.
+- `CiChecksPanel` сохраняет ожидающее принудительное обновление, а при dirty и ошибке ставит актуальные Check runs выше устаревших workflows Actions.
+- Убраны замечания CodeQL в `src/auth.rs` и `tests/api_and_triage.rs`.
+- В `web/package.json` добавлен override `glob` до `^15.0.20` (`GHSA-ph72-6qx5-m2gq`, `GHSA-w4g8-mp59-hhc3`).
+
 ## Проверки
 
 Запускать из корня репозитория. Если путь или цель расходятся с `Makefile` или CI, верить им и исправить этот файл.

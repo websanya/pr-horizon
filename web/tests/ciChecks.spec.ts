@@ -205,6 +205,40 @@ describe('CI checks panel', () => {
     expect(wrapper.get('[data-section="runs"]').text()).toContain('server only')
   })
 
+  it('keeps refresh=true when the fallback checks change during a manual refresh', async () => {
+    const wrapper = await mountPanel(checksResponse([workflow()], {}, [check()]), [check()])
+
+    let resolve: (value: ChecksResponse) => void = () => {}
+    fetchMock.mockImplementationOnce(() => new Promise<ChecksResponse>((done) => { resolve = done }))
+    await refreshButton(wrapper).trigger('click')
+
+    const newer = check({ name: 'external status rerun', attempt: 2 })
+    await wrapper.setProps({ fallbackChecks: [newer] })
+    resolve(checksResponse([workflow()], {}, [newer]))
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({ query: { refresh: true } })
+  })
+
+  it('puts current check runs before the stale workflows when the reload fails', async () => {
+    const wrapper = await mountPanel(
+      checksResponse([workflow({ workflow_name: 'CI loaded' })], {}, [check()]),
+      [check()],
+    )
+    fetchMock.mockRejectedValueOnce(new Error('boom'))
+
+    await wrapper.setProps({ fallbackChecks: [check({ name: 'external status rerun', attempt: 2 })] })
+    await flushPromises()
+
+    expect(wrapper.get('[role="alert"]').text()).toBe(REFRESH_FAILED)
+    const text = wrapper.text()
+    expect(text).toContain('external status rerun')
+    expect(text).toContain('Check runs (current)')
+    expect(text.indexOf('Check runs (current)')).toBeLessThan(text.indexOf('Actions workflows (stale snapshot)'))
+    expect(disclosure(wrapper, 'Actions workflows (stale snapshot)').text()).toContain('CI loaded')
+  })
+
   it('separates wait from run and never invents zero durations', async () => {
     const step = {
       name: 'Run tests', number: 3, status: 'in_progress', conclusion: null,

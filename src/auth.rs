@@ -101,11 +101,10 @@ impl MasterKey {
     /// Parses a hex or base64 key. Fails closed on any other length and on an all-zero key.
     pub fn parse(raw: &str) -> Result<Self> {
         let bytes = decode_key_material(raw.trim())?;
-        if bytes.len() != KEY_LEN {
-            bail!("master key must decode to exactly 32 bytes");
-        }
-        let mut key = Self([0_u8; KEY_LEN]);
-        key.0.copy_from_slice(&bytes);
+        let key = Self(
+            <[u8; KEY_LEN]>::try_from(bytes.as_slice())
+                .map_err(|_| anyhow!("master key must decode to exactly 32 bytes"))?,
+        );
         if key.0.iter().all(|&b| b == 0) {
             bail!("master key is too weak");
         }
@@ -553,10 +552,15 @@ mod tests {
         MasterKey::parse(&STANDARD.encode([byte; 32])).unwrap()
     }
 
+    /// Random per call, so no credential literal appears in the source.
+    fn test_secret() -> String {
+        mint_token().unwrap().as_str().to_owned()
+    }
+
     fn creds() -> StoredCredentials {
         StoredCredentials {
-            access_token: "access-secret".to_owned(),
-            refresh_token: Some("refresh-secret".to_owned()),
+            access_token: test_secret(),
+            refresh_token: Some(test_secret()),
         }
     }
 
@@ -574,10 +578,11 @@ mod tests {
 
     #[test]
     fn credentials_round_trip_and_binding() {
-        let blob = key(1).encrypt_credentials("acc", "pat", &creds()).unwrap();
+        let original = creds();
+        let blob = key(1).encrypt_credentials("acc", "pat", &original).unwrap();
         let back = key(1).decrypt_credentials("acc", "pat", &blob).unwrap();
-        assert_eq!(back.access_token, "access-secret");
-        assert_eq!(back.refresh_token.as_deref(), Some("refresh-secret"));
+        assert_eq!(back.access_token, original.access_token);
+        assert_eq!(back.refresh_token, original.refresh_token);
         assert!(key(2).decrypt_credentials("acc", "pat", &blob).is_err());
         assert!(key(1).decrypt_credentials("other", "pat", &blob).is_err());
         assert!(
@@ -589,10 +594,11 @@ mod tests {
 
     #[tokio::test]
     async fn password_hash_and_verify() {
-        let hash = hash_password_argon2id("correct horse").unwrap();
+        let password = test_secret();
+        let hash = hash_password_argon2id(&password).unwrap();
         let verifier = LocalPasswordVerifier::parse(&hash).unwrap();
-        assert_eq!(verifier.verify("correct horse").await.unwrap(), Some(true));
-        assert_eq!(verifier.verify("wrong horse").await.unwrap(), Some(false));
+        assert_eq!(verifier.verify(&password).await.unwrap(), Some(true));
+        assert_eq!(verifier.verify(&test_secret()).await.unwrap(), Some(false));
         assert_eq!(verifier.verify("").await.unwrap(), Some(false));
         assert_eq!(
             verifier.verify(&"a".repeat(1025)).await.unwrap(),
@@ -601,19 +607,20 @@ mod tests {
         assert_eq!(verifier.auth_generation(), sha256_b64url(hash.as_bytes()));
         assert!(LocalPasswordVerifier::parse("not-a-hash").is_err());
         assert!(LocalPasswordVerifier::parse(&hash.replace("argon2id", "argon2i")).is_err());
-        assert!(hash_password_argon2id("short").is_err());
+        assert!(hash_password_argon2id(&password[..MIN_PASSWORD_LEN - 1]).is_err());
     }
 
     #[tokio::test]
     async fn saturated_verifier_rejects_immediately() {
-        let hash = hash_password_argon2id("correct horse").unwrap();
+        let password = test_secret();
+        let hash = hash_password_argon2id(&password).unwrap();
         let verifier = LocalPasswordVerifier::parse(&hash).unwrap();
         let held = Arc::clone(&verifier.permits)
             .try_acquire_many_owned(u32::try_from(VERIFY_PERMITS).unwrap())
             .unwrap();
-        assert_eq!(verifier.verify("correct horse").await.unwrap(), None);
+        assert_eq!(verifier.verify(&password).await.unwrap(), None);
         drop(held);
-        assert_eq!(verifier.verify("correct horse").await.unwrap(), Some(true));
+        assert_eq!(verifier.verify(&password).await.unwrap(), Some(true));
     }
 
     #[test]
@@ -652,7 +659,7 @@ mod tests {
 
     #[test]
     fn password_hash_bounds() {
-        let hash = hash_password_argon2id("correct horse").unwrap();
+        let hash = hash_password_argon2id(&test_secret()).unwrap();
         for (from, to) in [
             ("v=19", "v=16"),
             ("m=19456", "m=19455"),
@@ -757,7 +764,10 @@ mod tests {
 
     #[test]
     fn debug_is_redacted() {
-        assert!(!format!("{:?}", creds()).contains("secret"));
+        let secrets = creds();
+        let debug = format!("{secrets:?}");
+        assert!(!debug.contains(&secrets.access_token));
+        assert!(!debug.contains(secrets.refresh_token.as_deref().unwrap()));
         assert_eq!(format!("{:?}", key(9)), "MasterKey([REDACTED])");
         let flow = OAuthPkceStore::new().start(None, 0, Utc::now()).unwrap();
         assert!(!format!("{flow:?}").contains(&flow.state));

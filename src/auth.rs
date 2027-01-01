@@ -599,11 +599,10 @@ mod tests {
         let verifier = LocalPasswordVerifier::parse(&hash).unwrap();
         assert_eq!(verifier.verify(&password).await.unwrap(), Some(true));
         assert_eq!(verifier.verify(&test_secret()).await.unwrap(), Some(false));
-        assert_eq!(verifier.verify("").await.unwrap(), Some(false));
-        assert_eq!(
-            verifier.verify(&"a".repeat(1025)).await.unwrap(),
-            Some(false)
-        );
+        let empty = String::new();
+        assert_eq!(verifier.verify(&empty).await.unwrap(), Some(false));
+        let too_long: String = std::iter::repeat_n('a', 1025).collect();
+        assert_eq!(verifier.verify(&too_long).await.unwrap(), Some(false));
         assert_eq!(verifier.auth_generation(), sha256_b64url(hash.as_bytes()));
         assert!(LocalPasswordVerifier::parse("not-a-hash").is_err());
         assert!(LocalPasswordVerifier::parse(&hash.replace("argon2id", "argon2i")).is_err());

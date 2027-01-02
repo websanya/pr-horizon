@@ -10,7 +10,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
-- `SafeMarkdown` now expands leading tabs to 4-column tab stops for nested lists, ignores unbalanced parentheses inside verified quoted link titles without swallowing valid links inside or after malformed `](...)` sequences, and opens outer `<em>` first for triple-star runs like `***bold** tail*` while keeping `***both***` as `<strong><em>both</em></strong>` and preserving linear-time bounds (@websanya).
+- `SafeMarkdown` now expands leading tabs to 4-column tab stops for nested lists, ignores unbalanced parentheses inside verified quoted link titles without swallowing valid links inside or after malformed `](...)` sequences, and opens outer `<em>` first for triple-star runs like `***bold** tail*` while keeping `***both***` as `<strong><em>both</em></strong>` and preserving linear-time bounds (#39, @websanya).
 
 ## [0.8.4] - 2027-01-02
 

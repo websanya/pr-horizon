@@ -8,8 +8,10 @@
 mod actions;
 mod issues;
 mod manifest_exchange;
+mod stacks;
 
 pub use actions::*;
+pub use stacks::*;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;

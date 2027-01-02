@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Read-only support for native GitHub pull request stacks via `GET /repos/{owner}/{name}/stacks` (API version `2026-03-10`, migration `0010_native_stacks.sql`), including `ETag`/`304` caching, REST budget reserve reporting, terminal `merged` handling when live PR state lags, first-stack-wins ordering, hidden layer masking for `pr_id` and `head_ref`, non-blocking closed stacks, preserved external blockers on `trunk_ref`, synthetic `--demo` stack data and layer display in `DependencyGraph.vue` (closes #37, @websanya).
+
 ## [0.8.4] - 2027-01-02
 
 ### Added

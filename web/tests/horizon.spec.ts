@@ -543,6 +543,108 @@ describe('DependencyGraph', () => {
     await wrapper.get('button[aria-label="Open Dependent PR 1"]').trigger('click')
     expect(wrapper.emitted('open-pr')).toEqual([['parent-1'], ['child-1']])
   })
+
+  const nativeStack = (over: Partial<import('../app/types/api').PrStackSummary> = {}): import('../app/types/api').PrStackSummary => ({
+    stack_id: 'S_7',
+    stack_number: 7,
+    trunk_ref: 'release/1.x',
+    position: 3,
+    size: 3,
+    blocked_by_lower_layer: true,
+    incomplete: true,
+    ...over,
+  })
+
+  const stackLayer = (
+    position: number,
+    pr_number: number,
+    pr_id: string | null,
+    over: Partial<import('../app/types/api').PrStackLayerItem> = {},
+  ): import('../app/types/api').PrStackLayerItem => ({
+    position,
+    pr_number,
+    pr_id,
+    state: 'open',
+    draft: false,
+    head_ref: `feature-${pr_number}`,
+    ...over,
+  })
+
+  function renderNative(
+    stack: import('../app/types/api').PrStackSummary,
+    stackLayers: import('../app/types/api').PrStackLayerItem[],
+    edges: DependencyEdgeItem[] = [],
+  ) {
+    return mount(DependencyGraph, {
+      props: {
+        prId: 'me',
+        prLabel: 'a/b#103',
+        edges,
+        stack,
+        stackLayers,
+      },
+      global: { components: legatoStubs },
+    })
+  }
+
+  it('renders native stack header, layers and non-dashed native_stack edge', () => {
+    const wrapper = renderNative(
+      nativeStack(),
+      [stackLayer(1, 101, 'layer-1'), stackLayer(2, 102, 'layer-2'), stackLayer(3, 103, 'me')],
+      [
+        edge('n1', 'me', 'layer-2', 'native_stack'),
+        edge('n2', 'me', 'layer-3', 'closed_parent'),
+      ],
+    )
+
+    const header = wrapper.get('.stack-header').text()
+    expect(header).toContain('Stack #7')
+    expect(header).toContain('trunk release/1.x')
+    expect(header).toContain('Layer 3 of 3')
+    expect(header).toContain('Blocked by lower layer')
+    expect(header).toContain('Incomplete stack data')
+
+    const nodes = wrapper.findAll('li.node')
+    const stackNode = nodes.find((node) => node.text().includes('GitHub stack'))
+    expect(stackNode).toBeTruthy()
+    expect(stackNode!.classes()).not.toContain('unverified')
+
+    const closedNode = nodes.find((node) => node.text().includes('Closed parent'))
+    expect(closedNode).toBeTruthy()
+    expect(closedNode!.classes()).not.toContain('unverified')
+
+    const layers = wrapper.get('ol.layers')
+    const items = layers.findAll('li')
+    expect(items).toHaveLength(3)
+    expect(items[0]!.text()).toContain('1.')
+    expect(items[1]!.text()).toContain('2.')
+    expect(items[2]!.text()).toContain('3.')
+    expect(items[0]!.text()).toContain('#101')
+    expect(items[1]!.text()).toContain('#102')
+    expect(items[2]!.text()).toContain('#103')
+
+    const current = layers.findAll('[aria-current="true"]')
+    expect(current).toHaveLength(1)
+    expect(current[0]!.text()).toContain('#103')
+  })
+
+  it('emits open-pr when clicking another stack layer', async () => {
+    const wrapper = renderNative(
+      nativeStack({ incomplete: false }),
+      [stackLayer(1, 101, 'layer-1'), stackLayer(2, 102, null), stackLayer(3, 103, 'me')],
+    )
+
+    await wrapper.get('button[aria-label="Open stack PR #101"]').trigger('click')
+    expect(wrapper.emitted('open-pr')).toEqual([['layer-1']])
+
+    // The current layer is not a button, and a layer without a PR id is not clickable.
+    expect(wrapper.findAll('button[aria-label="Open stack PR #103"]')).toHaveLength(0)
+    expect(wrapper.findAll('button[aria-label="Open stack PR #102"]')).toHaveLength(0)
+
+    const current = wrapper.get('ol.layers').findAll('[aria-current="true"]')
+    expect(current).toHaveLength(1)
+    expect(current[0]!.text()).toContain('#103')
+  })
 })
 
 describe('AnalyticsPanel', () => {

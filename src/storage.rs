@@ -15,9 +15,10 @@ use crate::domain::{
     AgingBucket, AnalyticsResponse, ArtifactFreshness, ArtifactVersionItem, AttentionSide,
     BlockerKind, BucketCounts, CheckRunItem, CheckSummaryState, ChecksResponse, CommentItem,
     DependencyEdgeItem, DependencyKind, IssueLinkKind, IssueRefItem, MeResponse, MergeLatencyStats,
-    Mergeability, PrDetailResponse, PrListItem, PrListResponse, PrQueryParams, PrState,
-    RepoBlockerCell, RepoPermission, ReviewItem, ReviewLatencyStats, ReviewThreadItem, RoleKind,
-    ScopeItem, ScopeReason, TimelineEventItem, TimelinePage, UpdateScopeRequest, WeeklyFlowPoint,
+    Mergeability, PrDetailResponse, PrListItem, PrListResponse, PrQueryParams, PrStackLayerItem,
+    PrStackSummary, PrState, RepoBlockerCell, RepoPermission, ReviewItem, ReviewLatencyStats,
+    ReviewThreadItem, RoleKind, ScopeItem, ScopeReason, TimelineEventItem, TimelinePage,
+    UpdateScopeRequest, WeeklyFlowPoint,
 };
 use crate::triage::{
     CheckInput, TriageInput, TriageSummary, compute_triage_summary, compute_triage_with_rollup,
@@ -718,6 +719,7 @@ fn map_record(
         snoozed,
         version,
         triage,
+        stack: None,
     };
     Ok(Record {
         item,
@@ -934,9 +936,21 @@ async fn load_issue_counts(
     Ok(())
 }
 
+/// Effective state of one stack entry: the live pull request wins over the synced copy.
+fn effective_stack_state(entry_state: &str, live_state: Option<&str>) -> String {
+    if live_state == Some("merged") || entry_state == "merged" {
+        "merged".to_owned()
+    } else if let Some(live) = live_state {
+        live.to_owned()
+    } else {
+        entry_state.to_owned()
+    }
+}
+
 /// Dependency counts include the same rows that `get_dependencies` returns: every edge
 /// where the pull request is the child, plus edges from visible children where it is
 /// the parent.
+#[allow(clippy::too_many_lines)]
 async fn load_edges(
     conn: &mut SqliteConnection,
     account_id: &str,
@@ -950,69 +964,123 @@ async fn load_edges(
         .bind(only_id)
         .fetch_all(&mut *conn)
         .await?;
-    if edge_rows.is_empty() {
-        return Ok(());
-    }
-    let meta_rows = sqlx::query(EDGE_META_SQL)
-        .bind(account_id)
-        .fetch_all(&mut *conn)
-        .await?;
-    let mut meta: HashMap<String, (String, bool)> = HashMap::with_capacity(meta_rows.len());
-    for row in &meta_rows {
-        meta.insert(row.try_get(0)?, (row.try_get(1)?, row.try_get(2)?));
-    }
-    // A single-PR selection loaded only its own roles, but its children need theirs too.
-    let all_roles;
-    let roles = if only_id.is_some() {
-        all_roles = load_roles(conn, account_id, None).await?;
-        &all_roles
-    } else {
-        roles
-    };
-    let is_pr_visible = |pr_id: &str| {
-        let bits = roles.get(pr_id).copied().unwrap_or(0);
-        meta.get(pr_id).is_some_and(|(_, included)| {
-            (bits & ROLE_AUTHORED) != 0 || ((bits & ROLE_MAINTAINER) != 0 && *included)
-        })
-    };
-
-    let mut dep_edges: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for row in &edge_rows {
-        let edge_id: &str = row.try_get(0)?;
-        let child_id: &str = row.try_get(1)?;
-        let parent_id: Option<&str> = row.try_get(2)?;
-        let kind: &str = row.try_get(3)?;
-
-        if let Some(parent_id) =
-            parent_id.filter(|id| heads.contains_key(*id) && is_pr_visible(child_id))
-        {
-            dep_edges.entry(parent_id).or_default().insert(edge_id);
+    if !edge_rows.is_empty() {
+        let meta_rows = sqlx::query(EDGE_META_SQL)
+            .bind(account_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let mut meta: HashMap<String, (String, bool)> = HashMap::with_capacity(meta_rows.len());
+        for row in &meta_rows {
+            meta.insert(row.try_get(0)?, (row.try_get(1)?, row.try_get(2)?));
         }
-        let Some(agg) = aggregates.get_mut(child_id) else {
-            continue;
-        };
-        dep_edges.entry(child_id).or_default().insert(edge_id);
-
-        let parent_state = parent_id.and_then(|id| meta.get(id).map(|m| m.0.as_str()));
-        let hint = if kind == "cycle" {
-            Some("dependency cycle")
-        } else if kind == "deleted_branch" {
-            Some("base branch was deleted")
-        } else if parent_state == Some("open") {
-            Some("parent pull request is still open")
-        } else if kind == "invisible_parent" && parent_state.is_none() {
-            Some("parent pull request is not visible")
+        // A single-PR selection loaded only its own roles, but its children need theirs too.
+        let all_roles;
+        let roles = if only_id.is_some() {
+            all_roles = load_roles(conn, account_id, None).await?;
+            &all_roles
         } else {
-            None
+            roles
         };
-        // `MIN` semantics: keep the lexicographically smallest hint.
-        if let Some(hint) = hint {
-            agg.blocking_hint = Some(agg.blocking_hint.map_or(hint, |current| current.min(hint)));
+        let is_pr_visible = |pr_id: &str| {
+            let bits = roles.get(pr_id).copied().unwrap_or(0);
+            meta.get(pr_id).is_some_and(|(_, included)| {
+                (bits & ROLE_AUTHORED) != 0 || ((bits & ROLE_MAINTAINER) != 0 && *included)
+            })
+        };
+
+        let mut dep_edges: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for row in &edge_rows {
+            let edge_id: &str = row.try_get(0)?;
+            let child_id: &str = row.try_get(1)?;
+            let parent_id: Option<&str> = row.try_get(2)?;
+            let kind: &str = row.try_get(3)?;
+
+            if let Some(parent_id) =
+                parent_id.filter(|id| heads.contains_key(*id) && is_pr_visible(child_id))
+            {
+                dep_edges.entry(parent_id).or_default().insert(edge_id);
+            }
+            let Some(agg) = aggregates.get_mut(child_id) else {
+                continue;
+            };
+            dep_edges.entry(child_id).or_default().insert(edge_id);
+
+            let parent_state = parent_id.and_then(|id| meta.get(id).map(|m| m.0.as_str()));
+            let hint = if kind == "cycle" {
+                Some("dependency cycle")
+            } else if kind == "deleted_branch" {
+                Some("base branch was deleted")
+            } else if kind == "closed_parent" || kind == "native_stack" {
+                // Native stack edges are evaluated below using effective_stack_state,
+                // where `merged` stays terminal even if the live PR row lags behind.
+                None
+            } else if parent_state == Some("open") {
+                Some("parent pull request is still open")
+            } else if kind == "invisible_parent" && parent_state.is_none() {
+                Some("parent pull request is not visible")
+            } else {
+                None
+            };
+            // `MIN` semantics: keep the lexicographically smallest hint.
+            if let Some(hint) = hint {
+                agg.blocking_hint =
+                    Some(agg.blocking_hint.map_or(hint, |current| current.min(hint)));
+            }
+        }
+        for (pr_id, edges) in dep_edges {
+            if let Some(agg) = aggregates.get_mut(pr_id) {
+                agg.dependency_count = len_u32(edges.len());
+            }
         }
     }
-    for (pr_id, edges) in dep_edges {
-        if let Some(agg) = aggregates.get_mut(pr_id) {
-            agg.dependency_count = len_u32(edges.len());
+
+    // Native stack hints: also computed when there are no dependency edges at all.
+    let stack_rows = sqlx::query(
+        "SELECT s.id, e.position, e.pr_id, e.state, p.state \
+         FROM pr_stacks s \
+         JOIN pr_stack_entries e ON e.account_id = s.account_id AND e.stack_id = s.id \
+         LEFT JOIN pull_requests p ON p.account_id = e.account_id AND p.id = e.pr_id \
+         WHERE s.account_id = ?1 AND s.is_open = 1 \
+         ORDER BY s.stack_number ASC, s.id ASC, e.position ASC",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut current_stack: Option<String> = None;
+    let mut saw_closed = false;
+    let mut saw_open = false;
+    let mut saw_unknown = false;
+    for row in &stack_rows {
+        let stack_id: &str = row.try_get(0)?;
+        let entry_pr_id: Option<&str> = row.try_get(2)?;
+        let entry_state: &str = row.try_get(3)?;
+        let live_state: Option<&str> = row.try_get(4)?;
+        if current_stack.as_deref() != Some(stack_id) {
+            current_stack = Some(stack_id.to_owned());
+            saw_closed = false;
+            saw_open = false;
+            saw_unknown = false;
+        }
+        if let Some(agg) = entry_pr_id.and_then(|id| aggregates.get_mut(id)) {
+            let hint = if saw_closed {
+                Some("closed pull request in lower stack layer")
+            } else if saw_open {
+                Some("lower pull request in stack is still open")
+            } else if saw_unknown {
+                Some("stack status is incomplete")
+            } else {
+                None
+            };
+            if let Some(hint) = hint {
+                agg.blocking_hint =
+                    Some(agg.blocking_hint.map_or(hint, |current| current.min(hint)));
+            }
+        }
+        match effective_stack_state(entry_state, live_state).as_str() {
+            "closed" => saw_closed = true,
+            "open" => saw_open = true,
+            "merged" => {}
+            _ => saw_unknown = true,
         }
     }
     Ok(())
@@ -1110,6 +1178,7 @@ struct RawRecords {
     aggregates: HashMap<String, PrAggregates>,
     checks: HashMap<String, Vec<CheckInput>>,
     issue_texts: HashMap<String, String>,
+    stacks: HashMap<String, PrStackSummary>,
 }
 
 /// Runs the flat record queries. The caller provides the read transaction.
@@ -1151,6 +1220,7 @@ async fn fetch_records(
             aggregates,
             checks: HashMap::new(),
             issue_texts: HashMap::new(),
+            stacks: HashMap::new(),
         });
     }
 
@@ -1173,11 +1243,14 @@ async fn fetch_records(
     } else {
         HashMap::new()
     };
+
+    let stacks = load_stack_summaries(&mut *conn, account_id, &heads).await?;
     Ok(RawRecords {
         rows,
         aggregates,
         checks,
         issue_texts,
+        stacks,
     })
 }
 
@@ -1193,6 +1266,60 @@ fn is_selected(role_bits: u8, scope_included: bool, view: Option<RoleKind>) -> b
     (is_authored || is_maintainer) && view_matches
 }
 
+/// Native stack summaries for the selected heads, keyed by pull request id.
+async fn load_stack_summaries(
+    conn: &mut SqliteConnection,
+    account_id: &str,
+    heads: &SelectedHeads,
+) -> Result<HashMap<String, PrStackSummary>> {
+    let mut out = HashMap::new();
+    let rows = sqlx::query(
+        "SELECT e.pr_id, s.id, s.stack_number, s.trunk_ref, e.position, \
+                (SELECT COUNT(*) FROM pr_stack_entries e2 \
+                 WHERE e2.account_id = s.account_id AND e2.stack_id = s.id), \
+                s.incomplete OR EXISTS (SELECT 1 FROM pr_stack_entries e3 LEFT JOIN pull_requests p3 ON p3.account_id = e3.account_id AND p3.id = e3.pr_id WHERE e3.account_id = s.account_id AND e3.stack_id = s.id AND e3.position < e.position AND (CASE WHEN p3.state = 'merged' OR e3.state = 'merged' THEN 'merged' WHEN p3.state IS NOT NULL THEN p3.state ELSE e3.state END) NOT IN ('open', 'closed', 'merged')), \
+                EXISTS ( \
+                    SELECT 1 FROM pr_stack_entries e2 \
+                    LEFT JOIN pull_requests p2 \
+                        ON p2.account_id = e2.account_id AND p2.id = e2.pr_id \
+                    WHERE e2.account_id = s.account_id AND e2.stack_id = s.id \
+                      AND e2.position < e.position \
+                      AND (CASE WHEN p2.state = 'merged' OR e2.state = 'merged' THEN 'merged' WHEN p2.state IS NOT NULL THEN p2.state ELSE e2.state END) <> 'merged' \
+                ) \
+         FROM pr_stacks s \
+         JOIN pr_stack_entries e ON e.account_id = s.account_id AND e.stack_id = s.id \
+         WHERE s.account_id = ?1 AND s.is_open = 1 \
+         ORDER BY s.stack_number ASC, s.id ASC, e.position ASC",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in rows {
+        let Some(pr_id): Option<String> = row.try_get(0)? else {
+            continue;
+        };
+        if out.contains_key(&pr_id) || !heads.contains_key(&pr_id) {
+            continue;
+        }
+        let stack_number: i64 = row.try_get(2)?;
+        let position: i64 = row.try_get(4)?;
+        let size: i64 = row.try_get(5)?;
+        out.insert(
+            pr_id,
+            PrStackSummary {
+                stack_id: row.try_get(1)?,
+                stack_number,
+                trunk_ref: row.try_get(3)?,
+                position: u32::try_from(position).unwrap_or(0),
+                size: u32::try_from(size).unwrap_or(0),
+                blocked_by_lower_layer: row.try_get(7)?,
+                incomplete: row.try_get(6)?,
+            },
+        );
+    }
+    Ok(out)
+}
+
 fn build_records(
     mut raw: RawRecords,
     selector: Selector<'_>,
@@ -1204,7 +1331,7 @@ fn build_records(
         let aggregates = raw.aggregates.remove(&id).unwrap_or_default();
         let pr_checks = raw.checks.remove(&id).unwrap_or_default();
         let issue_text = raw.issue_texts.remove(&id).unwrap_or_default();
-        let record = map_record(
+        let mut record = map_record(
             row,
             id,
             pr_checks,
@@ -1213,6 +1340,8 @@ fn build_records(
             selector.preferred,
             now,
         )?;
+        let stack = raw.stacks.remove(&record.item.id);
+        record.item.stack = stack;
         let roles = &record.item.roles;
         if !roles.is_empty() && selector.view.is_none_or(|v| roles.contains(&v)) {
             records.push(record);
@@ -1739,14 +1868,16 @@ async fn hydrate_ids(
     let check_rows = sqlx::query(CHECKS_BY_IDS_SQL)
         .bind(account_id)
         .bind(ids_json.as_str())
-        .fetch_all(conn)
+        .fetch_all(&mut *conn)
         .await?;
+    let stacks = load_stack_summaries(&mut *conn, account_id, &heads).await?;
 
     let raw = RawRecords {
         rows,
         aggregates: page_aggregates,
         checks: group_checks(&check_rows, &heads, true)?,
         issue_texts: HashMap::new(),
+        stacks,
     };
     let selector = Selector {
         view: Some(view),
@@ -2252,6 +2383,56 @@ async fn get_dependencies(
         .collect()
 }
 
+/// Native stack layers of the stack containing `pr_id`, ordered by position.
+async fn get_stack_layers(
+    conn: &mut SqliteConnection,
+    account_id: &str,
+    pr_id: &str,
+) -> Result<Vec<PrStackLayerItem>> {
+    let rows = sqlx::query(concat!(
+        "SELECT e.position, e.pr_number, e.pr_id, e.state, lp.state, e.draft, e.head_ref,
+                EXISTS (
+                    SELECT 1 FROM pull_requests p
+                    WHERE p.account_id = e.account_id AND p.id = e.pr_id AND ",
+        visible_pr!(),
+        "
+                ) AS is_visible
+         FROM pr_stacks s
+         JOIN pr_stack_entries e ON e.account_id = s.account_id AND e.stack_id = s.id
+         LEFT JOIN pull_requests lp ON lp.account_id = e.account_id AND lp.id = e.pr_id
+         WHERE s.account_id = ?1
+           AND s.is_open = 1
+           AND s.id = (
+               SELECT s2.id FROM pr_stacks s2
+               JOIN pr_stack_entries e3 ON e3.account_id = s2.account_id
+                   AND e3.stack_id = s2.id
+               WHERE s2.account_id = ?1 AND s2.is_open = 1 AND e3.pr_id = ?2
+               ORDER BY s2.stack_number ASC, s2.id ASC LIMIT 1
+           )
+         ORDER BY e.position"
+    ))
+    .bind(account_id)
+    .bind(pr_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let position: i64 = row.try_get(0)?;
+        let entry_state: &str = row.try_get(3)?;
+        let live_state: Option<&str> = row.try_get(4)?;
+        let is_visible: bool = row.try_get(7)?;
+        out.push(PrStackLayerItem {
+            position: u32::try_from(position).unwrap_or(0),
+            pr_number: row.try_get(1)?,
+            pr_id: if is_visible { row.try_get(2)? } else { None },
+            state: effective_stack_state(entry_state, live_state),
+            draft: row.try_get(5)?,
+            head_ref: if is_visible { row.try_get(6)? } else { None },
+        });
+    }
+    Ok(out)
+}
+
 /// The record and every child collection come from one read snapshot.
 pub async fn get_pr_detail(
     pool: &SqlitePool,
@@ -2278,6 +2459,7 @@ pub async fn get_pr_detail(
     let artifacts = get_artifacts(&mut tx, account_id, pr_id, head).await?;
     let issues = get_issues(&mut tx, account_id, pr_id).await?;
     let dependencies = get_dependencies(&mut tx, account_id, pr_id).await?;
+    let stack_layers = get_stack_layers(&mut tx, account_id, pr_id).await?;
     let timeline = fetch_timeline(&mut tx, account_id, pr_id, None, 50).await?;
     tx.commit().await?;
     Ok(Some(PrDetailResponse {
@@ -2290,6 +2472,7 @@ pub async fn get_pr_detail(
         artifacts,
         issues,
         dependencies,
+        stack_layers,
         timeline,
         pr: record.item,
     }))

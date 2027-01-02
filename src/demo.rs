@@ -1088,6 +1088,7 @@ pub async fn seed_demo_data(
     crate::storage::set_issues_complete(pool, account_id, generation, true).await?;
     if scale.is_none() {
         seed_demo_ci_timings(pool, account_id, generation, now).await?;
+        seed_demo_native_stacks(pool, account_id, generation, now).await?;
     }
 
     Ok(DemoStats {
@@ -1475,6 +1476,101 @@ async fn seed_demo_ci_timings(
         )
         .await?;
     }
+    Ok(())
+}
+
+/// One open three-layer native stack of a single repository, with a closed middle layer, so the
+/// demo shows both a native dependency and a closed-parent dependency.
+async fn seed_demo_native_stacks(
+    pool: &SqlitePool,
+    account_id: &str,
+    generation: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    type StackCandidate = (String, i64, String, Option<String>, Option<String>);
+    let candidates: Vec<StackCandidate> = sqlx::query_as::<_, StackCandidate>(
+        "SELECT id, number, base_repo_id, head_ref, head_sha FROM pull_requests
+              WHERE account_id = ?1 AND number > 100 AND state = 'open'
+                AND COALESCE(review_decision, '') != 'APPROVED'
+              ORDER BY base_repo_id, number
+              LIMIT 10",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+    // Two open, unreviewed PRs of one repository make a stack; anything less is skipped.
+    let pair = match candidates.windows(2).find(|pair| pair[0].2 == pair[1].2) {
+        Some(pair) => (pair[0].clone(), pair[1].clone()),
+        None => return Ok(()),
+    };
+    let (first_id, first_number, base_repo_id, first_head_ref, first_head_sha) = pair.0;
+    let (second_id, second_number, _second_repo, second_head_ref, second_head_sha) = pair.1;
+    // The closed middle layer needs a number that cannot collide with a real PR of this repo.
+    let free_number: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(number) + 1 FROM pull_requests WHERE account_id = ?1 AND base_repo_id = ?2",
+    )
+    .bind(account_id)
+    .bind(&base_repo_id)
+    .fetch_one(pool)
+    .await?;
+    let middle_number = free_number.unwrap_or_else(|| first_number.max(second_number) + 1);
+    // The demo stack rewrites the base branches so trunk and closed middle layer are described by
+    // the stack itself, not by a branch heuristic.
+    for (pr_id, base_ref) in [
+        (first_id.as_str(), "release/1.x"),
+        (second_id.as_str(), "stack/middle-closed"),
+    ] {
+        sqlx::query("UPDATE pull_requests SET base_ref = ?3 WHERE account_id = ?1 AND id = ?2")
+            .bind(account_id)
+            .bind(pr_id)
+            .bind(base_ref)
+            .execute(pool)
+            .await?;
+    }
+    let stack = crate::github::NativeStack {
+        id: "S_demo_release_1".to_string(),
+        number: 1,
+        trunk_ref: "release/1.x".to_string(),
+        is_open: true,
+        entries: vec![
+            crate::github::NativeStackEntry {
+                position: 1,
+                pr_number: first_number,
+                state: "open".to_string(),
+                draft: false,
+                head_ref: first_head_ref,
+                head_sha: first_head_sha,
+            },
+            crate::github::NativeStackEntry {
+                position: 2,
+                pr_number: middle_number,
+                state: "closed".to_string(),
+                draft: false,
+                head_ref: Some("stack/middle-closed".to_string()),
+                head_sha: None,
+            },
+            crate::github::NativeStackEntry {
+                position: 3,
+                pr_number: second_number,
+                state: "open".to_string(),
+                draft: false,
+                head_ref: second_head_ref,
+                head_sha: second_head_sha,
+            },
+        ],
+    };
+    crate::storage::replace_repo_stacks_guarded(
+        pool,
+        account_id,
+        generation,
+        &base_repo_id,
+        &[stack],
+        &format!("repo_stacks:{base_repo_id}"),
+        None,
+        true,
+        now,
+    )
+    .await?;
     Ok(())
 }
 

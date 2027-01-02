@@ -1737,6 +1737,218 @@ async fn insert_links_and_events(
     Ok(())
 }
 
+/// True when at least one native stack is stored for this repository.
+pub async fn repo_has_stored_stacks(
+    pool: &SqlitePool,
+    account_id: &str,
+    repo_id: &str,
+) -> Result<bool> {
+    let stored: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pr_stacks WHERE account_id = ?1 AND repo_id = ?2)",
+    )
+    .bind(account_id)
+    .bind(repo_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(stored)
+}
+
+/// Recomputes every stack-owned edge of one repository from the stored stacks. A repository
+/// without stored stacks costs a single existence check and nothing else.
+#[allow(clippy::too_many_lines)]
+async fn rebuild_repo_native_stack_edges(
+    conn: &mut SqliteConnection,
+    account_id: &str,
+    repo_id: &str,
+) -> Result<()> {
+    let has_stacks: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pr_stacks WHERE account_id = ?1 AND repo_id = ?2)",
+    )
+    .bind(account_id)
+    .bind(repo_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_stacks {
+        return Ok(());
+    }
+    // Stack entries can be stored before the PR rows of a batch exist; one set-based pass binds
+    // them to the rows that are present now.
+    sqlx::query(
+        "UPDATE pr_stack_entries SET pr_id = (SELECT p.id FROM pull_requests p
+              WHERE p.account_id = pr_stack_entries.account_id
+                AND p.base_repo_id = ?2 AND p.number = pr_stack_entries.pr_number)
+          WHERE account_id = ?1
+            AND stack_id IN (SELECT id FROM pr_stacks WHERE account_id = ?1 AND repo_id = ?2)",
+    )
+    .bind(account_id)
+    .bind(repo_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM dependency_edges
+          WHERE account_id = ?1 AND kind IN ('native_stack', 'closed_parent')
+            AND pr_id IN (SELECT id FROM pull_requests
+                          WHERE account_id = ?1 AND base_repo_id = ?2)",
+    )
+    .bind(account_id)
+    .bind(repo_id)
+    .execute(&mut *conn)
+    .await?;
+    let live: std::collections::HashMap<i64, (String, String, String, Option<String>)> =
+        sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
+            "SELECT number, id, state, base_ref, head_ref FROM pull_requests
+              WHERE account_id = ?1 AND base_repo_id = ?2",
+        )
+        .bind(account_id)
+        .bind(repo_id)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(number, id, state, base_ref, head_ref)| (number, (id, state, base_ref, head_ref)))
+        .collect();
+    let stored_stacks: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT id, stack_number, trunk_ref FROM pr_stacks
+          WHERE account_id = ?1 AND repo_id = ?2 AND is_open = 1
+          ORDER BY stack_number ASC, id ASC",
+    )
+    .bind(account_id)
+    .bind(repo_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    // First stack wins across stacks: a PR that already received a native_stack edge in an
+    // earlier (lower-numbered) open stack is not re-parented by a later one.
+    let mut seen_pr_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (stack_id, stack_number, trunk_ref) in stored_stacks {
+        let stored_entries: Vec<(i64, i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT position, pr_number, state, head_ref FROM pr_stack_entries
+              WHERE account_id = ?1 AND stack_id = ?2
+              ORDER BY position ASC",
+        )
+        .bind(account_id)
+        .bind(&stack_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut member_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut lower_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut lower_heads: Vec<String> = Vec::new();
+        for (index, entry) in stored_entries.iter().enumerate() {
+            let (position, pr_number, _state, head_ref) = entry;
+            let resolved = live.get(pr_number);
+            let child_id = resolved.map(|(id, _, _, _)| id.clone());
+            if index > 0
+                && let Some((child_id, _, child_base_ref, _)) = resolved
+                && let Some(prev) = stored_entries.get(index - 1)
+            {
+                // Only a branch deleted from a lower layer is described by the stack; the trunk
+                // branch itself may be owned by an external PR outside the stack.
+                let deleted_branch_hit = lower_heads.iter().any(|head| head == child_base_ref);
+                if !member_ids.is_empty() || !lower_labels.is_empty() || deleted_branch_hit {
+                    let mut qb: sqlx::QueryBuilder<Sqlite> =
+                        sqlx::QueryBuilder::new("DELETE FROM dependency_edges WHERE account_id = ");
+                    qb.push_bind(account_id);
+                    qb.push(" AND pr_id = ");
+                    qb.push_bind(child_id.as_str());
+                    qb.push(" AND kind NOT IN ('native_stack', 'closed_parent') AND (");
+                    let mut first = true;
+                    if !member_ids.is_empty() {
+                        qb.push("parent_pr_id IN (");
+                        let mut sep = qb.separated(", ");
+                        for id in &member_ids {
+                            sep.push_bind(id.as_str());
+                        }
+                        sep.push_unseparated(")");
+                        first = false;
+                    }
+                    if !lower_labels.is_empty() {
+                        if !first {
+                            qb.push(" OR ");
+                        }
+                        qb.push("parent_label IN (");
+                        let mut sep = qb.separated(", ");
+                        for label in &lower_labels {
+                            sep.push_bind(label.as_str());
+                        }
+                        sep.push_unseparated(")");
+                        first = false;
+                    }
+                    if deleted_branch_hit {
+                        if !first {
+                            qb.push(" OR ");
+                        }
+                        qb.push("kind = 'deleted_branch'");
+                    }
+                    qb.push(")");
+                    qb.build().execute(&mut *conn).await?;
+                }
+                let prev_state = prev.2.as_str();
+                let prev_live_state = live.get(&prev.1).map(|(_, state, _, _)| state.as_str());
+                // A live row wins over the stored state, so a reopened PR is `open` at once.
+                let prev_effective_state =
+                    if prev_state == "merged" || prev_live_state == Some("merged") {
+                        "merged"
+                    } else if let Some(live_state) = prev_live_state {
+                        live_state
+                    } else {
+                        prev_state
+                    };
+                let prev_pr_id = live.get(&prev.1).map(|(id, _, _, _)| id.as_str());
+                let (kind, evidence) = if prev_effective_state == "closed" {
+                    (
+                        DependencyKind::ClosedParent,
+                        format!(
+                            "GitHub stack #{stack_number} (trunk {trunk_ref}): parent #{} is closed without merge",
+                            prev.1
+                        ),
+                    )
+                } else {
+                    (
+                        DependencyKind::NativeStack,
+                        format!(
+                            "GitHub stack #{stack_number} (trunk {trunk_ref}): layer {position} depends on #{}",
+                            prev.1
+                        ),
+                    )
+                };
+                let edge_id = format!("{child_id}:native_stack:{stack_id}:{}", prev.1);
+                if seen_pr_ids.insert(child_id.clone()) {
+                    sqlx::query(
+                        "INSERT INTO dependency_edges (account_id, id, pr_id, parent_pr_id,
+                               parent_label, kind, evidence)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(account_id, id) DO UPDATE SET
+                           parent_pr_id = excluded.parent_pr_id,
+                           parent_label = excluded.parent_label,
+                           kind = excluded.kind,
+                           evidence = excluded.evidence",
+                    )
+                    .bind(account_id)
+                    .bind(&edge_id)
+                    .bind(child_id.as_str())
+                    .bind(prev_pr_id)
+                    .bind(format!("#{}", prev.1))
+                    .bind(kind.as_str())
+                    .bind(&evidence)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+            // The layers below keep their labels and heads for the layers above.
+            lower_labels.insert(format!("#{pr_number}"));
+            if let Some(head_ref) = head_ref
+                && !head_ref.is_empty()
+            {
+                lower_labels.insert(head_ref.clone());
+                lower_heads.push(head_ref.clone());
+            }
+            if let Some(child_id) = &child_id {
+                member_ids.insert(child_id.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 async fn insert_dependencies(
     conn: &mut SqliteConnection,
     account_id: &str,
@@ -1749,14 +1961,76 @@ async fn insert_dependencies(
     {
         sqlx::query(
             "DELETE FROM dependency_edges
-             WHERE account_id = ?1 AND pr_id = ?2 AND parent_pr_id IS NULL",
+             WHERE account_id = ?1 AND pr_id = ?2 AND parent_pr_id IS NULL
+               AND kind NOT IN ('native_stack', 'closed_parent')",
         )
         .bind(account_id)
         .bind(&pr.id)
         .execute(&mut *conn)
         .await?;
     }
+    // A PR that already sits inside a stored *open* native stack must not collect heuristic edges
+    // the stack itself describes; those are owned by rebuild_repo_native_stack_edges.
+    let stack_hit = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT s.trunk_ref, s.id, e.position FROM pr_stack_entries e JOIN pr_stacks s
+             ON s.account_id = e.account_id AND s.id = e.stack_id
+            WHERE e.account_id = ?1 AND e.pr_id = ?2 AND s.is_open = 1
+            ORDER BY s.stack_number ASC, s.id ASC
+            LIMIT 1",
+    )
+    .bind(account_id)
+    .bind(&pr.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let mut in_open_stack = false;
+    let mut stack_members: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack_lower_heads: Vec<String> = Vec::new();
+    if let Some((_trunk_ref, stack_id, position)) = stack_hit {
+        in_open_stack = true;
+        // Only the strictly lower layers of the stack belong to this PR.
+        for row in sqlx::query(
+            "SELECT pr_id, pr_number, head_ref FROM pr_stack_entries
+              WHERE account_id = ?1 AND stack_id = ?2 AND position < ?3",
+        )
+        .bind(account_id)
+        .bind(&stack_id)
+        .bind(position)
+        .fetch_all(&mut *conn)
+        .await?
+        {
+            if let Ok(Some(member)) = row.try_get::<Option<String>, _>("pr_id") {
+                stack_members.insert(member);
+            }
+            if let Ok(number) = row.try_get::<i64, _>("pr_number") {
+                stack_labels.insert(format!("#{number}"));
+            }
+            if let Ok(Some(head_ref)) = row.try_get::<Option<String>, _>("head_ref")
+                && !head_ref.is_empty()
+            {
+                stack_labels.insert(head_ref.clone());
+                stack_lower_heads.push(head_ref);
+            }
+        }
+    }
     for edge in &pr.dependencies {
+        let native = matches!(
+            edge.kind,
+            DependencyKind::NativeStack | DependencyKind::ClosedParent
+        );
+        if !native && in_open_stack {
+            let member_parent = edge
+                .parent_pr_id
+                .as_deref()
+                .is_some_and(|parent| stack_members.contains(parent));
+            let label_parent = stack_labels.contains(&edge.parent_label);
+            // A lower layer whose branch was deleted.
+            let deleted_on_lower = matches!(edge.kind, DependencyKind::DeletedBranch)
+                && stack_lower_heads.iter().any(|head| head == &pr.base_ref);
+            if member_parent || label_parent || deleted_on_lower {
+                continue;
+            }
+        }
         sqlx::query(
             "INSERT INTO dependency_edges (account_id, id, pr_id, parent_pr_id, parent_label,
                kind, evidence)
@@ -1797,11 +2071,15 @@ async fn write_pr_batch(
         .fetch_optional(&mut *conn)
         .await?;
         if old_base.is_some_and(|old| old != pr.base_ref) {
-            sqlx::query("DELETE FROM dependency_edges WHERE account_id = ?1 AND pr_id = ?2")
-                .bind(account_id)
-                .bind(&pr.id)
-                .execute(&mut *conn)
-                .await?;
+            sqlx::query(
+                "DELETE FROM dependency_edges
+                  WHERE account_id = ?1 AND pr_id = ?2
+                    AND kind NOT IN ('native_stack', 'closed_parent')",
+            )
+            .bind(account_id)
+            .bind(&pr.id)
+            .execute(&mut *conn)
+            .await?;
         }
         upsert_pr_row(conn, account_id, pr, now).await?;
         clear_complete_children(conn, account_id, pr).await?;
@@ -1809,11 +2087,24 @@ async fn write_pr_batch(
         insert_links_and_events(conn, account_id, pr).await?;
         upsert_head_checks(conn, account_id, pr).await?;
         if pr.replace_dependencies {
-            sqlx::query("DELETE FROM dependency_edges WHERE account_id = ?1 AND pr_id = ?2")
-                .bind(account_id)
-                .bind(&pr.id)
-                .execute(&mut *conn)
-                .await?;
+            sqlx::query(
+                "DELETE FROM dependency_edges
+                  WHERE account_id = ?1 AND pr_id = ?2
+                    AND kind NOT IN ('native_stack', 'closed_parent')",
+            )
+            .bind(account_id)
+            .bind(&pr.id)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    // Stack entries and stack edges can be stored before the PR rows of this batch exist; one
+    // set-based rebuild per repository binds them to the rows that are present now.
+    let mut rebuilt: Vec<&str> = Vec::new();
+    for pr in prs {
+        if !rebuilt.contains(&pr.base_repo_id.as_str()) {
+            rebuilt.push(pr.base_repo_id.as_str());
+            rebuild_repo_native_stack_edges(conn, account_id, &pr.base_repo_id).await?;
         }
     }
     // Second pass, so a parent that appears later in the batch already exists.
@@ -1821,6 +2112,175 @@ async fn write_pr_batch(
         insert_dependencies(conn, account_id, pr).await?;
     }
     Ok(())
+}
+
+/// Replace every native stack of one repository with a freshly fetched set. Truncated
+/// pagination only marks the stored stacks incomplete: confirmed stacks are never wiped.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn replace_repo_stacks_guarded(
+    pool: &SqlitePool,
+    account_id: &str,
+    expected_generation: i64,
+    repo_id: &str,
+    stacks: &[crate::github::NativeStack],
+    etag_key: &str,
+    new_etag: Option<&str>,
+    complete: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<()>> {
+    let Some(mut tx) = begin_guarded(pool, account_id, expected_generation).await? else {
+        return Ok(None);
+    };
+    if !complete {
+        sqlx::query("DELETE FROM http_etags WHERE account_id = ?1 AND resource_key = ?2")
+            .bind(account_id)
+            .bind(etag_key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE pr_stacks SET incomplete = 1 WHERE account_id = ?1 AND repo_id = ?2")
+            .bind(account_id)
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(Some(()));
+    }
+    match new_etag {
+        Some(etag) => write_etag(&mut tx, account_id, etag_key, etag, now).await?,
+        None => {
+            sqlx::query("DELETE FROM http_etags WHERE account_id = ?1 AND resource_key = ?2")
+                .bind(account_id)
+                .bind(etag_key)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    // Stack-owned edges of this repository are recomputed below.
+    sqlx::query(
+        "DELETE FROM dependency_edges
+          WHERE account_id = ?1
+            AND kind IN ('native_stack', 'closed_parent')
+            AND pr_id IN (SELECT id FROM pull_requests
+                           WHERE account_id = ?1 AND base_repo_id = ?2)",
+    )
+    .bind(account_id)
+    .bind(repo_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM pr_stacks WHERE account_id = ?1 AND repo_id = ?2")
+        .bind(account_id)
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await?;
+    let live: std::collections::HashMap<i64, (String, String, String)> =
+        sqlx::query_as::<_, (i64, String, String, String)>(
+            "SELECT number, id, state, base_ref FROM pull_requests
+              WHERE account_id = ?1 AND base_repo_id = ?2",
+        )
+        .bind(account_id)
+        .bind(repo_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(number, id, state, base_ref)| (number, (id, state, base_ref)))
+        .collect();
+    for stack in stacks {
+        sqlx::query(
+            "INSERT INTO pr_stacks (account_id, id, repo_id, stack_number, trunk_ref, is_open,
+                   incomplete, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+             ON CONFLICT(account_id, id) DO UPDATE SET
+               repo_id = excluded.repo_id,
+               stack_number = excluded.stack_number,
+               trunk_ref = excluded.trunk_ref,
+               is_open = excluded.is_open,
+               incomplete = excluded.incomplete,
+               synced_at = excluded.synced_at",
+        )
+        .bind(account_id)
+        .bind(&stack.id)
+        .bind(repo_id)
+        .bind(stack.number)
+        .bind(&stack.trunk_ref)
+        .bind(stack.is_open)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+        let mut ordered: Vec<&crate::github::NativeStackEntry> = stack.entries.iter().collect();
+        ordered.sort_by_key(|entry| entry.position);
+        for entry in &ordered {
+            let resolved = live.get(&entry.pr_number).map(|(id, _, _)| id);
+            sqlx::query(
+                "INSERT INTO pr_stack_entries (account_id, stack_id, position, pr_number, pr_id,
+                       state, draft, head_ref, head_sha)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(account_id, stack_id, position) DO UPDATE SET
+                   pr_number = excluded.pr_number,
+                   pr_id = excluded.pr_id,
+                   state = excluded.state,
+                   draft = excluded.draft,
+                   head_ref = excluded.head_ref,
+                   head_sha = excluded.head_sha",
+            )
+            .bind(account_id)
+            .bind(&stack.id)
+            .bind(i64::from(entry.position))
+            .bind(entry.pr_number)
+            .bind(resolved)
+            .bind(&entry.state)
+            .bind(entry.draft)
+            .bind(entry.head_ref.as_deref())
+            .bind(entry.head_sha.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    // Every stored stack row is in place; the repository's stack-owned edges are recomputed once
+    // for the whole repository instead of once per entry.
+    rebuild_repo_native_stack_edges(&mut tx, account_id, repo_id).await?;
+    tx.commit().await?;
+    Ok(Some(()))
+}
+
+/// Mark every stored stack of one repository as incomplete. The stored stacks etag is kept.
+pub async fn mark_repo_stacks_incomplete_guarded(
+    pool: &SqlitePool,
+    account_id: &str,
+    expected_generation: i64,
+    repo_id: &str,
+    _etag_key: &str,
+) -> Result<bool> {
+    let Some(mut tx) = begin_guarded(pool, account_id, expected_generation).await? else {
+        return Ok(false);
+    };
+    sqlx::query("UPDATE pr_stacks SET incomplete = 1 WHERE account_id = ?1 AND repo_id = ?2")
+        .bind(account_id)
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// An unchanged stacks payload confirms the stored stacks again.
+pub async fn reconcile_repo_stacks_not_modified_guarded(
+    pool: &SqlitePool,
+    account_id: &str,
+    expected_generation: i64,
+    repo_id: &str,
+) -> Result<bool> {
+    let Some(mut tx) = begin_guarded(pool, account_id, expected_generation).await? else {
+        return Ok(false);
+    };
+
+    sqlx::query("UPDATE pr_stacks SET incomplete = 0 WHERE account_id = ?1 AND repo_id = ?2")
+        .bind(account_id)
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await?;
+    rebuild_repo_native_stack_edges(&mut tx, account_id, repo_id).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn upsert_synced_pr_batch(

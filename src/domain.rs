@@ -82,6 +82,7 @@ str_enum!(AttentionSide, fallback None, {
 str_enum!(DependencyKind, fallback BranchHeuristic, {
     Verified => "verified", BranchHeuristic => "branch_heuristic", Cycle => "cycle",
     DeletedBranch => "deleted_branch", InvisibleParent => "invisible_parent",
+    NativeStack => "native_stack", ClosedParent => "closed_parent",
 });
 str_enum!(IssueLinkKind, fallback Mention, {
     Closing => "closing", Mention => "mention", CrossReference => "cross_reference",
@@ -176,6 +177,9 @@ pub struct PrListItem {
     pub artifact_freshness: ArtifactFreshness,
     pub issue_count: u32,
     pub dependency_count: u32,
+    /// GitHub-native stack membership, when this pull request belongs to a stack.
+    #[serde(default)]
+    pub stack: Option<PrStackSummary>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_human_activity_at: Option<DateTime<Utc>>,
@@ -351,6 +355,27 @@ pub struct TimelinePage {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrStackSummary {
+    pub stack_id: String,
+    pub stack_number: i64,
+    pub trunk_ref: String,
+    pub position: u32,
+    pub size: u32,
+    pub blocked_by_lower_layer: bool,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrStackLayerItem {
+    pub position: u32,
+    pub pr_number: i64,
+    pub pr_id: Option<String>,
+    pub state: String,
+    pub draft: bool,
+    pub head_ref: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrDetailResponse {
     pub pr: PrListItem,
@@ -363,6 +388,9 @@ pub struct PrDetailResponse {
     pub artifacts: Vec<ArtifactVersionItem>,
     pub issues: Vec<IssueRefItem>,
     pub dependencies: Vec<DependencyEdgeItem>,
+    /// GitHub-native stack layers for this pull request's stack, when it belongs to one.
+    #[serde(default)]
+    pub stack_layers: Vec<PrStackLayerItem>,
     pub timeline: TimelinePage,
 }
 

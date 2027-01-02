@@ -45,6 +45,7 @@ export const BUNDLED_ICONS = [
   'lucide:hourglass',
   'lucide:inbox',
   'lucide:info',
+  'lucide:layers',
   'lucide:link',
   'lucide:list-ordered',
   'lucide:loader-circle',

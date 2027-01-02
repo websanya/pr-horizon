@@ -26,7 +26,7 @@ use crate::auth::{EncryptedBlob, MasterKey, StoredCredentials};
 use crate::domain::{CoverageReport, PrState, RateBudgetView, SyncStatusEvent};
 use crate::github::{
     ExternalPr, GitHubAppConfig, GitHubClient, GitHubError, PrArtifactsFetch, RepoDiscoveryResult,
-    empty_budget, graphql_budget_low, is_fatal, merge_budget,
+    RepoStacksFetch, empty_budget, graphql_budget_low, is_fatal, merge_budget,
 };
 use crate::storage::{self, ArtifactRefreshCandidate, EncryptedCredentialRecord, SyncedPrInput};
 use crate::telemetry::{AppMetrics, SyncOutcome};
@@ -1225,6 +1225,180 @@ impl SyncCoordinator {
                             &mut result.prs,
                         )
                         .await?;
+                    }
+                    // Native stacks are optional enrichment: fetched and stored before the PR batch so
+                    // a dissolved or closed stack clears before dependency edges are inserted.
+                    let stacks_key = format!("repo_stacks:{repo_id}");
+                    let stacks_reserve_reached = rest_reserve_reached(pass);
+                    if stacks_reserve_reached {
+                        if storage::repo_has_stored_stacks(&inner.pool, &inner.account_id, &repo_id)
+                            .await?
+                        {
+                            // Confirmed stacks exist but no REST budget is left to refresh them.
+                            let marked = storage::mark_repo_stacks_incomplete_guarded(
+                                &inner.pool,
+                                &inner.account_id,
+                                pass.generation,
+                                &repo_id,
+                                &stacks_key,
+                            )
+                            .await?;
+                            still_current(marked)?;
+                        }
+                        pass.complete = false;
+                        pass.report.add(
+                            "Stacks",
+                            Some(&format!("{owner}/{name}")),
+                            None,
+                            None,
+                            "REST rate budget reserve reached",
+                        );
+                    }
+                    if !stacks_reserve_reached {
+                        let stacks_etag =
+                            storage::get_etag(&inner.pool, &inner.account_id, &stacks_key).await?;
+                        let mut stack_budget = pass.budget.clone();
+                        match inner
+                            .github
+                            .fetch_repo_stacks(
+                                &pass.token,
+                                &owner,
+                                &name,
+                                stacks_etag.as_deref(),
+                                &mut stack_budget,
+                            )
+                            .await
+                        {
+                            Err(error) => {
+                                // Persist any observed REST headers before handling the error.
+                                self.persist_budget(pass, &stack_budget).await?;
+                                // Stored stacks survive a failing request but are marked
+                                // incomplete; only a fatal error aborts the repository sync.
+                                let marked = storage::mark_repo_stacks_incomplete_guarded(
+                                    &inner.pool,
+                                    &inner.account_id,
+                                    pass.generation,
+                                    &repo_id,
+                                    &stacks_key,
+                                )
+                                .await?;
+                                still_current(marked)?;
+                                if crate::github::is_fatal(&error) {
+                                    return Err(error.into());
+                                }
+                                pass.complete = false;
+                                pass.report.add(
+                                    "Stacks",
+                                    Some(&format!("{owner}/{name}")),
+                                    None,
+                                    None,
+                                    error.coverage_reason(),
+                                );
+                            }
+                            Ok(RepoStacksFetch::NotModified { rate_budget }) => {
+                                self.persist_budget(pass, &rate_budget).await?;
+                                let ok = storage::reconcile_repo_stacks_not_modified_guarded(
+                                    &inner.pool,
+                                    &inner.account_id,
+                                    pass.generation,
+                                    &repo_id,
+                                )
+                                .await?;
+                                still_current(ok)?;
+                            }
+                            Ok(RepoStacksFetch::NotFound { rate_budget }) => {
+                                self.persist_budget(pass, &rate_budget).await?;
+                                if storage::repo_has_stored_stacks(
+                                    &inner.pool,
+                                    &inner.account_id,
+                                    &repo_id,
+                                )
+                                .await?
+                                {
+                                    // The endpoint went away while stacks are already confirmed:
+                                    // keep them, but never let them pass for a complete read.
+                                    let marked = storage::mark_repo_stacks_incomplete_guarded(
+                                        &inner.pool,
+                                        &inner.account_id,
+                                        pass.generation,
+                                        &repo_id,
+                                        &stacks_key,
+                                    )
+                                    .await?;
+                                    still_current(marked)?;
+                                    pass.complete = false;
+                                    pass.report.add(
+                                        "Stacks",
+                                        Some(&format!("{owner}/{name}")),
+                                        None,
+                                        None,
+                                        "stacks endpoint returned 404 or 410 while confirmed stacks exist",
+                                    );
+                                } else {
+                                    let ok = storage::replace_repo_stacks_guarded(
+                                        &inner.pool,
+                                        &inner.account_id,
+                                        pass.generation,
+                                        &repo_id,
+                                        &[],
+                                        &stacks_key,
+                                        None,
+                                        true,
+                                        Utc::now(),
+                                    )
+                                    .await?;
+                                    still_current(ok.is_some())?;
+                                }
+                            }
+                            Ok(RepoStacksFetch::Loaded {
+                                stacks,
+                                etag,
+                                complete,
+                                rate_budget,
+                            }) => {
+                                self.persist_budget(pass, &rate_budget).await?;
+                                let ok = storage::replace_repo_stacks_guarded(
+                                    &inner.pool,
+                                    &inner.account_id,
+                                    pass.generation,
+                                    &repo_id,
+                                    &stacks,
+                                    &stacks_key,
+                                    etag.as_deref(),
+                                    complete,
+                                    Utc::now(),
+                                )
+                                .await?;
+                                still_current(ok.is_some())?;
+                                if !complete {
+                                    pass.complete = false;
+                                    pass.report.add(
+                                        "Stacks",
+                                        Some(&format!("{owner}/{name}")),
+                                        None,
+                                        None,
+                                        "stack pagination was truncated",
+                                    );
+                                }
+                            }
+                            Ok(RepoStacksFetch::Unavailable {
+                                rate_budget,
+                                report,
+                            }) => {
+                                self.persist_budget(pass, &rate_budget).await?;
+                                let ok = storage::mark_repo_stacks_incomplete_guarded(
+                                    &inner.pool,
+                                    &inner.account_id,
+                                    pass.generation,
+                                    &repo_id,
+                                    &stacks_key,
+                                )
+                                .await?;
+                                still_current(ok)?;
+                                pass.complete = false;
+                                pass.report.extend(report);
+                            }
+                        }
                     }
                     let written = storage::upsert_synced_pr_batch_guarded(
                         &inner.pool,

@@ -43,6 +43,8 @@ export type AttentionSide = 'needs_my_attention' | 'waiting_on_other' | 'none'
 
 export type DependencyKind =
   | 'verified'
+  | 'native_stack'
+  | 'closed_parent'
   | 'branch_heuristic'
   | 'cycle'
   | 'deleted_branch'
@@ -107,6 +109,25 @@ export interface SelectScopesRequest {
   repo_ids: string[]
 }
 
+export interface PrStackSummary {
+  stack_id: string
+  stack_number: number
+  trunk_ref: string
+  position: number
+  size: number
+  blocked_by_lower_layer: boolean
+  incomplete: boolean
+}
+
+export interface PrStackLayerItem {
+  position: number
+  pr_number: number
+  pr_id: string | null
+  state: string
+  draft: boolean
+  head_ref: string | null
+}
+
 export interface PrListItem {
   id: string
   repo_id: string
@@ -150,6 +171,7 @@ export interface PrListItem {
   snoozed: boolean
   version: number
   triage: TriageDecision
+  stack?: PrStackSummary | null
 }
 
 export interface BucketCounts {
@@ -404,6 +426,7 @@ export interface PrDetailResponse {
   artifacts: ArtifactVersionItem[]
   issues: IssueRefItem[]
   dependencies: DependencyEdgeItem[]
+  stack_layers?: PrStackLayerItem[]
   timeline: TimelinePage
 }
 

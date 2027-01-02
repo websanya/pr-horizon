@@ -233,6 +233,8 @@ function snoozeFor(hours: number): void {
               :pr-id="pr.id"
               :pr-label="`#${pr.number}`"
               :edges="detail.dependencies"
+              :stack="pr.stack"
+              :stack-layers="detail.stack_layers"
               @open-pr="(id: string) => emit('open-pr', id)"
             />
             <ul>

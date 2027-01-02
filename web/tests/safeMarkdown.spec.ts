@@ -10,12 +10,14 @@ import {
   MAX_LIST_ITEMS,
   MAX_INLINE_TOKENS,
   type InlineToken,
+  type ListBlock,
+  type ListItem,
 } from '../app/utils/safeMarkdown'
 
 function countInlineTokens(tokens: InlineToken[]): number {
   return tokens.reduce(
     (total, token) =>
-      total + 1 + ('children' in token ? countInlineTokens(token.children) : 0),
+      total + 1 + ('children' in token && token.children ? countInlineTokens(token.children) : 0),
     0,
   )
 }
@@ -24,11 +26,53 @@ function collectText(tokens: InlineToken[]): string {
   return tokens
     .map((token) => {
       if ('text' in token) return token.text
-      if ('children' in token) return collectText(token.children)
+      if ('children' in token && token.children) return collectText(token.children)
       if ('label' in token) return token.label
       return ''
     })
     .join('')
+}
+
+function countListItems(items: ListItem[]): number {
+  return items.reduce(
+    (total, item) =>
+      total
+      + 1
+      + (item.children
+        ? item.children.reduce((sum, list) => sum + countListItems(list.items), 0)
+        : 0),
+    0,
+  )
+}
+
+function firstSublist(list: ListBlock): ListBlock | undefined {
+  for (const item of list.items) {
+    const children = item.children
+    if (children !== undefined && children.length > 0) return children[0]
+  }
+  return undefined
+}
+
+function listDepth(list: ListBlock): number {
+  let depth = 1
+  let cur: ListBlock = list
+  for (;;) {
+    const child = firstSublist(cur)
+    if (child === undefined) break
+    cur = child
+    depth++
+  }
+  return depth
+}
+
+function deepestList(list: ListBlock): ListBlock {
+  let cur: ListBlock = list
+  for (;;) {
+    const child = firstSublist(cur)
+    if (child === undefined) break
+    cur = child
+  }
+  return cur
 }
 
 function expectOnlySafeLinks(wrapper: ReturnType<typeof mount>): void {
@@ -180,6 +224,127 @@ describe('parseSafeMarkdown + SafeMarkdown blocks', () => {
   })
 })
 
+describe('parseSafeMarkdown nested lists', () => {
+  it('nests sublists indented 2 and 4 spaces inside an active list', () => {
+    const two = parseSafeMarkdown('- parent\n  - child')
+    expect(two).toHaveLength(1)
+    const twoList = two[0]!
+    if (twoList.kind !== 'list') throw new Error('expected list')
+    expect(twoList.items).toHaveLength(1)
+    expect(twoList.items[0]!.children).toHaveLength(1)
+    expect(twoList.items[0]!.children![0]!.ordered).toBe(false)
+    expect(twoList.items[0]!.children![0]!.items).toHaveLength(1)
+
+    const four = parseSafeMarkdown('- parent\n    - child')
+    const fourList = four[0]!
+    if (fourList.kind !== 'list') throw new Error('expected list')
+    expect(fourList.items[0]!.children).toHaveLength(1)
+    expect(fourList.items[0]!.children![0]!.items).toHaveLength(1)
+  })
+
+  it('nests ordered sublists and preserves start numbers', () => {
+    const blocks = parseSafeMarkdown('1. parent\n  3. child')
+    const root = blocks[0]!
+    if (root.kind !== 'list') throw new Error('expected list')
+    const child = root.items[0]!.children![0]!
+    expect(child.ordered).toBe(true)
+    expect(child.start).toBe(3)
+    expect(child.items).toHaveLength(1)
+  })
+
+  it('nests task lists inside sublists', () => {
+    const wrapper = mount(SafeMarkdown, {
+      props: { source: '- parent\n  - [x] done\n  - [ ] open' },
+    })
+    expect(wrapper.findAll('li.md-task-item')).toHaveLength(2)
+    expect(wrapper.findAll('.md-task')).toHaveLength(2)
+    const srTexts = wrapper.findAll('.md-sr').map((el) => el.text())
+    expect(srTexts).toEqual(['done:', 'open:'])
+  })
+
+  it('switches ul <-> ol at a nested indent, attaching a second sublist', () => {
+    const blocks = parseSafeMarkdown('1. parent\n   - a\n   2. b')
+    const root = blocks[0]!
+    if (root.kind !== 'list') throw new Error('expected list')
+    expect(root.items).toHaveLength(1)
+    const children = root.items[0]!.children
+    expect(children).toHaveLength(2)
+    expect(children![0]!.ordered).toBe(false)
+    expect(children![0]!.items).toHaveLength(1)
+    expect(children![1]!.ordered).toBe(true)
+    expect(children![1]!.start).toBe(2)
+
+    expect(children![1]!.items).toHaveLength(1)
+  })
+
+  it('switches ol <-> ul at a nested indent as well', () => {
+    const blocks = parseSafeMarkdown('- parent\n   1. a\n   - b')
+    const root = blocks[0]!
+    if (root.kind !== 'list') throw new Error('expected list')
+    const children = root.items[0]!.children
+    expect(children).toHaveLength(2)
+    expect(children![0]!.ordered).toBe(true)
+    expect(children![1]!.ordered).toBe(false)
+  })
+
+  it('keeps a top-level 4-space-indented list line as a paragraph', () => {
+    const blocks = parseSafeMarkdown('    - item')
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0]!.kind).toBe('paragraph')
+  })
+
+  it('treats 1-space-misaligned markers as sibling items at the current level', () => {
+    const one = parseSafeMarkdown('- a\n - b')
+    expect(one).toHaveLength(1)
+    const oneList = one[0]!
+    if (oneList.kind !== 'list') throw new Error('expected list')
+    expect(oneList.items).toHaveLength(2)
+    expect(oneList.items.map((item) => collectText(item.tokens))).toEqual(['a', 'b'])
+
+    const deep = parseSafeMarkdown('- a\n    - b\n     - c')
+    expect(deep).toHaveLength(1)
+    const deepList = deep[0]!
+    if (deepList.kind !== 'list') throw new Error('expected list')
+    expect(deepList.items).toHaveLength(1)
+    const nested = deepList.items[0]!.children
+    expect(nested).toHaveLength(1)
+    expect(nested![0]!.items).toHaveLength(2)
+    expect(collectText(nested![0]!.items[0]!.tokens)).toBe('b')
+    expect(collectText(nested![0]!.items[1]!.tokens)).toBe('c')
+  })
+
+  it('renders nested lists through SafeMarkdown', () => {
+    const wrapper = mount(SafeMarkdown, {
+      props: { source: '1. parent\n  - child\n    1. grandchild' },
+    })
+    expect(wrapper.find('ol.md-list > li > ul.md-list > li > ol.md-list').exists()).toBe(true)
+    expect(wrapper.text()).toContain('grandchild')
+  })
+
+  it('clamps nesting deeper than MAX_LIST_DEPTH at depth 4', () => {
+    const blocks = parseSafeMarkdown('- l1\n  - l2\n    - l3\n      - l4\n        - l5\n          - l6')
+    const root = blocks[0]!
+    if (root.kind !== 'list') throw new Error('expected list')
+    expect(listDepth(root)).toBe(4)
+    const deepest = deepestList(root)
+    expect(deepest.items.map((item) => collectText(item.tokens))).toEqual(['l4', 'l5', 'l6'])
+  })
+
+  it('caps nested items at MAX_LIST_ITEMS and still renders following top-level blocks', () => {
+    const nested = [
+      '- root',
+      ...Array.from({ length: MAX_LIST_ITEMS + 5 }, (_, i) => `  - item ${i}`),
+    ].join('\n')
+    const doc = parseSafeMarkdownDoc([nested, 'after paragraph'].join('\n\n'))
+    expect(doc.truncated).toBe(true)
+    expect(doc.blocks.map((b) => b.kind)).toEqual(['list', 'paragraph'])
+    const [first, paragraph] = doc.blocks
+    if (first?.kind !== 'list') throw new Error('expected list')
+    expect(countListItems(first.items)).toBe(MAX_LIST_ITEMS)
+    expect(paragraph?.kind === 'paragraph' && collectText(paragraph.tokens)).toBe('after paragraph')
+  })
+})
+
 describe('parseSafeMarkdown fenced code blocks', () => {
   it('preserves fenced content literally (backticks + language tag)', () => {
     const source = ['```ts', "const a = '<script>alert(1)</script>'", '**not bold**', '```'].join('\n')
@@ -313,6 +478,106 @@ describe('parseSafeMarkdown + SafeMarkdown inline formatting and links', () => {
     expect(wikiAnchor.text()).toBe('Rust')
   })
 
+  it('renders inline code, strong and em inside link labels', () => {
+    const blocks = parseSafeMarkdown('[`paint_quote`](https://example.com)')
+    if (blocks[0]!.kind !== 'paragraph') throw new Error('expected paragraph')
+    const link = blocks[0]!.tokens.find((t) => t.kind === 'link')
+    expect(link).toBeDefined()
+    expect(link?.kind === 'link' && link.children?.[0]?.kind).toBe('code')
+
+    const wrapper = mount(SafeMarkdown, {
+      props: { source: '[`paint_quote`](https://example.com)' },
+    })
+    const anchor = wrapper.find('a')
+    expect(anchor.exists()).toBe(true)
+    expect(anchor.attributes('href')).toBe('https://example.com/')
+    const code = anchor.find('code.md-code')
+    expect(code.exists()).toBe(true)
+    expect(code.text()).toBe('paint_quote')
+
+    const rich = mount(SafeMarkdown, {
+      props: { source: '[**bold** and *em*](https://example.com)' },
+    })
+    expect(rich.find('a strong').text()).toBe('bold')
+    expect(rich.find('a em').text()).toBe('em')
+  })
+
+  it('never nests <a> inside <a>; badge links stay a single anchor', () => {
+    const nested = mount(SafeMarkdown, {
+      props: { source: '[outer [inner](https://b.example)](https://a.example)' },
+    })
+    expect(nested.element.querySelectorAll('a')).toHaveLength(1)
+    const nestedAnchor = nested.find('a')
+    expect(nestedAnchor.attributes('href')).toBe('https://a.example/')
+    expect(nestedAnchor.text()).toBe('outer inner')
+
+    const badge = mount(SafeMarkdown, {
+      props: { source: '[![CI](https://example.com/badge.svg)](https://example.com/actions)' },
+    })
+    expect(badge.element.querySelectorAll('a')).toHaveLength(1)
+    expect(badge.find('a').attributes('href')).toBe('https://example.com/actions')
+    expect(badge.find('a').text()).toBe('[Image: CI]')
+    expect(badge.element.querySelectorAll('img')).toHaveLength(0)
+  })
+
+  it('renders a safe inner link inside an unsafe outer link', () => {
+    const blocks = parseSafeMarkdown('[see [docs](https://ok.example)](javascript:x)')
+    if (blocks[0]!.kind !== 'paragraph') throw new Error('expected paragraph')
+    const links = blocks[0]!.tokens.filter((t) => t.kind === 'link')
+
+    expect(links).toHaveLength(1)
+    const link = links[0]
+    expect(link && 'href' in link && link.href).toBe('https://ok.example/')
+
+    const wrapper = mount(SafeMarkdown, {
+      props: { source: '[see [docs](https://ok.example)](javascript:x)' },
+    })
+    const anchors = wrapper.findAll('a')
+    expect(anchors).toHaveLength(1)
+    expect(anchors[0]!.attributes('href')).toBe('https://ok.example/')
+    expect(anchors[0]!.text()).toBe('docs')
+    expect(anchors[0]!.findAll('a')).toHaveLength(0)
+    expectOnlySafeLinks(wrapper)
+  })
+
+  it('strips optional link titles and never sets a title attribute', () => {
+    const cases: Array<[string, string]> = [
+      ['[t](https://example.com "title")', 'https://example.com/'],
+      ["[t](https://example.com 'title')", 'https://example.com/'],
+      ['[t](<https://example.com> "title")', 'https://example.com/'],
+      ['[t](https://example.com "a \\"quoted\\" title")', 'https://example.com/'],
+    ]
+    for (const [source, href] of cases) {
+      const wrapper = mount(SafeMarkdown, { props: { source } })
+      const anchors = wrapper.findAll('a')
+      expect(anchors).toHaveLength(1)
+      expect(anchors[0]!.attributes('href')).toBe(href)
+      expect(anchors[0]!.attributes('title')).toBeUndefined()
+      expect(anchors[0]!.text()).toBe('t')
+    }
+  })
+
+  it('neutralizes an unsafe URL even with a title', () => {
+    const blocks = parseSafeMarkdown('[x](javascript:alert(1) "t")')
+    if (blocks[0]!.kind !== 'paragraph') throw new Error('expected paragraph')
+    expect(blocks[0]!.tokens.every((t) => t.kind !== 'link')).toBe(true)
+
+    const wrapper = mount(SafeMarkdown, { props: { source: '[x](javascript:alert(1) "t")' } })
+    expect(wrapper.findAll('a')).toHaveLength(0)
+    expect(wrapper.text()).toBe('x')
+  })
+
+  it('keeps a link with invalid unquoted whitespace literal', () => {
+    const blocks = parseSafeMarkdown('[a](https://a.example extra)')
+    if (blocks[0]!.kind !== 'paragraph') throw new Error('expected paragraph')
+    expect(blocks[0]!.tokens.every((t) => t.kind !== 'link')).toBe(true)
+    expect(collectText(blocks[0]!.tokens)).toBe('[a](https://a.example extra)')
+
+    const wrapper = mount(SafeMarkdown, { props: { source: '[a](https://a.example extra)' } })
+    expect(wrapper.findAll('a')).toHaveLength(0)
+    expect(wrapper.text()).toBe('[a](https://a.example extra)')
+  })
+
   it('nests strong and emphasis cleanly', () => {
     const both = mount(SafeMarkdown, { props: { source: '***both***' } })
     expect(both.find('strong em').exists()).toBe(true)
@@ -322,6 +587,48 @@ describe('parseSafeMarkdown + SafeMarkdown inline formatting and links', () => {
     expect(mixed.find('em strong').exists()).toBe(true)
     expect(mixed.find('em strong').text()).toBe('bold')
     expect(mixed.find('em').text()).toBe('italic with bold inside')
+  })
+
+  it('renders *em **bold***, **bold *em*** and ***both*** with exact nesting', () => {
+    const emBold = mount(SafeMarkdown, { props: { source: '*em **bold***' } })
+    expect(emBold.element.querySelectorAll('em')).toHaveLength(1)
+    expect(emBold.element.querySelectorAll('strong')).toHaveLength(1)
+    expect(emBold.find('em strong').exists()).toBe(true)
+    expect(emBold.find('em strong').text()).toBe('bold')
+    expect(emBold.find('em').text()).toBe('em bold')
+
+    const boldEm = mount(SafeMarkdown, { props: { source: '**bold *em***' } })
+    expect(boldEm.element.querySelectorAll('em')).toHaveLength(1)
+    expect(boldEm.element.querySelectorAll('strong')).toHaveLength(1)
+    expect(boldEm.find('strong em').exists()).toBe(true)
+    expect(boldEm.find('strong em').text()).toBe('em')
+    expect(boldEm.find('strong').text()).toBe('bold em')
+
+    const both = mount(SafeMarkdown, { props: { source: '***both***' } })
+    expect(both.find('strong em').exists()).toBe(true)
+    expect(both.find('strong em').text()).toBe('both')
+    expect(both.element.textContent).toBe('both')
+  })
+
+  it('keeps intraword star runs literal without empty strong or em', () => {
+    for (const source of ['a****b', 'ghp_****', 'x********']) {
+      const blocks = parseSafeMarkdown(source)
+      expect(blocks[0]!.kind).toBe('paragraph')
+      if (blocks[0]!.kind !== 'paragraph') continue
+      expect(collectText(blocks[0]!.tokens)).toBe(source)
+      for (const token of blocks[0]!.tokens) {
+        if ('children' in token && token.children) {
+          expect(token.children.length).toBeGreaterThan(0)
+        }
+      }
+
+      const wrapper = mount(SafeMarkdown, { props: { source } })
+      expect(wrapper.text()).toBe(source)
+    }
+
+    const strongEm = mount(SafeMarkdown, { props: { source: '***x***' } })
+    expect(strongEm.find('strong em').exists()).toBe(true)
+    expect(strongEm.find('strong em').text()).toBe('x')
   })
 })
 
@@ -503,6 +810,29 @@ describe('parseSafeMarkdown DoS bounds', () => {
     expect(Date.now() - thirtyNestedStarted).toBeLessThan(750)
   })
 
+  it('stays linear-time on adversarial star runs, quoted titles and deep indents', () => {
+    const starStarted = Date.now()
+    parseSafeMarkdownDoc('**a* '.repeat(6000))
+    expect(Date.now() - starStarted).toBeLessThan(200)
+
+    const titleStarted = Date.now()
+    parseSafeMarkdownDoc('[t](https://a.example "x \\"y\\" z") '.repeat(2000))
+    parseSafeMarkdownDoc('[t](https://a.example "t")'.repeat(600))
+    parseSafeMarkdownDoc('[' + '[t](https://a.example "t")'.repeat(200) + '](https://a.example)')
+    expect(Date.now() - titleStarted).toBeLessThan(200)
+
+    const indentStarted = Date.now()
+    parseSafeMarkdownDoc(' '.repeat(4096) + '- a')
+    parseSafeMarkdownDoc('- a\n' + ' '.repeat(4096) + '- b')
+    expect(Date.now() - indentStarted).toBeLessThan(200)
+
+    const thirtyStarted = Date.now()
+    for (let i = 0; i < 30; i++) {
+      parseSafeMarkdownDoc('**a* '.repeat(6000))
+    }
+    expect(Date.now() - thirtyStarted).toBeLessThan(750)
+  })
+
   it('caps list items at MAX_LIST_ITEMS and marks document truncated', () => {
     const input = '- \n'.repeat(10_922)
     const startedAt = Date.now()
@@ -529,6 +859,23 @@ describe('parseSafeMarkdown DoS bounds', () => {
     expect(code?.kind === 'code' && code.text).toBe('after code')
   })
 
+  it('does not emit an empty list or consume a block slot past MAX_LIST_ITEMS', () => {
+    const first = Array.from({ length: MAX_LIST_ITEMS + 3 }, (_, i) => `- item ${i}`).join('\n')
+    const second = Array.from({ length: 3 }, (_, i) => `- more ${i}`).join('\n')
+    const doc = parseSafeMarkdownDoc([first, second, 'tail paragraph'].join('\n\n'))
+
+    expect(doc.truncated).toBe(true)
+    expect(doc.blocks.map((b) => b.kind)).toEqual(['list', 'paragraph'])
+    const [list, tail] = doc.blocks
+    if (list?.kind !== 'list') throw new Error('expected list')
+    expect(list.items).toHaveLength(MAX_LIST_ITEMS)
+    expect(tail?.kind === 'paragraph' && collectText(tail.tokens)).toBe('tail paragraph')
+
+    const wrapper = mount(SafeMarkdown, { props: { source: [first, second].join('\n\n') } })
+    expect(wrapper.findAll('ul')).toHaveLength(1)
+    expect(wrapper.findAll('li')).toHaveLength(MAX_LIST_ITEMS)
+  })
+
   it('does not split a surrogate pair when truncating at MAX_MARKDOWN_CHARS', () => {
     const input = 'x'.repeat(MAX_MARKDOWN_CHARS - 2) + '😀' + 'tail'
     const doc = parseSafeMarkdownDoc(input)
@@ -543,6 +890,22 @@ describe('parseSafeMarkdown DoS bounds', () => {
     expect(text.length).toBeLessThanOrEqual(MAX_MARKDOWN_CHARS)
     const beforeEllipsis = text.charCodeAt(text.length - 2)
     expect(beforeEllipsis >= 0xd800 && beforeEllipsis <= 0xdbff).toBe(false)
+  })
+
+  it('reserves the parent link slot at the MAX_INLINE_TOKENS edge', () => {
+    const doc = parseSafeMarkdownDoc(
+      'x' + ' `a`'.repeat(MAX_INLINE_TOKENS / 2 - 1) + ' [kept](https://example.com)',
+    )
+    expect(doc.truncated).toBe(true)
+    const lastBlock = doc.blocks[doc.blocks.length - 1]
+    expect(lastBlock?.kind).toBe('paragraph')
+    if (lastBlock?.kind !== 'paragraph') return
+    const link = lastBlock.tokens.find((t) => t.kind === 'link')
+    expect(link).toBeDefined()
+    if (link?.kind === 'link') {
+      expect(link.children).toHaveLength(0)
+    }
+    expect(countInlineTokens(lastBlock.tokens)).toBeLessThanOrEqual(MAX_INLINE_TOKENS)
   })
 
   it('shows truncation footer with validated externalUrl and preserves parent strong node', () => {

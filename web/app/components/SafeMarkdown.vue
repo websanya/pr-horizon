@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineComponent, h, Fragment, type PropType, type VNodeChild } from 'vue'
 import { safeExternalUrl } from '../composables/useFormat'
-import { parseSafeMarkdownDoc, type InlineToken } from '../utils/safeMarkdown'
+import { parseSafeMarkdownDoc, type InlineToken, type ListBlock, type ListItem } from '../utils/safeMarkdown'
 
 const props = defineProps<{
   source: string | null | undefined
@@ -26,11 +26,34 @@ function renderToken(token: InlineToken, index: number): VNodeChild {
       return h('strong', { key: index }, renderChildren(token.children))
     case 'em':
       return h('em', { key: index }, renderChildren(token.children))
-    case 'link':
-      return h('a', { key: index, href: token.href, target: '_blank', rel: 'noopener noreferrer' }, token.label)
+    case 'link': {
+      const content =
+        token.children && token.children.length > 0 ? renderChildren(token.children) : token.label
+      return h('a', { key: index, href: token.href, target: '_blank', rel: 'noopener noreferrer' }, content)
+    }
     case 'br':
       return h('br', { key: index })
   }
+}
+
+function renderListItem(item: ListItem, index: number): VNodeChild {
+  const children: VNodeChild[] = []
+  if (item.checked !== null) {
+    children.push(
+      h('span', { class: 'md-task' }, [
+        h('span', { 'aria-hidden': 'true' }, item.checked ? '☑ ' : '☐ '),
+        h('span', { class: 'md-sr' }, item.checked ? 'done: ' : 'open: '),
+      ]),
+    )
+  }
+  children.push(h(SafeInline, { tokens: item.tokens }))
+  const sublists = item.children
+  if (sublists !== undefined) {
+    for (let k = 0; k < sublists.length; k++) {
+      children.push(h(SafeList, { list: sublists[k]! }))
+    }
+  }
+  return h('li', { key: index, class: item.checked !== null ? 'md-task-item' : undefined }, children)
 }
 
 const SafeInline = defineComponent({
@@ -38,6 +61,21 @@ const SafeInline = defineComponent({
   props: { tokens: { type: Array as PropType<InlineToken[]>, required: true } },
   setup(componentProps) {
     return () => h(Fragment, null, renderChildren(componentProps.tokens))
+  },
+})
+
+const SafeList = defineComponent({
+  name: 'SafeList',
+  props: { list: { type: Object as PropType<ListBlock>, required: true } },
+  setup(componentProps) {
+    return () => {
+      const list = componentProps.list
+      const attrs: Record<string, unknown> = {
+        class: list.ordered ? 'md-list md-ol' : 'md-list md-ul',
+      }
+      if (list.ordered) attrs.start = list.start
+      return h(list.ordered ? 'ol' : 'ul', attrs, list.items.map((item, index) => renderListItem(item, index)))
+    }
   },
 })
 </script>
@@ -52,20 +90,7 @@ const SafeInline = defineComponent({
         <SafeInline :tokens="block.tokens" />
       </p>
       <pre v-else-if="block.kind === 'code'" class="md-pre"><code>{{ block.text }}</code></pre>
-      <ul v-else-if="block.kind === 'list' && !block.ordered" class="md-list md-ul">
-        <li v-for="(item, itemIndex) in block.items" :key="itemIndex" :class="{ 'md-task-item': item.checked !== null }">
-          <span v-if="item.checked !== null" class="md-task">
-            <span aria-hidden="true">{{ item.checked ? '☑ ' : '☐ ' }}</span>
-            <span class="md-sr">{{ item.checked ? 'done: ' : 'open: ' }}</span>
-          </span>
-          <SafeInline :tokens="item.tokens" />
-        </li>
-      </ul>
-      <ol v-else-if="block.kind === 'list'" class="md-list md-ol" :start="block.start">
-        <li v-for="(item, itemIndex) in block.items" :key="itemIndex">
-          <SafeInline :tokens="item.tokens" />
-        </li>
-      </ol>
+      <SafeList v-else-if="block.kind === 'list'" :list="block" />
       <blockquote v-else-if="block.kind === 'blockquote'" class="md-quote">
         <SafeInline :tokens="block.tokens" />
       </blockquote>
@@ -124,23 +149,23 @@ const SafeInline = defineComponent({
   border-top: 1px solid var(--prh-border);
   margin: 4px 0;
 }
-.md-list {
+.safe-md :deep(.md-list) {
   margin: 0;
   padding-left: 22px;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
-.md-ul { list-style-type: disc; }
-.md-ol { list-style-type: decimal; }
-.md-list > li.md-task-item { list-style-type: none; }
-.md-task { white-space: nowrap; }
+.safe-md :deep(.md-ul) { list-style-type: disc; }
+.safe-md :deep(.md-ol) { list-style-type: decimal; }
+.safe-md :deep(.md-list > li.md-task-item) { list-style-type: none; }
+.safe-md :deep(.md-task) { white-space: nowrap; }
 .md-truncated {
   margin: 0;
   font-size: 0.92em;
   color: var(--prh-muted);
 }
-.md-sr {
+.safe-md :deep(.md-sr) {
   position: absolute;
   width: 1px;
   height: 1px;

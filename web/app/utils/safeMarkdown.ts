@@ -5,25 +5,34 @@ export const MAX_BLOCKS = 200
 export const MAX_LIST_ITEMS = 200
 export const MAX_INLINE_TOKENS = 800
 const MAX_INLINE_DEPTH = 8
+const MAX_LIST_DEPTH = 4
 
 export type InlineToken =
   | { kind: 'text'; text: string }
   | { kind: 'code'; text: string }
   | { kind: 'strong'; children: InlineToken[] }
   | { kind: 'em'; children: InlineToken[] }
-  | { kind: 'link'; label: string; href: string }
+  | { kind: 'link'; label: string; href: string; children?: InlineToken[] }
   | { kind: 'br' }
+
+export interface ListItem {
+  checked: boolean | null
+  tokens: InlineToken[]
+  children?: ListBlock[]
+}
+
+export interface ListBlock {
+  kind: 'list'
+  ordered: boolean
+  start: number
+  items: ListItem[]
+}
 
 export type BlockNode =
   | { kind: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; tokens: InlineToken[] }
   | { kind: 'paragraph'; tokens: InlineToken[] }
   | { kind: 'code'; lang: string; text: string }
-  | {
-      kind: 'list'
-      ordered: boolean
-      start: number
-      items: { checked: boolean | null; tokens: InlineToken[] }[]
-    }
+  | ListBlock
   | { kind: 'blockquote'; tokens: InlineToken[] }
   | { kind: 'hr' }
 
@@ -42,8 +51,16 @@ interface Budget {
 
 interface LinkLike {
   label: string
+  labelStart: number
+  labelEnd: number
   href: string
   end: number
+  isBadge: boolean
+}
+
+interface LinkDest {
+  hrefStart: number
+  hrefEnd: number
 }
 
 interface CodeSpanInfo {
@@ -60,9 +77,29 @@ interface InlineCtx {
   matchingBracket: Int32Array
   matchingParen: Int32Array
   nextWs: Int32Array
-  nextSingleStarClose: Int32Array
-  nextDoubleStarClose: Int32Array
+  nextNonWs: Int32Array
+  nextDoubleQuote: Int32Array
+  nextSingleQuote: Int32Array
+  closerRunEnd: Int32Array
+  starRunEnd: Int32Array
+  nextCloser1: Int32Array
+  nextCloser2: Int32Array
   nextUnderscoreClose: Int32Array
+  inLinkDest: Uint8Array
+}
+
+interface ListLineMatch {
+  ordered: boolean
+  start: number
+  indent: number
+  contentIndent: number
+  content: string
+}
+
+interface ListStackFrame {
+  block: ListBlock
+  baseIndent: number
+  lastItem: ListItem | null
 }
 
 function isHws(code: number): boolean {
@@ -174,7 +211,7 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
     }
   }
 
-  // Pass 2: brackets, parens, next whitespace index, and link destination mask in O(n).
+  // Pass 2a: brackets, parens, next whitespace / non-whitespace in O(n).
   const matchingBracket = new Int32Array(n).fill(-1)
   const matchingParen = new Int32Array(n).fill(-1)
   const bracketStack: number[] = []
@@ -196,11 +233,70 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
   }
 
   const nextWs = new Int32Array(n + 1).fill(n)
+  const nextNonWs = new Int32Array(n + 1).fill(n)
   for (let k = n - 1; k >= 0; k--) {
-    nextWs[k] = isHws(src.charCodeAt(k)) ? k : nextWs[k + 1]!
+    const c = src.charCodeAt(k)
+    nextWs[k] = isHws(c) ? k : nextWs[k + 1]!
+    nextNonWs[k] = isHws(c) ? nextNonWs[k + 1]! : k
+  }
+
+  // Pass 2b: backslash-escape status, then next unescaped quote outside code spans in O(n).
+  const quoteEscaped = new Uint8Array(n)
+  let backslashRun = 0
+  for (let k = 0; k < n; k++) {
+    const c = src.charCodeAt(k)
+    if (c === 92) {
+      backslashRun++
+      continue
+    }
+    const escaped = backslashRun % 2 === 1
+    backslashRun = 0
+    if (c === 34 || c === 39) quoteEscaped[k] = escaped ? 1 : 0
+  }
+
+  const nextDoubleQuote = new Int32Array(n + 1).fill(-1)
+  const nextSingleQuote = new Int32Array(n + 1).fill(-1)
+  for (let k = n - 1; k >= 0; k--) {
+    const c = src.charCodeAt(k)
+    let dq = nextDoubleQuote[k + 1]!
+    let sq = nextSingleQuote[k + 1]!
+    if (inCode[k] !== 1 && quoteEscaped[k] === 0) {
+      if (c === 34) dq = k
+      if (c === 39) sq = k
+    }
+    nextDoubleQuote[k] = dq
+    nextSingleQuote[k] = sq
   }
 
   const inLinkDest = new Uint8Array(n)
+  const closerRunEnd = new Int32Array(n)
+  const starRunEnd = new Int32Array(n)
+  const nextCloser1 = new Int32Array(n + 1).fill(-1)
+  const nextCloser2 = new Int32Array(n + 1).fill(-1)
+  const isUnderscoreCloser = new Uint8Array(n)
+  const nextUnderscoreClose = new Int32Array(n + 1).fill(-1)
+
+  const ctx: InlineCtx = {
+    src,
+    n,
+    budget,
+    inCode,
+    codeClose,
+    matchingBracket,
+    matchingParen,
+    nextWs,
+    nextNonWs,
+    nextDoubleQuote,
+    nextSingleQuote,
+    closerRunEnd,
+    starRunEnd,
+    nextCloser1,
+    nextCloser2,
+    nextUnderscoreClose,
+    inLinkDest,
+  }
+
+  // Pass 2c: link destination mask; each candidate validated in O(1) via the tables above.
   const destDelta = new Int32Array(n + 1)
   for (let k = 0; k < n; k++) {
     const cb = matchingBracket[k]!
@@ -209,15 +305,7 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
     if (openParen >= n || inCode[openParen] || src.charCodeAt(openParen) !== 40) continue
     const cp = matchingParen[openParen]!
     if (cp < 0) continue
-    let hs = openParen + 1
-    let he = cp
-    while (hs < he && isHws(src.charCodeAt(hs))) hs++
-    while (he > hs && isHws(src.charCodeAt(he - 1))) he--
-    if (hs < he && src.charCodeAt(hs) === 60 && src.charCodeAt(he - 1) === 62) {
-      hs++
-      he--
-    }
-    if (nextWs[hs]! >= he) {
+    if (parseLinkDest(ctx, openParen, n) !== null) {
       destDelta[openParen]! += 1
       destDelta[cp + 1]! -= 1
     }
@@ -227,11 +315,8 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
     if (open > 0) inLinkDest[k] = 1
   }
 
-  // Pass 3: emphasis closer candidates and right-to-left next-closer tables in O(n).
-  const isSingleStarCloser = new Uint8Array(n)
-  const isDoubleStarCloser = new Uint8Array(n)
-  const isUnderscoreCloser = new Uint8Array(n)
-
+  // Pass 3: star closer runs and underscore closers in O(n).
+  const isOddStarCloser = new Uint8Array(n)
   for (let i = 0; i < n;) {
     if (inCode[i] || inLinkDest[i]) {
       i++
@@ -241,10 +326,10 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
     if (code === 42) {
       let end = i + 1
       while (end < n && !inCode[end] && !inLinkDest[end] && src.charCodeAt(end) === 42) end++
+      for (let p = i; p < end; p++) starRunEnd[p] = end
       if (i > 0 && !isHws(src.charCodeAt(i - 1))) {
-        const len = end - i
-        if (len % 2 === 1) isSingleStarCloser[i] = 1
-        if (len >= 2) isDoubleStarCloser[end - 2] = 1
+        if ((end - i) % 2 === 1) isOddStarCloser[i] = 1
+        for (let p = i; p < end; p++) closerRunEnd[p] = end
       }
       i = end
       continue
@@ -257,48 +342,78 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
     }
     i++
   }
-
-  const nextSingleStarClose = new Int32Array(n + 1).fill(-1)
-  const nextDoubleStarClose = new Int32Array(n + 1).fill(-1)
-  const nextUnderscoreClose = new Int32Array(n + 1).fill(-1)
   for (let k = n - 1; k >= 0; k--) {
-    nextSingleStarClose[k] = isSingleStarCloser[k] ? k : nextSingleStarClose[k + 1]!
-    nextDoubleStarClose[k] = isDoubleStarCloser[k] ? k : nextDoubleStarClose[k + 1]!
+    nextCloser1[k] = isOddStarCloser[k] ? k : nextCloser1[k + 1]!
+    nextCloser2[k] = closerRunEnd[k]! - k >= 2 ? k : nextCloser2[k + 1]!
     nextUnderscoreClose[k] = isUnderscoreCloser[k] ? k : nextUnderscoreClose[k + 1]!
   }
 
-  return {
-    src,
-    n,
-    budget,
-    inCode,
-    codeClose,
-    matchingBracket,
-    matchingParen,
-    nextWs,
-    nextSingleStarClose,
-    nextDoubleStarClose,
-    nextUnderscoreClose,
+  return ctx
+}
+
+/**
+ * Validates `(dest ["title"])` inside (openParen, cp) via table lookups. The
+ * leading/trailing trim loops each scan at most the paren content, so the work
+ * is amortized linear across the document's non-overlapping link destinations,
+ * not O(1) per call standalone.
+ * Returns the href range (title stripped). A whitespace-separated title must be
+ * quoted and span exactly to the trimmed end of the paren content.
+ */
+function parseLinkDest(ctx: InlineCtx, openParen: number, end: number): LinkDest | null {
+  const { src } = ctx
+  const cp = ctx.matchingParen[openParen]!
+  if (cp < 0 || cp >= end) return null
+  let hs = openParen + 1
+  let he = cp
+  while (hs < he && isHws(src.charCodeAt(hs))) hs++
+  while (he > hs && isHws(src.charCodeAt(he - 1))) he--
+
+  const ws = ctx.nextWs[hs]!
+  if (ws >= he) {
+    // No whitespace: the whole trimmed content is the destination, maybe <...>-wrapped.
+    if (hs < he && src.charCodeAt(hs) === 60 && src.charCodeAt(he - 1) === 62) {
+      return { hrefStart: hs + 1, hrefEnd: he - 1 }
+    }
+    return { hrefStart: hs, hrefEnd: he }
   }
+
+  // Whitespace present: url, then an optional quoted title.
+  let urlStart = hs
+  let urlEnd = ws
+  if (src.charCodeAt(hs) === 60) {
+    // <url> "title": the '>' must sit immediately before the first whitespace.
+    if (src.charCodeAt(ws - 1) !== 62) return null
+    urlStart = hs + 1
+    urlEnd = ws - 1
+    if (urlEnd < urlStart) return null
+  }
+
+  // The first non-whitespace after the url must open the title quote.
+  const q = ctx.nextNonWs[ws + 1]!
+  if (q >= he) return null
+  const qc = src.charCodeAt(q)
+  const quote = qc === 34 ? 34 : qc === 39 ? 39 : 0
+  if (quote === 0) return null
+  if (src.charCodeAt(he - 1) !== quote) return null
+  const table = quote === 34 ? ctx.nextDoubleQuote : ctx.nextSingleQuote
+  // The closing quote must be the first unescaped quote of that kind after the opener,
+  // landing exactly on the trimmed end of the paren content.
+  if (table[q + 1] !== he - 1) return null
+  return { hrefStart: urlStart, hrefEnd: urlEnd }
 }
 
 function parseLinkAt(ctx: InlineCtx, openBracket: number, end: number): LinkLike | null {
   const cb = ctx.matchingBracket[openBracket]!
   if (cb < 0 || cb + 1 >= end || ctx.inCode[cb + 1] || ctx.src.charCodeAt(cb + 1) !== 40) return null
-  const cp = ctx.matchingParen[cb + 1]!
+  const openParen = cb + 1
+  const cp = ctx.matchingParen[openParen]!
   if (cp < 0 || cp >= end) return null
 
-  let hs = cb + 2
-  let he = cp
-  while (hs < he && isHws(ctx.src.charCodeAt(hs))) hs++
-  while (he > hs && isHws(ctx.src.charCodeAt(he - 1))) he--
-  if (hs < he && ctx.src.charCodeAt(hs) === 60 && ctx.src.charCodeAt(he - 1) === 62) {
-    hs++
-    he--
-  }
-  if (ctx.nextWs[hs]! < he) return null
+  const dest = parseLinkDest(ctx, openParen, end)
+  if (dest === null) return null
 
-  let label: string
+  let label = ctx.src.slice(openBracket + 1, cb)
+  let isBadge = false
   if (
     openBracket + 2 < cb
     && ctx.src.charCodeAt(openBracket + 1) === 33
@@ -313,21 +428,37 @@ function parseLinkAt(ctx: InlineCtx, openBracket: number, end: number): LinkLike
     ) {
       const alt = ctx.src.slice(openBracket + 3, icb).trim()
       label = '[Image: ' + (alt.length > 0 ? alt : 'image') + ']'
-    } else {
-      label = ctx.src.slice(openBracket + 1, cb)
+      isBadge = true
     }
-  } else {
-    label = ctx.src.slice(openBracket + 1, cb)
   }
 
   return {
     label,
-    href: ctx.src.slice(hs, he),
+    labelStart: openBracket + 1,
+    labelEnd: cb,
+    href: ctx.src.slice(dest.hrefStart, dest.hrefEnd),
     end: cp + 1,
+    isBadge,
   }
 }
 
-function parseInlineRange(ctx: InlineCtx, start: number, end: number, depth: number): InlineToken[] {
+/**
+ * Finds the closer for an emphasis opener of `olen` stars. The opener consumes
+ * the LAST `olen` stars of the range-truncated closing run, so nested (inner)
+ * emphasis keeps the leftmost stars: *a **b*** -> em closes on the final star,
+ * the inner strong closes on the first two; **a *b*** -> the inverse.
+ */
+function findStarCloser(ctx: InlineCtx, from: number, olen: number, end: number): number {
+  if (from > ctx.n) return -1
+  const table = olen === 2 ? ctx.nextCloser2 : ctx.nextCloser1
+  const p = table[from]!
+  if (p < 0 || p + olen > end) return -1
+  const avail = Math.min(ctx.closerRunEnd[p]!, end) - p
+  if (avail < olen) return -1
+  return p + avail - olen
+}
+
+function parseInlineRange(ctx: InlineCtx, start: number, end: number, depth: number, inLink: boolean): InlineToken[] {
   const { src, n, budget } = ctx
   const out: InlineToken[] = []
   let buf = ''
@@ -349,18 +480,23 @@ function parseInlineRange(ctx: InlineCtx, start: number, end: number, depth: num
     const code = src.charCodeAt(i)
     const nextCode = i + 1 < end ? src.charCodeAt(i + 1) : 0
 
-    // ![alt](url) never emits an image element, only a link or plain text.
+    // ![alt](url) never emits an image element: a link at top level, plain
+    // text "[Image: alt]" inside a link.
     if (code === 33 && nextCode === 91) {
       const image = parseLinkAt(ctx, i + 1, end)
       if (image !== null) {
         if (!flush()) return out
         const alt = image.label.trim()
         const label = '[Image: ' + (alt.length > 0 ? alt : 'image') + ']'
-        const href = safeExternalUrl(image.href)
-        if (href !== null) {
-          if (!addToken(out, { kind: 'link', label, href }, budget)) return out
-        } else if (!addToken(out, { kind: 'text', text: label }, budget)) {
-          return out
+        if (inLink) {
+          if (!addToken(out, { kind: 'text', text: label }, budget)) return out
+        } else {
+          const href = safeExternalUrl(image.href)
+          if (href !== null) {
+            if (!addToken(out, { kind: 'link', label, href }, budget)) return out
+          } else if (!addToken(out, { kind: 'text', text: label }, budget)) {
+            return out
+          }
         }
         i = image.end
         continue
@@ -370,16 +506,38 @@ function parseInlineRange(ctx: InlineCtx, start: number, end: number, depth: num
       continue
     }
 
-    // [label](url) including badge links [![alt](img)](target).
+    // [label](url "title") and badge links [![alt](img)](target).
     if (code === 91) {
       const link = parseLinkAt(ctx, i, end)
       if (link !== null) {
         if (!flush()) return out
         const href = safeExternalUrl(link.href)
-        if (href !== null) {
-          if (!addToken(out, { kind: 'link', label: link.label, href }, budget)) return out
-        } else if (link.label.length > 0 && !addToken(out, { kind: 'text', text: link.label }, budget)) {
-          return out
+        if (href !== null && !inLink) {
+          // Reserve the parent slot before recursing into the label, like strong/em.
+          if (budget.inline >= MAX_INLINE_TOKENS) {
+            budget.truncated = true
+            return out
+          }
+          budget.inline++
+          let children: InlineToken[] = []
+          if (depth < MAX_INLINE_DEPTH && !link.isBadge) {
+            children = parseInlineRange(ctx, link.labelStart, link.labelEnd, depth + 1, true)
+          }
+          out.push({ kind: 'link', label: link.label, href, children })
+        } else {
+          // Inside a link, or an unsafe URL: no anchor, keep the label content.
+          // Pass the current inLink through so a safe inner link inside an
+          // unsafe outer link still renders, while a valid outer <a> (where
+          // inLink is true) still forbids nested anchors.
+          let children: InlineToken[] = []
+          if (depth < MAX_INLINE_DEPTH && !link.isBadge) {
+            children = parseInlineRange(ctx, link.labelStart, link.labelEnd, depth + 1, inLink)
+          }
+          if (children.length > 0) {
+            for (const t of children) out.push(t)
+          } else if (link.label.length > 0) {
+            if (!addToken(out, { kind: 'text', text: link.label }, budget)) return out
+          }
         }
         i = link.end
         continue
@@ -417,8 +575,11 @@ function parseInlineRange(ctx: InlineCtx, start: number, end: number, depth: num
     if (depth < MAX_INLINE_DEPTH) {
       // **strong**
       if (code === 42 && nextCode === 42 && i + 2 < end && !isHws(src.charCodeAt(i + 2))) {
-        const close = i + 3 <= n ? ctx.nextDoubleStarClose[i + 3]! : -1
-        if (close >= i + 2 && close + 2 <= end) {
+        // Start searching after the full contiguous star run so intraword runs
+        // like a****b, ghp_**** or x******** never match themselves and drop stars.
+        const runEnd = Math.min(ctx.starRunEnd[i]! || i + 2, end)
+        const close = findStarCloser(ctx, runEnd, 2, end)
+        if (close > i + 2 && close + 2 <= end) {
           if (!flush()) return out
           if (budget.inline >= MAX_INLINE_TOKENS) {
             budget.truncated = true
@@ -426,7 +587,7 @@ function parseInlineRange(ctx: InlineCtx, start: number, end: number, depth: num
           }
           // Reserve parent slot before recursing so the parent node is never dropped.
           budget.inline++
-          const children = parseInlineRange(ctx, i + 2, close, depth + 1)
+          const children = parseInlineRange(ctx, i + 2, close, depth + 1, inLink)
           out.push({ kind: 'strong', children })
           i = close + 2
           continue
@@ -438,15 +599,17 @@ function parseInlineRange(ctx: InlineCtx, start: number, end: number, depth: num
 
       // *em* (intraword allowed for asterisks).
       if (code === 42 && nextCode !== 42 && i + 1 < end && !isHws(nextCode)) {
-        const close = i + 2 <= n ? ctx.nextSingleStarClose[i + 2]! : -1
-        if (close >= i + 2 && close < end) {
+        // Same rule as **strong**: search after the opener star so empty <em>
+        // never deletes stars from intraword runs.
+        const close = findStarCloser(ctx, i + 2, 1, end)
+        if (close > i + 1 && close < end) {
           if (!flush()) return out
           if (budget.inline >= MAX_INLINE_TOKENS) {
             budget.truncated = true
             return out
           }
           budget.inline++
-          const children = parseInlineRange(ctx, i + 1, close, depth + 1)
+          const children = parseInlineRange(ctx, i + 1, close, depth + 1, inLink)
           out.push({ kind: 'em', children })
           i = close + 1
           continue
@@ -472,7 +635,7 @@ function parseInlineRange(ctx: InlineCtx, start: number, end: number, depth: num
             return out
           }
           budget.inline++
-          const children = parseInlineRange(ctx, i + 1, close, depth + 1)
+          const children = parseInlineRange(ctx, i + 1, close, depth + 1, inLink)
           out.push({ kind: 'em', children })
           i = close + 1
           continue
@@ -499,7 +662,7 @@ function parseInline(src: string, budget: Budget): InlineToken[] {
     return []
   }
   const ctx = buildInlineCtx(src, budget)
-  return parseInlineRange(ctx, 0, src.length, 0)
+  return parseInlineRange(ctx, 0, src.length, 0, false)
 }
 
 function matchFence(line: string): { ch: string; lang: string; len: number } | null {
@@ -564,29 +727,38 @@ function matchQuote(line: string): string | null {
   return trimAsciiEnd(line.slice(next))
 }
 
-function matchUl(line: string): string | null {
+/**
+ * Matches a ul/ol/task marker at any indent, reporting the marker indent and
+ * the content indent (column where the item text starts). HR lines are excluded.
+ */
+function matchListLine(line: string): ListLineMatch | null {
   if (isHr(line)) return null
-  const pos = leadingIndent(line)
-  if (pos < 0 || pos >= line.length) return null
-  const c = line.charCodeAt(pos)
-  if (c !== 45 && c !== 42 && c !== 43) return null
-  if (pos + 1 >= line.length || !isHws(line.charCodeAt(pos + 1))) return null
-  let k = pos + 1
-  while (k < line.length && isHws(line.charCodeAt(k))) k++
-  return trimAsciiEnd(line.slice(k))
-}
-
-function matchOl(line: string): { start: number; content: string } | null {
-  const pos = leadingIndent(line)
-  if (pos < 0 || pos >= line.length) return null
-  let dEnd = pos
-  while (dEnd < line.length && isDigit(line.charCodeAt(dEnd)) && dEnd - pos <= 9) dEnd++
-  const digits = dEnd - pos
-  if (digits === 0 || digits > 9) return null
-  if (dEnd + 1 >= line.length || line.charCodeAt(dEnd) !== 46 || !isHws(line.charCodeAt(dEnd + 1))) return null
-  let k = dEnd + 1
-  while (k < line.length && isHws(line.charCodeAt(k))) k++
-  return { start: Number(line.slice(pos, dEnd)), content: trimAsciiEnd(line.slice(k)) }
+  let indent = 0
+  while (indent < line.length && line.charCodeAt(indent) === 32) indent++
+  if (indent >= line.length) return null
+  const c = line.charCodeAt(indent)
+  let ordered = false
+  let start = 1
+  let markerEnd = indent
+  if (c === 45 || c === 42 || c === 43) {
+    if (indent + 1 >= line.length || !isHws(line.charCodeAt(indent + 1))) return null
+    markerEnd = indent + 1
+  } else if (isDigit(c)) {
+    let dEnd = indent
+    while (dEnd < line.length && isDigit(line.charCodeAt(dEnd)) && dEnd - indent <= 9) dEnd++
+    const digits = dEnd - indent
+    if (digits === 0 || digits > 9) return null
+    if (dEnd + 1 >= line.length || line.charCodeAt(dEnd) !== 46 || !isHws(line.charCodeAt(dEnd + 1))) return null
+    ordered = true
+    start = Number(line.slice(indent, dEnd))
+    markerEnd = dEnd + 1
+  } else {
+    return null
+  }
+  let contentStart = markerEnd
+  while (contentStart < line.length && isHws(line.charCodeAt(contentStart))) contentStart++
+  const content = trimAsciiEnd(line.slice(contentStart))
+  return { ordered, start, indent, contentIndent: contentStart, content }
 }
 
 function matchTask(content: string): { checked: boolean; content: string } | null {
@@ -599,15 +771,135 @@ function matchTask(content: string): { checked: boolean; content: string } | nul
   return { checked: mark !== ' ', content: content.slice(k) }
 }
 
+function isTopLevelListLine(line: string): boolean {
+  const m = matchListLine(line)
+  return m !== null && m.indent < 4
+}
+
 function startsBlock(line: string): boolean {
   return (
     matchFence(line) !== null
     || matchHeading(line) !== null
     || isHr(line)
     || matchQuote(line) !== null
-    || matchUl(line) !== null
-    || matchOl(line) !== null
+    || isTopLevelListLine(line)
   )
+}
+
+function addListItem(frame: ListStackFrame, m: ListLineMatch, budget: Budget): void {
+  let content = m.content
+  let checked: boolean | null = null
+  if (!m.ordered) {
+    const task = matchTask(content)
+    if (task !== null) {
+      checked = task.checked
+      content = task.content
+    }
+  }
+  const tokens = parseInline(content, budget)
+  const item: ListItem = { checked, tokens }
+  frame.block.items.push(item)
+  frame.lastItem = item
+  budget.listItems++
+}
+
+/**
+ * Stack-based list parser. Each line is inspected once. A marker indented at
+ * least baseIndent + 2 opens a nested sublist; baseIndent + 1 (or exactly
+ * baseIndent) stays a sibling item at the current level. Deeper-than-cap items
+ * attach at the capped depth instead of recursing. Excess lines past the
+ * item/inline caps are consumed (never left unconsumed) so parsing cannot hang.
+ */
+function parseListBlock(lines: string[], startIdx: number, budget: Budget): { block: ListBlock; next: number } | null {
+  const stack: ListStackFrame[] = []
+  let rootBlock: ListBlock | null = null
+  let j = startIdx
+  while (j < lines.length) {
+    const line = lines[j] ?? ''
+    const m = matchListLine(line)
+    if (m === null) break
+
+    if (rootBlock === null) {
+      // Top-level rule: 4+ spaces of indent stays a paragraph, not a list.
+      if (m.indent >= 4) break
+      rootBlock = { kind: 'list', ordered: m.ordered, start: m.start, items: [] }
+      stack.push({ block: rootBlock, baseIndent: m.indent, lastItem: null })
+      if (budget.listItems >= MAX_LIST_ITEMS || budget.inline >= MAX_INLINE_TOKENS) {
+        budget.truncated = true
+        j++
+        continue
+      }
+      addListItem(stack[stack.length - 1]!, m, budget)
+      j++
+      continue
+    }
+
+    while (stack.length > 0 && m.indent < stack[stack.length - 1]!.baseIndent) stack.pop()
+    if (stack.length === 0) break
+    const top = stack[stack.length - 1]!
+
+    // Same type at the current level (one space of misalignment allowed).
+    if ((m.indent === top.baseIndent || m.indent === top.baseIndent + 1) && m.ordered === top.block.ordered) {
+      if (budget.listItems >= MAX_LIST_ITEMS || budget.inline >= MAX_INLINE_TOKENS) {
+        budget.truncated = true
+        j++
+        continue
+      }
+      addListItem(top, m, budget)
+      j++
+      continue
+    }
+
+    if (stack.length > 1 && (m.indent === top.baseIndent || m.indent === top.baseIndent + 1) && m.ordered !== top.block.ordered) {
+      // Sibling list of the opposite type at the same nested indent: attach a
+      // second sublist to the parent item instead of appending to this list.
+      const parent = stack[stack.length - 2]!
+      if (parent.lastItem === null) break
+      if (budget.listItems >= MAX_LIST_ITEMS || budget.inline >= MAX_INLINE_TOKENS) {
+        budget.truncated = true
+        j++
+        continue
+      }
+      stack.pop()
+      const siblingBlock: ListBlock = { kind: 'list', ordered: m.ordered, start: m.start, items: [] }
+      if (parent.lastItem.children === undefined) parent.lastItem.children = []
+      parent.lastItem.children.push(siblingBlock)
+      stack.push({ block: siblingBlock, baseIndent: m.indent, lastItem: null })
+      addListItem(stack[stack.length - 1]!, m, budget)
+      j++
+      continue
+    }
+
+    if (m.indent >= top.baseIndent + 2 && top.lastItem !== null) {
+      if (stack.length >= MAX_LIST_DEPTH) {
+        // Deeper than the cap: attach at the current depth instead of recursing.
+        if (budget.listItems >= MAX_LIST_ITEMS || budget.inline >= MAX_INLINE_TOKENS) {
+          budget.truncated = true
+          j++
+          continue
+        }
+        addListItem(top, m, budget)
+        j++
+        continue
+      }
+      if (budget.listItems >= MAX_LIST_ITEMS || budget.inline >= MAX_INLINE_TOKENS) {
+        budget.truncated = true
+        j++
+        continue
+      }
+      const childBlock: ListBlock = { kind: 'list', ordered: m.ordered, start: m.start, items: [] }
+      if (top.lastItem.children === undefined) top.lastItem.children = []
+      top.lastItem.children.push(childBlock)
+      stack.push({ block: childBlock, baseIndent: m.indent, lastItem: null })
+      addListItem(stack[stack.length - 1]!, m, budget)
+      j++
+      continue
+    }
+
+    break
+  }
+  if (rootBlock === null) return null
+  return { block: rootBlock, next: j }
 }
 
 export function parseSafeMarkdownDoc(input: string | null | undefined): SafeMarkdownDoc {
@@ -698,47 +990,15 @@ export function parseSafeMarkdownDoc(input: string | null | undefined): SafeMark
       continue
     }
 
-    const ul = matchUl(line)
-    const ol = ul === null ? matchOl(line) : null
-    if (ul !== null || ol !== null) {
-      const ordered = ol !== null
-      const start = ol !== null ? ol.start : 1
-      const items: { checked: boolean | null; tokens: InlineToken[] }[] = []
-      let j = i
-      while (j < lines.length) {
-        const rawLine = lines[j] ?? ''
-        const nextUl = ordered ? null : matchUl(rawLine)
-        const nextOl = ordered ? matchOl(rawLine) : null
-        if (ordered ? nextOl === null : nextUl === null) break
-        if (budget.inline >= MAX_INLINE_TOKENS) {
-          budget.truncated = true
-          break
-        }
-        // Consume lines past the cap: breaking here could leave i unchanged and loop forever.
-        if (budget.listItems >= MAX_LIST_ITEMS) {
-          budget.truncated = true
-          j++
-          continue
-        }
-        let content = ordered ? nextOl!.content : nextUl!
-        let checked: boolean | null = null
-        if (!ordered) {
-          const task = matchTask(content)
-          if (task !== null) {
-            checked = task.checked
-            content = task.content
-          }
-        }
-        const tokens = parseInline(content, budget)
-        items.push({ checked, tokens })
-        budget.listItems++
-        j++
-      }
-      if (items.length > 0) {
-        blocks.push({ kind: 'list', ordered, start, items })
+    const listResult = parseListBlock(lines, i, budget)
+    if (listResult !== null) {
+      // Always consume the list's lines, but never emit an empty <ul>/<ol> or
+      // burn a block slot when the list hit the cap before its first item.
+      i = listResult.next
+      if (listResult.block.items.length > 0) {
+        blocks.push(listResult.block)
         budget.blocks++
       }
-      i = j
       continue
     }
 

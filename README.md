@@ -20,7 +20,7 @@ PR Horizon is a self-hosted dashboard for GitHub pull requests and issues. Use M
 
 ## Status
 
-Version `v0.8.3` keeps the contrast themes, vector brand icons and unified `Inbox` from `v0.8.2`. It renders issue descriptions, issue comments and pull request review and discussion excerpts as structured Markdown without raw HTML sinks, defines `--prh-border-control` on the legacy themes, and adds synthetic `--demo` previews. It keeps the `Horizon` display name. The `pr-horizon` package name, the binary name and the `PR_HORIZON_*` identifiers stay unchanged. The license is MIT.
+Version `v0.8.4` adds a read-only `pr-horizon query` subcommand for inspecting local SQLite data, hardens CI refresh, triage and `Inbox` state handling, and expands the structured Markdown renderer to cover formatted link labels, optional link titles, nested asterisk emphasis and indented sublists. It keeps the contrast themes, vector brand icons, unified `Inbox` and `Horizon` display name from `v0.8.3`. The `pr-horizon` package name, the binary name and the `PR_HORIZON_*` identifiers stay unchanged. The license is MIT.
 
 ## What works now
 

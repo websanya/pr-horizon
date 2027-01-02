@@ -9,6 +9,7 @@ import {
   MAX_BLOCKS,
   MAX_LIST_ITEMS,
   MAX_INLINE_TOKENS,
+  type BlockNode,
   type InlineToken,
   type ListBlock,
   type ListItem,
@@ -982,5 +983,137 @@ describe('SafeMarkdown nullish source renders empty container', () => {
       expect(wrapper.find('.safe-md').exists()).toBe(true)
       expect(wrapper.find('.safe-md').element.children).toHaveLength(0)
     }
+  })
+})
+
+describe('safeMarkdown edge cases', () => {
+  const esc = (s: string): string =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+  const inlineHtml = (tokens: InlineToken[]): string => {
+    let out = ''
+    for (const t of tokens) {
+      if (t.kind === 'text') out += esc(t.text)
+      else if (t.kind === 'code') out += '<code>' + esc(t.text) + '</code>'
+      else if (t.kind === 'br') out += '<br>'
+      else if (t.kind === 'strong') out += '<strong>' + inlineHtml(t.children) + '</strong>'
+      else if (t.kind === 'em') out += '<em>' + inlineHtml(t.children) + '</em>'
+      else out += '<a href="' + esc(t.href) + '">' + (t.children === undefined ? esc(t.label) : inlineHtml(t.children)) + '</a>'
+    }
+    return out
+  }
+
+  const listHtml = (block: ListBlock): string => {
+    const open = block.ordered
+      ? (block.start === 1 ? '<ol>' : '<ol start="' + block.start + '">')
+      : '<ul>'
+    let out = open
+    for (const item of block.items) {
+      out += '<li>' + inlineHtml(item.tokens)
+      if (item.children !== undefined) for (const child of item.children) out += listHtml(child)
+      out += '</li>'
+    }
+    return out + (block.ordered ? '</ol>' : '</ul>')
+  }
+
+  const blocksHtml = (blocks: BlockNode[]): string =>
+    blocks.map((b) => {
+      if (b.kind === 'list') return listHtml(b)
+      if (b.kind === 'code') return '<pre><code>' + esc(b.text) + '</code></pre>'
+      if (b.kind === 'hr') return '<hr>'
+      if (b.kind === 'heading') return '<h' + b.level + '>' + inlineHtml(b.tokens) + '</h' + b.level + '>'
+      if (b.kind === 'blockquote') return '<blockquote>' + inlineHtml(b.tokens) + '</blockquote>'
+      return '<p>' + inlineHtml(b.tokens) + '</p>'
+    }).join('')
+
+  const html = (src: string): string => blocksHtml(parseSafeMarkdownDoc(src).blocks)
+
+  it('nests a tab-indented sublist under its parent', () => {
+    expect(html('- parent\n\t- subitem\n\t- subitem 2')).toBe(
+      '<ul><li>parent<ul><li>subitem</li><li>subitem 2</li></ul></li></ul>',
+    )
+  })
+
+  it('keeps a 4-column tab-indented line a paragraph, not a list', () => {
+    const doc = parseSafeMarkdownDoc('\t- top')
+    expect(doc.blocks).toHaveLength(1)
+    expect(doc.blocks[0]).toMatchObject({
+      kind: 'paragraph',
+      tokens: [{ kind: 'text', text: '\t- top' }],
+    })
+  })
+
+  it('leaves inline tabs and fenced code bodies untouched', () => {
+    expect(html('a\tb')).toBe('<p>a\tb</p>')
+    expect(html('```\n\t- x\n```')).toBe('<pre><code>\t- x</code></pre>')
+  })
+
+  it('ignores parens inside quoted link titles', () => {
+    expect(html('[docs](https://example.com/a "note :)")')).toBe(
+      '<p><a href="https://example.com/a">docs</a></p>',
+    )
+    expect(html("[docs](https://example.com/a 'note (1')")).toBe(
+      '<p><a href="https://example.com/a">docs</a></p>',
+    )
+  })
+
+  it('does not enter quote mode in unrelated prose', () => {
+    expect(html('"don\'t" (ok) then [docs](https://example.com/a "note :)") done')).toBe(
+      '<p>"don\'t" (ok) then <a href="https://example.com/a">docs</a> done</p>',
+    )
+  })
+
+  it('opens em first when an inner strong closes before it', () => {
+    expect(html('***bold** tail*')).toBe('<p><em><strong>bold</strong> tail</em></p>')
+    expect(html('***a***')).toBe('<p><strong><em>a</em></strong></p>')
+  })
+
+  it('keeps the strong-first shape and literal star runs', () => {
+    expect(html('***em* bold**')).toBe('<p><strong><em>em</em> bold</strong></p>')
+    expect(html('a****b')).toBe('<p>a****b</p>')
+    expect(html('ghp_****')).toBe('<p>ghp_****</p>')
+  })
+
+  it('keeps mixed tab-stop items at the same indent as siblings', () => {
+    expect(html('- parent\n\t- a\n  \t- b')).toBe(
+      '<ul><li>parent<ul><li>a</li><li>b</li></ul></li></ul>',
+    )
+  })
+
+  it('preserves valid links inside or after malformed ](...) text', () => {
+    expect(html("[1](see Bob's note) and [docs](https://example.com/a)")).toBe(
+      '<p>[1](see Bob\'s note) and <a href="https://example.com/a">docs</a></p>',
+    )
+    expect(html('[note](see [docs](https://example.com/a))')).toBe(
+      '<p>[note](see <a href="https://example.com/a">docs</a>)</p>',
+    )
+    expect(html('[a](b (c) [docs](https://example.com/a)')).toBe(
+      '<p>[a](b (c) <a href="https://example.com/a">docs</a></p>',
+    )
+    expect(html("[a]( https://example.com/it's)")).toBe(
+      '<p><a href="https://example.com/it\'s">a</a></p>',
+    )
+    expect(html('[a](https://example.com "t \\`c`")')).toBe(
+      '<p><a href="https://example.com/">a</a></p>',
+    )
+  })
+
+  it('does not steal a later emphasis closer or open em after whitespace in *** runs', () => {
+    expect(html('***Note:** use *foo* here')).toContain('<em>foo</em>')
+    expect(html('*** foo** bar*')).not.toContain('<em><strong> foo</strong>')
+  })
+
+  it('stays linear on adversarial unterminated titles', () => {
+    const src = '[a](x "'.repeat(5000)
+    const t0 = performance.now()
+    const doc = parseSafeMarkdownDoc(src)
+    const ms = performance.now() - t0
+    expect(ms).toBeLessThan(500)
+    const out = blocksHtml(doc.blocks)
+    expect(doc.blocks).toHaveLength(1)
+    expect(doc.blocks[0]!.kind).toBe('paragraph')
+    expect(out).not.toContain('<a ')
+    expect(out).not.toContain('<em>')
+    expect(out).not.toContain('<strong>')
   })
 })

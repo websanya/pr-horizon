@@ -84,6 +84,7 @@ interface InlineCtx {
   starRunEnd: Int32Array
   nextCloser1: Int32Array
   nextCloser2: Int32Array
+  nextStar: Int32Array
   nextUnderscoreClose: Int32Array
   inLinkDest: Uint8Array
 }
@@ -140,6 +141,89 @@ function trimAscii(s: string): string {
   while (start < end && isHws(s.charCodeAt(start))) start++
   while (end > start && isHws(s.charCodeAt(end - 1))) end--
   return start === 0 && end === s.length ? s : s.slice(start, end)
+}
+
+/**
+ * Bracket/paren matching in a single left-to-right pass, O(n) total.
+ *
+ * Keeps the standard two-stack sweep so invalid `](...)` never swallows nested
+ * or later links. Only when a quote is verified in O(1) to be the opening quote
+ * of a complete quoted link title ending right before `)` does the scan jump
+ * straight to its matching closing quote, hiding unbalanced parens inside the
+ * title while staying strictly linear.
+ */
+function buildBracketMaps(
+  src: string,
+  inCode: Uint8Array,
+  nextWs: Int32Array,
+  nextNonWs: Int32Array,
+  nextDoubleQuote: Int32Array,
+  nextSingleQuote: Int32Array,
+): { matchingBracket: Int32Array; matchingParen: Int32Array } {
+  const n = src.length
+  const matchingBracket = new Int32Array(n).fill(-1)
+  const matchingParen = new Int32Array(n).fill(-1)
+  const bracketStack: number[] = []
+  const parenStack: number[] = []
+
+  for (let k = 0; k < n; k++) {
+    if (inCode[k]) continue
+    const code = src.charCodeAt(k)
+
+    if ((code === 34 || code === 39) && parenStack.length > 0) {
+      const table = code === 34 ? nextDoubleQuote : nextSingleQuote
+      if (table[k] === k) {
+        const p = parenStack[parenStack.length - 1]!
+        if (
+          p > 0
+          && !inCode[p - 1]
+          && src.charCodeAt(p - 1) === 93
+          && k === nextNonWs[nextWs[nextNonWs[p + 1]!]!]!
+        ) {
+          const close = table[k + 1]!
+          if (close >= 0) {
+            const afterClose = nextNonWs[close + 1]!
+            if (afterClose < n && src.charCodeAt(afterClose) === 41) {
+              k = close
+              continue
+            }
+          }
+        }
+      }
+    }
+
+    if (code === 91) {
+      bracketStack.push(k)
+    } else if (code === 93) {
+      const open = bracketStack.pop()
+      if (open !== undefined) matchingBracket[open] = k
+    } else if (code === 40) {
+      parenStack.push(k)
+    } else if (code === 41) {
+      const open = parenStack.pop()
+      if (open !== undefined) matchingParen[open] = k
+    }
+  }
+
+  return { matchingBracket, matchingParen }
+}
+
+/**
+ * Visual indent of the leading whitespace run: spaces advance one column and
+ * tabs advance to the next 4-column tab stop. Returns the column count and the
+ * string index just past the whitespace.
+ */
+function leadingVisualIndent(line: string): { indent: number; index: number } {
+  let indent = 0
+  let index = 0
+  while (index < line.length) {
+    const c = line.charCodeAt(index)
+    if (c === 32) indent++
+    else if (c === 9) indent += 4 - (indent % 4)
+    else break
+    index++
+  }
+  return { indent, index }
 }
 
 function leadingIndent(line: string): number {
@@ -211,27 +295,8 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
     }
   }
 
-  // Pass 2a: brackets, parens, next whitespace / non-whitespace in O(n).
-  const matchingBracket = new Int32Array(n).fill(-1)
-  const matchingParen = new Int32Array(n).fill(-1)
-  const bracketStack: number[] = []
-  const parenStack: number[] = []
-  for (let k = 0; k < n; k++) {
-    if (inCode[k]) continue
-    const code = src.charCodeAt(k)
-    if (code === 91) {
-      bracketStack.push(k)
-    } else if (code === 93) {
-      const open = bracketStack.pop()
-      if (open !== undefined) matchingBracket[open] = k
-    } else if (code === 40) {
-      parenStack.push(k)
-    } else if (code === 41) {
-      const open = parenStack.pop()
-      if (open !== undefined) matchingParen[open] = k
-    }
-  }
-
+  // Pass 2a: whitespace and unescaped quote lookup tables in O(n), before bracket matching
+  // so title-aware paren matching can confirm complete quoted titles in O(1).
   const nextWs = new Int32Array(n + 1).fill(n)
   const nextNonWs = new Int32Array(n + 1).fill(n)
   for (let k = n - 1; k >= 0; k--) {
@@ -240,7 +305,6 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
     nextNonWs[k] = isHws(c) ? nextNonWs[k + 1]! : k
   }
 
-  // Pass 2b: backslash-escape status, then next unescaped quote outside code spans in O(n).
   const quoteEscaped = new Uint8Array(n)
   let backslashRun = 0
   for (let k = 0; k < n; k++) {
@@ -268,11 +332,22 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
     nextSingleQuote[k] = sq
   }
 
+  // Pass 2b: brackets + title-aware paren matching, one O(n) left-to-right pass.
+  const { matchingBracket, matchingParen } = buildBracketMaps(
+    src,
+    inCode,
+    nextWs,
+    nextNonWs,
+    nextDoubleQuote,
+    nextSingleQuote,
+  )
+
   const inLinkDest = new Uint8Array(n)
   const closerRunEnd = new Int32Array(n)
   const starRunEnd = new Int32Array(n)
   const nextCloser1 = new Int32Array(n + 1).fill(-1)
   const nextCloser2 = new Int32Array(n + 1).fill(-1)
+  const nextStar = new Int32Array(n + 1).fill(-1)
   const isUnderscoreCloser = new Uint8Array(n)
   const nextUnderscoreClose = new Int32Array(n + 1).fill(-1)
 
@@ -292,6 +367,7 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
     starRunEnd,
     nextCloser1,
     nextCloser2,
+    nextStar,
     nextUnderscoreClose,
     inLinkDest,
   }
@@ -345,6 +421,7 @@ function buildInlineCtx(src: string, budget: Budget): InlineCtx {
   for (let k = n - 1; k >= 0; k--) {
     nextCloser1[k] = isOddStarCloser[k] ? k : nextCloser1[k + 1]!
     nextCloser2[k] = closerRunEnd[k]! - k >= 2 ? k : nextCloser2[k + 1]!
+    nextStar[k] = !inCode[k] && !inLinkDest[k] && src.charCodeAt(k) === 42 ? k : nextStar[k + 1]!
     nextUnderscoreClose[k] = isUnderscoreCloser[k] ? k : nextUnderscoreClose[k + 1]!
   }
 
@@ -573,6 +650,35 @@ function parseInlineRange(ctx: InlineCtx, start: number, end: number, depth: num
     }
 
     if (depth < MAX_INLINE_DEPTH) {
+      // ***x**: a contiguous run of 3+ stars is ambiguous. When an inner strong
+      // closes before a separate outer em closer with no intervening star, open
+      // <em> first and let the inner **...** parse cleanly inside it.
+      if (code === 42 && nextCode === 42 && i + 2 < end) {
+        const runEnd = Math.min(ctx.starRunEnd[i]! || i + 2, end)
+        if (runEnd - i >= 3 && runEnd < end && !isHws(src.charCodeAt(runEnd))) {
+          const c2 = findStarCloser(ctx, runEnd, 2, end)
+          const c1 = findStarCloser(ctx, runEnd, 1, end)
+          if (
+            c2 >= 0
+            && c1 >= 0
+            && c2 < c1
+            && ctx.closerRunEnd[c2] !== ctx.closerRunEnd[c1]
+            && ctx.nextStar[Math.min(ctx.closerRunEnd[c2]!, end)] === c1
+          ) {
+            if (!flush()) return out
+            if (budget.inline >= MAX_INLINE_TOKENS) {
+              budget.truncated = true
+              return out
+            }
+            budget.inline++
+            const children = parseInlineRange(ctx, i + 1, c1, depth + 1, inLink)
+            out.push({ kind: 'em', children })
+            i = c1 + 1
+            continue
+          }
+        }
+      }
+
       // **strong**
       if (code === 42 && nextCode === 42 && i + 2 < end && !isHws(src.charCodeAt(i + 2))) {
         // Start searching after the full contiguous star run so intraword runs
@@ -733,24 +839,25 @@ function matchQuote(line: string): string | null {
  */
 function matchListLine(line: string): ListLineMatch | null {
   if (isHr(line)) return null
-  let indent = 0
-  while (indent < line.length && line.charCodeAt(indent) === 32) indent++
-  if (indent >= line.length) return null
-  const c = line.charCodeAt(indent)
+  const lead = leadingVisualIndent(line)
+  const indent = lead.indent
+  const pos = lead.index
+  if (pos >= line.length) return null
+  const c = line.charCodeAt(pos)
   let ordered = false
   let start = 1
-  let markerEnd = indent
+  let markerEnd = pos
   if (c === 45 || c === 42 || c === 43) {
-    if (indent + 1 >= line.length || !isHws(line.charCodeAt(indent + 1))) return null
-    markerEnd = indent + 1
+    if (pos + 1 >= line.length || !isHws(line.charCodeAt(pos + 1))) return null
+    markerEnd = pos + 1
   } else if (isDigit(c)) {
-    let dEnd = indent
-    while (dEnd < line.length && isDigit(line.charCodeAt(dEnd)) && dEnd - indent <= 9) dEnd++
-    const digits = dEnd - indent
+    let dEnd = pos
+    while (dEnd < line.length && isDigit(line.charCodeAt(dEnd)) && dEnd - pos <= 9) dEnd++
+    const digits = dEnd - pos
     if (digits === 0 || digits > 9) return null
     if (dEnd + 1 >= line.length || line.charCodeAt(dEnd) !== 46 || !isHws(line.charCodeAt(dEnd + 1))) return null
     ordered = true
-    start = Number(line.slice(indent, dEnd))
+    start = Number(line.slice(pos, dEnd))
     markerEnd = dEnd + 1
   } else {
     return null
